@@ -4,6 +4,7 @@ description = "In-memory chip simulators for OmniProg-rs tests and mock mode"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]

@@ -4,6 +4,7 @@ description = "USB transports for OmniProg-rs (CH341A via WinUSB, libusb and WCH
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]

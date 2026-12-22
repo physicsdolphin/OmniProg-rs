@@ -4,6 +4,7 @@ description = "Command-line frontend and hardware smoke-test tool for OmniProg-r
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 [[bin]]
