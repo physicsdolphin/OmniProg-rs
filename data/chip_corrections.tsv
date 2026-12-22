@@ -1,0 +1,20 @@
+# Datasheet-verified corrections applied before JEDEC-ID grouping.
+# columns: family	manufacturer	name	field	current	replacement	note	source_url
+# manufacturer may be "*" to match any spelling; current may be "*" to match any value.
+# fields: jedec (6 hex or "-"), size (bytes), voltage (1.2/1.8/2.5/3.3/5.0/unknown), alias (" / "-separated extra names merged into the JEDEC group)
+# Verified genuine shared IDs (kept separate by voltage/size, not errors):
+#   Spansion S25FL256S (3.3) / S25FS256S (1.8): 010219
+#   Spansion S25FL128P, S25FL128S (3.3) / S25FS128S (1.8): 012018
+#   RAMXEED MB85RS512TY (3.3) / MB85RS512LY (1.8): 047F46 (4th RDID byte 03 vs 05)
+#   RAMXEED MB85RS2MTY (3.3) / MB85RS2MLY (1.8): 047F48 (4th RDID byte differs)
+#   RAMXEED MB85RS4MTY (3.3) / MB85RS4MLY (1.8): 047F49 (4th RDID byte differs)
+#   Boya BY25Q40BL (1.8) / BY25Q40AW (wide): 681013
+#   Boya BY25Q16BL (1.8) / BY25Q16AW (wide): 681015
+SpiNor	ST	M25P20	jedec	111100	202012	Micron/ST M25P20 datasheet: 9Fh RDID is 202012; 1111 is the legacy RES device ID	https://www.mouser.com/datasheet/2/671/M25P20-1282895.pdf
+SpiNor	ST	M25P40	jedec	121200	202013	Micron/ST M25P40 datasheet: 9Fh RDID is 202013; 1212 is the legacy RES device ID	https://www.mouser.com/datasheet/2/671/M25P40-1282232.pdf
+SpiNor	ST	M25P80	jedec	131300	202014	Micron/ST M25P80 datasheet: 9Fh RDID is 202014; 1313 is the legacy RES device ID	https://www.mouser.com/datasheet/2/671/M25P80-1282887.pdf
+SpiNor	XMC	XM25QW64C	jedec	206217	204217	XMC XM25QW64C datasheet: 9Fh RDID is 20 42 17 (206217 is invalid)	https://www.xmcwh.com/uploads/491/XM25QW64C.pdf
+SpiNor	SPANSION	S25FL128P	jedec	012017	012018	Infineon S25FL128P datasheet: 9Fh RDID is 01 20 18; 01 20 17 is the 90h device ID	https://www.infineon.com/assets/row/public/documents/non-assigned/49/infineon-s25fl128p-128-mbit-3.0-v-flash-memory-datasheet-en.pdf
+SpiEeprom25	RAMXEED	MB85RS512LY	jedec	047F45	047F46	RAMXEED MB85RS512LY datasheet: RDID is 04 7F 46 05; 04 7F 45 belongs to MB85RS256LYA	https://www.ramxeed.com/assets/images/products/datasheet/FeRAM/s5/MB85RS512LY-GS-DS2v0-E.pdf
+SpiNor	*	BY25Q80AW	voltage	1.8	3.3	Boya BY25Q80AW datasheet: wide-voltage 1.65-3.6 V part; label as 3.3 V class	https://byte-semi.com/wp-content/uploads/BY25Q80AW.pdf
+SpiNor	WINBOND	W25R256JV	alias	*	W25R256JVEIN / W25R256JVEN	Winbond W25R256JV datasheet Rev D: 3V 256Mbit, 9Fh JEDEC EF4019, 256B page, 4K/32K/64K erase; W25R256JVEIN is the 8-pad WSON 8x6mm DRV=75% ordering code, top marking 25R256JVEN	https://mouser.com/datasheet/2/949/W25R256JV_RevD_06162020-1879221.pdf

@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "sources": {
+    "minipro": {
+      "repo": "https://github.com/DavidGriffith/minipro",
+      "commit": "50a70d40d1b83c408235d2e916a231db245a5a61",
+      "license": "GPL-3.0-or-later",
+      "path": "devices.h"
+    },
+    "flashrom": {
+      "repo": "https://github.com/flashrom/flashrom",
+      "commit": "9b8fe93f1065c18c17762d0659cf197494bb8a79",
+      "license": "GPL-2.0-or-later",
+      "path": "flashchips"
+    },
+    "snander": {
+      "repo": "https://github.com/McMCCRU/SNANDer",
+      "commit": "5fbd17ff0d7ca11d7abd85e0f163136b9f046380",
+      "license": "GPL-2.0-or-later",
+      "path": "src/spi_nand_flash.c"
+    },
+    "u-boot": {
+      "repo": "https://github.com/u-boot/u-boot",
+      "commit": "904d52b8cc8ae5e7983fc2a328a1fde200702c93",
+      "license": "GPL-2.0+",
+      "path": "drivers/mtd/spi/spi-nor-ids.c"
+    },
+    "minipro-xml": {
+      "repo": "https://gitlab.com/DavidGriffith/minipro",
+      "commit": "3e2f4911fa86f72a57ae0ace777342e75da5e7cc",
+      "license": "GPL-3.0-or-later",
+      "path": "infoic.xml"
+    }
+  }
+}

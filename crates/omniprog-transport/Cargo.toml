@@ -1,0 +1,12 @@
+[package]
+name = "omniprog-transport"
+description = "USB transports for OmniProg-rs (CH341A via WinUSB, libusb and WCH driver)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+omniprog-core = { path = "../omniprog-core" }
+nusb.workspace = true
+windows-sys.workspace = true

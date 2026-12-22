@@ -1,0 +1,23 @@
+[package]
+name = "omniprog-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "WinUI 3 desktop front-end for OmniProg-rs"
+
+[[bin]]
+name = "omniprog-app"
+path = "src/main.rs"
+
+[dependencies]
+omniprog-core = { path = "../omniprog-core" }
+omniprog-testkit = { path = "../omniprog-testkit" }
+omniprog-transport = { path = "../omniprog-transport" }
+windows-pickers = { workspace = true }
+windows-reactor = { workspace = true }
+windows-sys = { workspace = true }
+
+[build-dependencies]
+windows-reactor-setup = { workspace = true }

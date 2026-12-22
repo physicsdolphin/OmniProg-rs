@@ -1,0 +1,55 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/omniprog-core",
+    "crates/omniprog-testkit",
+    "crates/omniprog-transport",
+    "crates/omniprog-cli",
+    "crates/omniprog-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+rust-version = "1.95"
+authors = ["OmniProg-rs contributors"]
+repository = "https://github.com/physicsdolphin/OmniProg-rs"
+
+[workspace.dependencies]
+anyhow = "1"
+clap = { version = "4.6", features = ["derive"] }
+nusb = "0.2.9"
+proptest = "1.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+windows-pickers = { version = "=0.101.0", features = ["reactor"] }
+windows-reactor = "=0.101.0"
+windows-reactor-setup = "=0.101.0"
+windows-sys = { version = "0.61", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_DataExchange",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Power",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+# Favor fast incremental rebuilds: thin LTO + single codegen unit made every
+# release build spend tens of seconds in serialized codegen and LTO.
+lto = false
+codegen-units = 16
+strip = true
+
+[patch.crates-io]
+windows-reactor = { path = "vendor/windows-reactor" }

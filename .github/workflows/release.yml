@@ -1,0 +1,96 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/windows-reactor-setup/temp/v1
+          key: ${{ runner.os }}-windows-reactor-setup-v1
+
+      - name: Verify tag matches workspace version
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '(?m)^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -ne "v$version") {
+            throw "Tag $tag does not match workspace version v$version"
+          }
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Releasing OmniProg-rs $version"
+
+      - name: Prefetch Windows App Runtime
+        run: python -I tools/fetch-reactor-runtime.py --workers 24
+
+      - name: Validate public chip database
+        run: python -I tools/build_chip_db.py --check data/chips_imported.tsv
+
+      - name: Check dependency licenses
+        run: python -I tools/check_licenses.py
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Package portable release
+        shell: pwsh
+        run: ./tools/package-release.ps1 -SkipPrefetch -Version $env:VERSION
+
+      - name: Create draft GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = $env:VERSION
+          $notes = @"
+          OmniProg-rs $version — Windows x64 portable builds.
+
+          These builds are unsigned; Windows SmartScreen may show a warning.
+
+          Assets:
+          - OmniProg-rs-v$version-windows-x64-portable.zip: self-contained WinUI 3 app with runtime files.
+          - OmniProg-rs-v$version-windows-x64-cli.zip: standalone omniprog.exe.
+          - SHA256SUMS.txt: SHA-256 checksums.
+
+          XTW-5 firmware is not included. Some XTW-5 extended features require compatible device firmware supplied by the user.
+
+          Source code for this release: https://github.com/physicsdolphin/OmniProg-rs/tree/$env:GITHUB_REF_NAME
+          "@
+          $notes | Set-Content -Path release-notes.md -Encoding utf8
+          gh release create $env:GITHUB_REF_NAME `
+            "dist/release/OmniProg-rs-v$version-windows-x64-portable.zip" `
+            "dist/release/OmniProg-rs-v$version-windows-x64-cli.zip" `
+            "dist/release/SHA256SUMS.txt" `
+            --draft `
+            --verify-tag `
+            --title "OmniProg-rs $version" `
+            --notes-file release-notes.md

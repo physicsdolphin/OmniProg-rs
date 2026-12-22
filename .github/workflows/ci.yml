@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/windows-reactor-setup/temp/v1
+          key: ${{ runner.os }}-windows-reactor-setup-v1
+
+      - name: Prefetch Windows App Runtime
+        run: python -I tools/fetch-reactor-runtime.py --workers 24
+
+      - name: Validate public chip database
+        run: python -I tools/build_chip_db.py --check data/chips_imported.tsv
+
+      - name: Check dependency licenses
+        run: python -I tools/check_licenses.py
+
+      - name: Reject private or firmware files in the repository
+        shell: pwsh
+        run: |
+          $pattern = '(^|/)(reference|firmware|docs/re|docs/internal)(/|$)|\.(iap|bin|hex)$|(^|/)tools/import_chip_db\.py$|(^|/)docs/hardware-validation\.md$'
+          $bad = git ls-files | Where-Object { $_ -match $pattern }
+          if ($bad) {
+            Write-Error ("Forbidden files are tracked:`n" + ($bad -join "`n"))
+            exit 1
+          }
+          Write-Host 'No private or firmware files tracked.'
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Build release binaries
+        run: cargo build --locked --release -p omniprog-app -p omniprog-cli

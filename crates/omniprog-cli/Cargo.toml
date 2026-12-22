@@ -1,0 +1,18 @@
+[package]
+name = "omniprog-cli"
+description = "Command-line frontend and hardware smoke-test tool for OmniProg-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "omniprog"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+omniprog-core = { path = "../omniprog-core" }
+omniprog-testkit = { path = "../omniprog-testkit" }
+omniprog-transport = { path = "../omniprog-transport" }
