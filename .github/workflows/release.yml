@@ -26,11 +26,18 @@ jobs:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
+          shared-key: omniprog-windows-stable
+          add-job-id-key: false
+          cache-targets: true
 
       - uses: actions/cache@v4
         with:
           path: ~/AppData/Local/windows-reactor-setup/temp/v1
           key: ${{ runner.os }}-windows-reactor-setup-v1
+          restore-keys: |
+            ${{ runner.os }}-windows-reactor-setup-
 
       - name: Verify tag matches workspace version
         shell: pwsh

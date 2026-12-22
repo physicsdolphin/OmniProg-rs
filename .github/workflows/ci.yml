@@ -27,6 +27,11 @@ jobs:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
+          shared-key: omniprog-windows-stable
+          add-job-id-key: false
+          cache-targets: true
 
       - uses: actions/cache@v4
         with:
