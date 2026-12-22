@@ -24,6 +24,13 @@ WinUSB, and a built-in Mock programmer for testing without hardware.
   default, use `--full` to disable). The core reuses a complete readback baseline
   where available, otherwise it reads erase units on demand, then performs
   read-modify-write while preserving data outside the target range.
+- **Skip-blank programming (跳空)**: separate option (CLI `--skip-blank`).
+  All-`0xFF` pages judged from the write buffer are skipped and remaining pages
+  are programmed directly without read-modify-write or erase, assuming skipped
+  areas are already blank on the chip. When combined with differential write,
+  no automatic blank check is performed; skip-blank still runs directly and the
+  log reminds the user to confirm blankness first (for example via an explicit
+  blank check or erase).
 - **Chip families**: SPI NOR (including SFDP, 3/4-byte addressing and security
   registers), 24xx I2C EEPROM, 93xx Microwire and SPI NAND (on-die ECC, bad-block
   handling and spare-area editing). Other database entries are searchable but

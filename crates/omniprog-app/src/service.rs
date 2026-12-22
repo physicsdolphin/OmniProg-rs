@@ -183,6 +183,7 @@ pub enum Command {
         preserve_outside: bool,
         verify: bool,
         differential: bool,
+        skip_blank: bool,
     },
     ConfirmRequest {
         action: ConfirmAction,
@@ -190,11 +191,13 @@ pub enum Command {
         preserve_outside: bool,
         verify: bool,
         differential: bool,
+        skip_blank: bool,
     },
     Write {
         range: ByteRange,
         verify: bool,
         differential: bool,
+        skip_blank: bool,
         fast_verify: bool,
     },
     Erase {
@@ -997,20 +1000,37 @@ impl Worker {
                 preserve_outside,
                 verify,
                 differential,
-            } => self.cmd_preview(mode, range, preserve_outside, verify, differential),
+                skip_blank,
+            } => self.cmd_preview(
+                mode,
+                range,
+                preserve_outside,
+                verify,
+                differential,
+                skip_blank,
+            ),
             Command::ConfirmRequest {
                 action,
                 range,
                 preserve_outside,
                 verify,
                 differential,
-            } => self.cmd_confirm_request(action, range, preserve_outside, verify, differential),
+                skip_blank,
+            } => self.cmd_confirm_request(
+                action,
+                range,
+                preserve_outside,
+                verify,
+                differential,
+                skip_blank,
+            ),
             Command::Write {
                 range,
                 verify,
                 differential,
+                skip_blank,
                 fast_verify,
-            } => self.cmd_write(range, verify, differential, fast_verify),
+            } => self.cmd_write(range, verify, differential, skip_blank, fast_verify),
             Command::Erase {
                 range,
                 verify,
@@ -2501,6 +2521,7 @@ impl Worker {
             if note.starts_with("快速校验")
                 || note.starts_with("快速查空")
                 || note.starts_with("快速图案")
+                || note.starts_with("跳空")
             {
                 self.log(note.clone());
             }
@@ -3015,7 +3036,14 @@ impl Worker {
         self.finish_operation(&ok_title, "图案检查失败", outcome);
     }
 
-    fn cmd_write(&mut self, range: ByteRange, verify: bool, differential: bool, fast_verify: bool) {
+    fn cmd_write(
+        &mut self,
+        range: ByteRange,
+        verify: bool,
+        differential: bool,
+        skip_blank: bool,
+        fast_verify: bool,
+    ) {
         let Some(chip) = self.chip.clone() else {
             self.error("写入失败", "尚未选择芯片");
             return;
@@ -3037,9 +3065,8 @@ impl Worker {
             } else {
                 WriteMode::Full
             },
+            skip_blank,
         };
-        let differential_mode = differential.then(|| DifferentialMode::select(&buffers, range));
-        let realtime = differential_mode == Some(DifferentialMode::Realtime);
         let mut progress = progress_callback(Arc::clone(&self.sink), &chip);
         let outcome = {
             let session = self.session.as_mut().unwrap();
@@ -3049,6 +3076,8 @@ impl Worker {
                 session.write(&chip, range, &buffers, options, &mut progress)
             }
         };
+        let actual_differential_mode = outcome.report.differential_mode;
+        let realtime = actual_differential_mode == Some(DifferentialMode::Realtime);
         let ok = outcome.result.is_ok();
         let mutated = outcome.report.bytes_written > 0
             || outcome.report.bytes_erased > 0
@@ -3061,10 +3090,10 @@ impl Worker {
             buffers.invalidate_read(range);
         }
         self.finish_operation("写入完成", "写入失败", outcome);
-        if mutated || differential {
+        if mutated || differential || skip_blank {
             self.emit_buffer();
         }
-        match (differential_mode, ok) {
+        match (actual_differential_mode, ok) {
             (Some(DifferentialMode::Realtime), true) => {
                 if mutated {
                     self.log(
@@ -3083,6 +3112,15 @@ impl Worker {
                     );
                 } else {
                     self.log("全量差分完成；无差异，未修改芯片");
+                }
+            }
+            (None, true) if skip_blank => {
+                if mutated {
+                    self.log(
+                        "跳空写入完成；芯片已修改，读出缓冲在该范围的基线已失效；如需再次差分写入请先重新读取",
+                    );
+                } else {
+                    self.log("跳空写入完成；写入缓冲目标范围全为 0xFF，未修改芯片");
                 }
             }
             (None, _) if mutated => {
@@ -3105,6 +3143,7 @@ impl Worker {
             fast_verify: false,
             preserve_outside,
             write_mode: WriteMode::Full,
+            skip_blank: false,
         };
         let mut progress = progress_callback(Arc::clone(&self.sink), &chip);
         let outcome = {
@@ -3127,6 +3166,7 @@ impl Worker {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn preview_lines(
         &self,
         chip: &ChipSpec,
@@ -3135,10 +3175,46 @@ impl Worker {
         preserve_outside: bool,
         verify: bool,
         differential: bool,
+        skip_blank: bool,
     ) -> std::result::Result<Vec<String>, Error> {
         let preview = PlanPreview::for_range(chip, mode, range, preserve_outside, verify)?;
         let mut lines = format_preview(&preview);
-        if mode == PlanMode::Write && differential {
+        if mode == PlanMode::Write && skip_blank {
+            if differential {
+                lines.push(
+                    "写入模式: 跳空写入（同时勾选了差分写入，但不会自动查空；跳空路径直接编程非全 FF 页，不执行差分 RMW）"
+                        .into(),
+                );
+            } else {
+                lines.push(
+                    "写入模式: 跳空写入（从写入缓冲判定并跳过全 0xFF 页，不读改写、不擦除）".into(),
+                );
+            }
+            let Some(buffers) = &self.buffers else {
+                return Err(Error::InvalidArgument("缓冲区不可用".into()));
+            };
+            let data = buffers
+                .write_buffer()
+                .get(range.offset, range.len as usize)?;
+            let non_ff = data.iter().filter(|byte| **byte != 0xFF).count() as u64;
+            lines.push(format!(
+                "跳空数据: 写入缓冲全 0xFF 字节 {}，非 0xFF 字节 {}",
+                fmt_size(data.len() as u64 - non_ff),
+                fmt_size(non_ff)
+            ));
+            if differential {
+                lines.push(
+                    "提示: 不会自动查空，请先自行确认芯片为空（可先执行查空/擦除）；如芯片可能非空，请关闭“跳空”以执行差分 RMW。"
+                        .into(),
+                );
+            } else {
+                lines.push(
+                    "提示: 跳空模式假设芯片在跳过区域已为空白；如不确定请先执行查空，或改为差分写入。"
+                        .into(),
+                );
+            }
+        }
+        if mode == PlanMode::Write && differential && !skip_blank {
             let Some(buffers) = &self.buffers else {
                 return Err(Error::InvalidArgument("缓冲区不可用".into()));
             };
@@ -3190,12 +3266,21 @@ impl Worker {
         preserve_outside: bool,
         verify: bool,
         differential: bool,
+        skip_blank: bool,
     ) {
         let Some(chip) = &self.chip else {
             self.error("计划预览失败", "尚未选择芯片");
             return;
         };
-        match self.preview_lines(chip, mode, range, preserve_outside, verify, differential) {
+        match self.preview_lines(
+            chip,
+            mode,
+            range,
+            preserve_outside,
+            verify,
+            differential,
+            skip_blank,
+        ) {
             Ok(lines) => {
                 for line in &lines {
                     self.log(format!("计划: {line}"));
@@ -3213,6 +3298,7 @@ impl Worker {
         preserve_outside: bool,
         verify: bool,
         differential: bool,
+        skip_blank: bool,
     ) {
         let Some(chip) = &self.chip else {
             self.error("生成操作计划失败", "尚未选择芯片");
@@ -3222,7 +3308,15 @@ impl Worker {
             ConfirmAction::Write => PlanMode::Write,
             ConfirmAction::Erase => PlanMode::Erase,
         };
-        match self.preview_lines(chip, mode, range, preserve_outside, verify, differential) {
+        match self.preview_lines(
+            chip,
+            mode,
+            range,
+            preserve_outside,
+            verify,
+            differential,
+            skip_blank,
+        ) {
             Ok(lines) => self.emit(Event::ConfirmPreview { action, lines }),
             Err(err) => self.error("生成操作计划失败", &err.to_string()),
         }
@@ -3600,6 +3694,13 @@ fn format_report(report: &OperationReport) -> Vec<String> {
         lines.push(format!(
             "  写入缓冲: {}",
             format_verify_buffer_status(result.write_buffer)
+        ));
+    }
+    if report.skipped_blank_pages > 0 {
+        lines.push(format!(
+            "跳空跳过: {} 页（{}）",
+            report.skipped_blank_pages,
+            fmt_size(report.skipped_blank_bytes)
         ));
     }
     if let Some(mode) = report.differential_mode {

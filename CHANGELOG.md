@@ -15,6 +15,11 @@ First public release under the OmniProg-rs name.
   release packaging checks that exclude firmware and local-only material.
 - Added Windows CI for formatting, clippy, tests, database validation, license
   checks and release packaging.
+- Added a separate skip-blank (跳空, `--skip-blank`) write option for SPI NOR:
+  all-`0xFF` pages judged from the write buffer are skipped and remaining pages
+  are programmed directly without erase or read-modify-write. When combined
+  with differential write, skip-blank runs directly without an automatic blank
+  check and emits a log reminder so the user can confirm blankness separately.
 - Added English and Chinese READMEs and a concise public architecture overview.
 
 Known limitations:

@@ -66,6 +66,13 @@ The core keeps a read-only readback buffer and an editable write buffer.
   for changed erase units. Otherwise it reads and processes erase units
   on-demand (realtime differential). Unedited write bytes are synchronized from
   the readback baseline.
+- **Skip-blank (跳空)** is a separate write option: all-0xFF pages are judged
+  from the write buffer and skipped, while remaining SPI NOR pages are
+  programmed directly without erase or read-modify-write, assuming the skipped
+  chip areas are already blank. When both skip-blank and differential write are
+  selected, skip-blank runs directly and no automatic blank check is performed;
+  the log only reminds the user to confirm blankness first (for example with an
+  explicit blank check or the automatic erase/blank-check sequence).
 - **Erase** removes only the minimal erase units overlapping the requested range
   and restores bytes outside the requested range when needed.
 - **Verify** reads the chip once into temporary storage without modifying either

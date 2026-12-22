@@ -224,6 +224,7 @@ fn spi_nor_erase_preserve_outside_and_blank_check() {
             fast_verify: false,
             preserve_outside: true,
             write_mode: WriteMode::Full,
+            skip_blank: false,
         },
         &mut noop,
     );
@@ -1333,6 +1334,299 @@ fn raw_erase_commands(log: &[Vec<u8>]) -> Vec<(u8, Option<u64>)> {
             Some((opcode, address))
         })
         .collect()
+}
+
+fn raw_page_programs(log: &[Vec<u8>]) -> Vec<(u64, usize)> {
+    log.iter()
+        .filter_map(|transaction| {
+            if transaction.first() != Some(&0x02) || transaction.len() < 5 {
+                return None;
+            }
+            let address = (u64::from(transaction[1]) << 16)
+                | (u64::from(transaction[2]) << 8)
+                | u64::from(transaction[3]);
+            Some((address, transaction.len() - 4))
+        })
+        .collect()
+}
+
+#[test]
+fn full_write_skip_blank_skips_all_ff_pages_when_enabled() {
+    let chip = spi_nor_chip(64 * 1024, 4096, false);
+    let range = ByteRange::new(0, 0x1000); // 16 pages
+    for (skip_blank, expected_pages, expected_written, expected_skipped) in [
+        (false, 16usize, 4096u64, 0u64),
+        (true, 2usize, 512u64, 14u64),
+    ] {
+        let mut mock = MockProgrammer::for_chip(&chip).unwrap();
+        mock.as_spi_nor_mut().unwrap().memory = vec![0xFF; chip.size_bytes as usize];
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut session = ProgrammerSession::new(Box::new(RecordingProgrammer {
+            inner: mock,
+            spi_log: Arc::clone(&log),
+        }));
+        let layout = ImageLayout::for_chip(&chip).unwrap();
+        let mut buffers = DualBuffer::new(layout).unwrap();
+        buffers
+            .write_buffer_mut()
+            .write_range(0, &[0x12, 0x34])
+            .unwrap();
+        buffers
+            .write_buffer_mut()
+            .write_range(0x200, &[0x56])
+            .unwrap();
+
+        let outcome = session.write(
+            &chip,
+            range,
+            &buffers,
+            OperationOptions {
+                verify: false,
+                write_mode: WriteMode::Full,
+                skip_blank,
+                ..Default::default()
+            },
+            &mut noop,
+        );
+        let report = outcome.into_result().unwrap();
+        assert_eq!(report.bytes_written, expected_written);
+        assert_eq!(report.bytes_erased, 0);
+        assert_eq!(report.bytes_read, 0);
+        assert_eq!(report.skipped_blank_pages, expected_skipped);
+        assert_eq!(report.skipped_blank_bytes, expected_skipped * 256);
+        assert!(raw_erase_commands(&log.lock().unwrap()).is_empty());
+        let programs = raw_page_programs(&log.lock().unwrap());
+        assert_eq!(programs.len(), expected_pages);
+        if skip_blank {
+            assert_eq!(programs, vec![(0, 256), (0x200, 256)]);
+            assert!(report.notes.iter().any(|note| {
+                note.starts_with("跳空写入：")
+                    && note.contains("跳过 14 个全 FF 页")
+                    && note.contains("直接编程 2 页")
+            }));
+        } else {
+            assert!(report.notes.iter().all(|note| !note.starts_with("跳空")));
+        }
+
+        let mut actual = DualBuffer::new(ImageLayout::for_chip(&chip).unwrap()).unwrap();
+        read_all(&mut session, &chip, &mut actual);
+        let mut expected = vec![0xFF; chip.size_bytes as usize];
+        expected[0] = 0x12;
+        expected[1] = 0x34;
+        expected[0x200] = 0x56;
+        assert_eq!(actual.read_buffer().main(), expected.as_slice());
+    }
+}
+
+#[test]
+fn raw_skip_blank_with_differential_does_not_auto_blank_check_or_rmw() {
+    let chip = spi_nor_chip(64 * 1024, 4096, false);
+    let mut mock = MockProgrammer::for_chip(&chip).unwrap();
+    mock.as_spi_nor_mut().unwrap().memory = vec![0xFF; chip.size_bytes as usize];
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut session = ProgrammerSession::new(Box::new(RecordingProgrammer {
+        inner: mock,
+        spi_log: Arc::clone(&log),
+    }));
+    let layout = ImageLayout::for_chip(&chip).unwrap();
+    let mut buffers = DualBuffer::new(layout).unwrap();
+    // No pre-read: combined skip-blank must not require a read baseline or
+    // perform an automatic blank check/RMW.
+    let range = ByteRange::new(0, 0x2000); // 32 pages
+    buffers
+        .write_buffer_mut()
+        .write_range(5, &[0x00, 0x22])
+        .unwrap();
+    buffers
+        .write_buffer_mut()
+        .write_range(0x1105, &[0x00, 0x2A])
+        .unwrap();
+    let outcome = session.write_differential_auto(
+        &chip,
+        range,
+        &mut buffers,
+        OperationOptions {
+            verify: false,
+            write_mode: WriteMode::Differential,
+            skip_blank: true,
+            ..Default::default()
+        },
+        &mut noop,
+    );
+    let report = outcome.into_result().unwrap();
+    assert_eq!(report.differential_mode, None);
+    assert_eq!(report.bytes_read, 0);
+    assert_eq!(report.bytes_erased, 0);
+    assert_eq!(report.bytes_written, 512);
+    assert_eq!(report.skipped_blank_pages, 30);
+    assert_eq!(report.skipped_blank_bytes, 30 * 256);
+    assert!(raw_erase_commands(&log.lock().unwrap()).is_empty());
+    assert_eq!(
+        raw_page_programs(&log.lock().unwrap()),
+        vec![(0, 256), (0x1100, 256)]
+    );
+    assert!(report.notes.iter().any(|note| {
+        note.starts_with("跳空+差分：") && note.contains("不会自动查空")
+    }));
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|note| note.starts_with("跳空写入：") && note.contains("跳过 30 个全 FF 页"))
+    );
+
+    let mut actual = DualBuffer::new(ImageLayout::for_chip(&chip).unwrap()).unwrap();
+    read_all(&mut session, &chip, &mut actual);
+    let mut expected = vec![0xFF; chip.size_bytes as usize];
+    expected[5] = 0x00;
+    expected[6] = 0x22;
+    expected[0x1105] = 0x00;
+    expected[0x1106] = 0x2A;
+    assert_eq!(actual.read_buffer().main(), expected.as_slice());
+}
+
+#[test]
+fn high_level_skip_blank_with_differential_skips_without_auto_blank_check() {
+    let chip = spi_nor_chip(64 * 1024, 4096, false);
+    let range = ByteRange::new(0, 0x2000); // 32 pages
+    let mut mock = HighLevelMock::new(&chip, ChipFamily::SpiNor, vec![0xEF, 0x40, 0x15])
+        .with_partial_erase()
+        .with_fast_verify()
+        .with_fast_blank_check();
+    mock.memory = vec![0xFF; chip.size_bytes as usize];
+    let reads = Arc::clone(&mock.read_calls);
+    let fast_verify = Arc::clone(&mock.fast_verify_calls);
+    let fast_blank = Arc::clone(&mock.fast_blank_check_calls);
+    let mut session = ProgrammerSession::new(Box::new(mock));
+    let layout = ImageLayout::for_chip(&chip).unwrap();
+    let mut buffers = DualBuffer::new(layout).unwrap();
+    buffers
+        .write_buffer_mut()
+        .write_range(0, &[0x12, 0x34])
+        .unwrap();
+    buffers
+        .write_buffer_mut()
+        .write_range(0x1105, &[0x00, 0x22])
+        .unwrap();
+
+    let outcome = session.write_differential_auto(
+        &chip,
+        range,
+        &mut buffers,
+        OperationOptions {
+            verify: true,
+            fast_verify: true,
+            write_mode: WriteMode::Differential,
+            skip_blank: true,
+            ..Default::default()
+        },
+        &mut noop,
+    );
+    let report = outcome.into_result().unwrap();
+    assert_eq!(
+        fast_blank.load(Ordering::SeqCst),
+        0,
+        "skip-blank + differential must not blank-check automatically"
+    );
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        0,
+        "direct skip-blank and fast verify must not stream USB reads"
+    );
+    assert_eq!(fast_verify.load(Ordering::SeqCst), 1);
+    assert_eq!(report.differential_mode, None);
+    assert_eq!(report.bytes_erased, 0);
+    assert_eq!(report.bytes_written, 512);
+    assert_eq!(report.skipped_blank_pages, 30);
+    assert_eq!(report.skipped_blank_bytes, 30 * 256);
+    assert!(report.verified);
+    assert_eq!(
+        report.verify_crc32,
+        Some(omniprog_core::crc32(
+            buffers
+                .write_buffer()
+                .get(range.offset, range.len as usize)
+                .unwrap()
+        ))
+    );
+    assert!(report.notes.iter().any(|note| {
+        note.starts_with("跳空+差分：") && note.contains("不会自动查空")
+    }));
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|note| note.starts_with("跳空写入：") && note.contains("跳过 30 个全 FF 页"))
+    );
+
+    let expected = {
+        let mut expected = vec![0xFF; chip.size_bytes as usize];
+        expected[0] = 0x12;
+        expected[1] = 0x34;
+        expected[0x1105] = 0x00;
+        expected[0x1106] = 0x22;
+        expected
+    };
+    let mut actual = DualBuffer::new(ImageLayout::for_chip(&chip).unwrap()).unwrap();
+    read_all(&mut session, &chip, &mut actual);
+    assert_eq!(actual.read_buffer().main(), expected.as_slice());
+}
+
+#[test]
+fn skip_blank_full_with_verify_detects_nonblank_skipped_chip() {
+    let chip = spi_nor_chip(4096, 4096, false);
+    let mut mock = MockProgrammer::for_chip(&chip).unwrap();
+    mock.as_spi_nor_mut().unwrap().memory = vec![0xAA; 4096];
+    let mut session = ProgrammerSession::new(Box::new(mock));
+    let layout = ImageLayout::for_chip(&chip).unwrap();
+    let buffers = DualBuffer::new(layout).unwrap();
+    let outcome = session.write(
+        &chip,
+        ByteRange::full(chip.size_bytes),
+        &buffers,
+        OperationOptions {
+            verify: true,
+            write_mode: WriteMode::Full,
+            skip_blank: true,
+            ..Default::default()
+        },
+        &mut noop,
+    );
+    assert!(matches!(
+        outcome.result,
+        Err(Error::VerifyMismatch {
+            offset: 0,
+            expected: 0xFF,
+            actual: 0xAA
+        })
+    ));
+    assert_eq!(outcome.report.bytes_written, 0);
+    assert_eq!(outcome.report.bytes_erased, 0);
+    assert_eq!(outcome.report.skipped_blank_pages, 16);
+    assert!(!outcome.report.verified);
+}
+
+#[test]
+fn skip_blank_is_rejected_for_non_spi_nor() {
+    let chip = i2c_chip(4096, 16);
+    let mock = MockProgrammer::for_chip(&chip).unwrap();
+    let mut session = ProgrammerSession::new(Box::new(mock));
+    let layout = ImageLayout::for_chip(&chip).unwrap();
+    let buffers = DualBuffer::new(layout).unwrap();
+    let outcome = session.write(
+        &chip,
+        ByteRange::new(0, 64),
+        &buffers,
+        OperationOptions {
+            verify: false,
+            write_mode: WriteMode::Full,
+            skip_blank: true,
+            ..Default::default()
+        },
+        &mut noop,
+    );
+    assert!(matches!(outcome.result, Err(Error::Unsupported(_))));
+    assert_eq!(outcome.report.bytes_written, 0);
 }
 
 #[test]

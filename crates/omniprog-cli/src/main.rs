@@ -160,6 +160,13 @@ enum Command {
         /// Accepted for compatibility; differential write is now the default.
         #[arg(long, hide = true)]
         differential: bool,
+        /// Skip all-0xFF pages judged from the write buffer (跳空) and program
+        /// the remaining pages directly without read-modify-write. The chip is
+        /// assumed already blank where pages are skipped; no automatic blank
+        /// check is performed. When combined with differential write (default),
+        /// skip-blank still runs directly and only emits a log reminder.
+        #[arg(long)]
+        skip_blank: bool,
         /// Save a per-block backup here before modifying the chip.
         #[arg(long)]
         backup_dir: Option<PathBuf>,
@@ -525,6 +532,12 @@ fn print_report(report: &OperationReport, ok: bool) {
     if report.skipped_units > 0 {
         parts.push(format!("skipped {}", report.skipped_units));
     }
+    if report.skipped_blank_pages > 0 {
+        parts.push(format!(
+            "blank pages skipped {} ({} B)",
+            report.skipped_blank_pages, report.skipped_blank_bytes
+        ));
+    }
     if report.verified {
         parts.push("verified".into());
     }
@@ -816,6 +829,7 @@ fn run(cli: &Cli) -> Result<()> {
             slow_verify,
             full,
             differential,
+            skip_blank,
             backup_dir,
         } => {
             let chip = select_chip(cli, &db)?;
@@ -836,6 +850,7 @@ fn run(cli: &Cli) -> Result<()> {
                 } else {
                     WriteMode::Full
                 },
+                skip_blank,
             };
             for segment in segments {
                 if segment.len == 0 {
@@ -897,6 +912,7 @@ fn run(cli: &Cli) -> Result<()> {
                 fast_verify: false,
                 preserve_outside,
                 write_mode: WriteMode::Full,
+                skip_blank: false,
             };
             let mut session = open_session(cli, &chip)?;
             let mut progress = progress_printer();

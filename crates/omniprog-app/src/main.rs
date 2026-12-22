@@ -86,6 +86,7 @@ struct ConfirmState {
     verify: bool,
     preserve_outside: bool,
     differential: bool,
+    skip_blank: bool,
     lines: Vec<String>,
 }
 
@@ -102,6 +103,7 @@ struct PendingConfirm {
     verify: bool,
     preserve_outside: bool,
     differential: bool,
+    skip_blank: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -405,6 +407,7 @@ enum Message {
     ConfirmClosed(ContentDialogResult),
     VerifyChanged(Option<bool>),
     DifferentialChanged(Option<bool>),
+    SkipBlankChanged(Option<bool>),
     SelectHexTab(HexTab),
     RefreshSecurity,
     WriteSecurityRegister,
@@ -590,6 +593,7 @@ struct OmniProgApp {
     // Operation options and status
     verify_enabled: bool,
     differential_write: bool,
+    skip_blank_write: bool,
     busy: bool,
     firmware_updating: bool,
     cancel_requested: bool,
@@ -725,6 +729,7 @@ impl OmniProgApp {
                     range,
                     verify: false,
                     differential,
+                    skip_blank: self.skip_blank_write,
                     fast_verify: false,
                 });
             }
@@ -794,14 +799,27 @@ impl OmniProgApp {
             range.offset,
             range.end().unwrap_or(range.offset)
         ));
-        if self.auto_write && self.differential_write {
-            if self.auto_erase {
-                self.push_log(
-                    "自动序列包含擦除：擦除后芯片为全 FF，差分写入会自动跳过目标中的 FF 字节"
+        if self.auto_write {
+            match (self.differential_write, self.skip_blank_write) {
+                (true, true) => self.push_log(
+                    "自动写入步骤同时勾选跳空与差分：不会自动查空，直接按跳空写入执行；请确认芯片已为空（可启用自动序列中的查空步骤）"
                         .into(),
-                );
-            } else {
-                self.push_log("自动写入步骤使用差分写入模式".into());
+                ),
+                (true, false) => {
+                    if self.auto_erase {
+                        self.push_log(
+                            "自动序列包含擦除：擦除后芯片为全 FF，差分写入会自动跳过目标中的 FF 字节"
+                                .into(),
+                        );
+                    } else {
+                        self.push_log("自动写入步骤使用差分写入模式".into());
+                    }
+                }
+                (false, true) => self.push_log(
+                    "自动写入步骤使用跳空写入：从写入缓冲跳过全 FF 页并直接写入非空页（不读改写）"
+                        .into(),
+                ),
+                (false, false) => {}
             }
         }
         self.auto_range = Some(range);
@@ -2726,6 +2744,7 @@ impl OmniProgApp {
                         verify: pending.verify,
                         preserve_outside: pending.preserve_outside,
                         differential: pending.differential,
+                        skip_blank: pending.skip_blank,
                         lines,
                     });
                 }
@@ -2868,6 +2887,7 @@ impl Component for OmniProgApp {
             security_loading: None,
             verify_enabled: true,
             differential_write: true,
+            skip_blank_write: false,
             busy: false,
             firmware_updating: false,
             cancel_requested: false,
@@ -3366,6 +3386,7 @@ impl Component for OmniProgApp {
                             preserve_outside: true,
                             verify: self.verify_enabled,
                             differential: self.differential_write,
+                            skip_blank: self.skip_blank_write,
                         });
                     }
                     Err(err) => self.local_error("范围无效", &err),
@@ -3476,12 +3497,14 @@ impl Component for OmniProgApp {
                         self.focus_buffer_view(BufferView::Write);
                         let verify = self.verify_enabled;
                         let differential = self.differential_write;
+                        let skip_blank = self.skip_blank_write;
                         self.pending_confirm = Some(PendingConfirm {
                             action: ConfirmAction::Write,
                             range,
                             verify,
                             preserve_outside: true,
                             differential,
+                            skip_blank,
                         });
                         self.service.send(Command::ConfirmRequest {
                             action: ConfirmAction::Write,
@@ -3489,6 +3512,7 @@ impl Component for OmniProgApp {
                             preserve_outside: true,
                             verify,
                             differential,
+                            skip_blank,
                         });
                     }
                     Err(err) => self.local_error("范围无效", &err),
@@ -3509,6 +3533,7 @@ impl Component for OmniProgApp {
                             verify,
                             preserve_outside,
                             differential: false,
+                            skip_blank: false,
                         });
                         self.service.send(Command::ConfirmRequest {
                             action: ConfirmAction::Erase,
@@ -3516,6 +3541,7 @@ impl Component for OmniProgApp {
                             preserve_outside,
                             verify,
                             differential: false,
+                            skip_blank: false,
                         });
                     }
                     Err(err) => self.local_error("范围无效", &err),
@@ -3528,15 +3554,17 @@ impl Component for OmniProgApp {
                 if result == ContentDialogResult::Primary {
                     match confirm.action {
                         ConfirmAction::Write => {
-                            self.start_busy(if confirm.differential {
-                                "差分写入"
-                            } else {
-                                "写入"
+                            self.start_busy(match (confirm.differential, confirm.skip_blank) {
+                                (true, true) => "跳空+差分写入",
+                                (true, false) => "差分写入",
+                                (false, true) => "跳空写入",
+                                (false, false) => "写入",
                             });
                             self.service.send(Command::Write {
                                 range: confirm.range,
                                 verify: confirm.verify,
                                 differential: confirm.differential,
+                                skip_blank: confirm.skip_blank,
                                 fast_verify: self.can_fast_verify() && confirm.verify,
                             });
                         }
@@ -3555,6 +3583,7 @@ impl Component for OmniProgApp {
             }
             Message::VerifyChanged(value) => self.verify_enabled = value.unwrap_or(false),
             Message::DifferentialChanged(value) => self.differential_write = value.unwrap_or(false),
+            Message::SkipBlankChanged(value) => self.skip_blank_write = value.unwrap_or(false),
             Message::SelectHexTab(tab) => self.select_hex_tab(tab),
             Message::RefreshSecurity => self.refresh_security(),
             Message::WriteSecurityRegister => self.request_write_security_register(),
@@ -4375,15 +4404,26 @@ impl Component for OmniProgApp {
 
         // ---- Left sidebar: SFDP, NAND and operation options ----
         let option_children: Vec<View> = vec![
-            section_title("操作选项").into(),
             Grid::new()
-                .columns([
-                    GridLength::Auto,
-                    GridLength::Auto,
-                    GridLength::STAR,
-                    GridLength::Auto,
-                ])
-                .column_spacing(6.0)
+                .columns([GridLength::STAR, GridLength::Auto])
+                .children((
+                    section_title("操作选项")
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .grid_column(0),
+                    compact_action_button(
+                        "测速",
+                        ButtonTone::Green,
+                        dark,
+                        can_op,
+                        context.message(Message::Benchmark),
+                    )
+                    .grid_column(1)
+                    .tooltip("对芯片执行只读吞吐测试并显示速率"),
+                ))
+                .into(),
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(6.0)
                 .children((
                     CheckBox::new()
                         .content("写后校验")
@@ -4391,8 +4431,7 @@ impl Component for OmniProgApp {
                         .is_checked(self.verify_enabled)
                         .is_enabled(idle)
                         .on_is_checked_changed(context.callback(Message::VerifyChanged))
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .grid_column(0),
+                        .vertical_alignment(VerticalAlignment::Center),
                     CheckBox::new()
                         .content("差分写入")
                         .automation_name("差分写入")
@@ -4400,17 +4439,18 @@ impl Component for OmniProgApp {
                         .is_checked(self.differential_write)
                         .is_enabled(idle)
                         .on_is_checked_changed(context.callback(Message::DifferentialChanged))
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .grid_column(1),
-                    Button::new()
-                        .content("测速")
-                        .automation_name("测速")
+                        .vertical_alignment(VerticalAlignment::Center),
+                    CheckBox::new()
+                        .content("跳空")
+                        .automation_name("跳空")
                         .min_width(0.0)
-                        .padding(Thickness::xy(8.0, 2.0))
-                        .is_enabled(can_op)
-                        .on_click(context.message(Message::Benchmark))
+                        .is_checked(self.skip_blank_write)
+                        .is_enabled(idle)
+                        .on_is_checked_changed(context.callback(Message::SkipBlankChanged))
                         .vertical_alignment(VerticalAlignment::Center)
-                        .grid_column(3),
+                        .tooltip(
+                            "跳空写入：从写入缓冲判定并跳过全 FF 页，直接写入其余页（不读改写）。与差分写入同时勾选时不会自动查空，仍按跳空写入执行并在日志提示；请先自行确认芯片为空（查空/擦除），否则请关闭跳空以使用差分 RMW。",
+                        ),
                 ))
                 .into(),
         ];
@@ -4990,15 +5030,19 @@ impl Component for OmniProgApp {
                 .on_closed(context.callback(Message::XtwFirmwareConfirmClosed));
             root.content_dialog(dialog)
         } else if let Some(confirm) = &self.confirm {
-            let title = match (confirm.action, confirm.differential) {
-                (ConfirmAction::Write, true) => "确认差分写入",
-                (ConfirmAction::Write, false) => "确认写入",
-                (ConfirmAction::Erase, _) => "确认擦除",
+            let title = match (confirm.action, confirm.differential, confirm.skip_blank) {
+                (ConfirmAction::Write, true, true) => "确认跳空+差分写入",
+                (ConfirmAction::Write, true, false) => "确认差分写入",
+                (ConfirmAction::Write, false, true) => "确认跳空写入",
+                (ConfirmAction::Write, false, false) => "确认写入",
+                (ConfirmAction::Erase, _, _) => "确认擦除",
             };
-            let primary = match (confirm.action, confirm.differential) {
-                (ConfirmAction::Write, true) => "执行差分写入",
-                (ConfirmAction::Write, false) => "执行写入",
-                (ConfirmAction::Erase, _) => "执行擦除",
+            let primary = match (confirm.action, confirm.differential, confirm.skip_blank) {
+                (ConfirmAction::Write, true, true) => "执行跳空+差分写入",
+                (ConfirmAction::Write, true, false) => "执行差分写入",
+                (ConfirmAction::Write, false, true) => "执行跳空写入",
+                (ConfirmAction::Write, false, false) => "执行写入",
+                (ConfirmAction::Erase, _, _) => "执行擦除",
             };
             let dialog = ContentDialog::new()
                 .is_open(true)

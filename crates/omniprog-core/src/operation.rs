@@ -95,6 +95,14 @@ pub struct OperationOptions {
     pub preserve_outside: bool,
     /// Full write or differential write against the read buffer.
     pub write_mode: WriteMode,
+    /// Skip blank (all-0xFF) pages/areas judged from the write buffer.
+    ///
+    /// Non-blank pages are programmed directly without erase, read-modify-write
+    /// or an automatic blank check; skipped blank areas are assumed to already
+    /// be erased on the chip. This direct path takes precedence when combined
+    /// with `WriteMode::Differential` (a log note reminds the user that no
+    /// blank check ran); the user decides whether to confirm blankness first.
+    pub skip_blank: bool,
 }
 
 impl Default for OperationOptions {
@@ -104,6 +112,7 @@ impl Default for OperationOptions {
             fast_verify: false,
             preserve_outside: true,
             write_mode: WriteMode::Full,
+            skip_blank: false,
         }
     }
 }
@@ -226,6 +235,10 @@ pub struct OperationReport {
     pub bytes_written: u64,
     pub bytes_erased: u64,
     pub skipped_units: u64,
+    /// All-0xFF pages skipped by a direct skip-blank write.
+    pub skipped_blank_pages: u64,
+    /// Page bytes skipped by a direct skip-blank write.
+    pub skipped_blank_bytes: u64,
     pub backup: Option<Backup>,
     pub bad_blocks: Vec<u64>,
     pub ecc_corrected_pages: u64,
@@ -252,6 +265,8 @@ impl OperationReport {
             bytes_written: 0,
             bytes_erased: 0,
             skipped_units: 0,
+            skipped_blank_pages: 0,
+            skipped_blank_bytes: 0,
             backup: None,
             bad_blocks: Vec::new(),
             ecc_corrected_pages: 0,
@@ -322,6 +337,16 @@ fn ensure_fast_verify_supported(
             "当前编程器/固件不支持固件内快速校验（需要 XTW-5 .8C/.8K/.8P 固件与 SPI NOR 芯片）"
                 .into(),
         ));
+    }
+    Ok(())
+}
+
+fn ensure_skip_blank_supported(chip: &ChipSpec, options: &OperationOptions) -> Result<()> {
+    if options.skip_blank && !matches!(chip.geometry, ChipGeometry::SpiNor { .. }) {
+        return Err(Error::Unsupported(format!(
+            "{}: 跳空写入目前仅支持 SPI NOR 芯片",
+            chip.name
+        )));
     }
     Ok(())
 }
@@ -598,6 +623,12 @@ impl ProgrammerSession {
                 validate_buffers(chip, buffers)?;
                 range.validate(chip.size_bytes, "write")?;
                 ensure_fast_verify_supported(prog, chip, &options)?;
+                ensure_skip_blank_supported(chip, &options)?;
+                if options.skip_blank {
+                    return skip_blank_direct_write(
+                        prog, chip, range, buffers, &options, cancel, report, modified, p,
+                    );
+                }
                 if options.write_mode == WriteMode::Differential {
                     report.differential_mode = Some(DifferentialMode::FullRange);
                 }
@@ -684,6 +715,12 @@ impl ProgrammerSession {
                 validate_buffers(chip, buffers)?;
                 range.validate(chip.size_bytes, "write")?;
                 ensure_fast_verify_supported(prog, chip, &options)?;
+                ensure_skip_blank_supported(chip, &options)?;
+                if options.skip_blank {
+                    return skip_blank_direct_write(
+                        prog, chip, range, buffers, &options, cancel, report, modified, p,
+                    );
+                }
                 report.differential_mode = Some(DifferentialMode::FullRange);
                 buffers.require_read_coverage(range)?;
                 if range.len != 0 {
@@ -724,6 +761,12 @@ impl ProgrammerSession {
                 validate_buffers(chip, buffers)?;
                 range.validate(chip.size_bytes, "write")?;
                 ensure_fast_verify_supported(prog, chip, &options)?;
+                ensure_skip_blank_supported(chip, &options)?;
+                if options.skip_blank {
+                    return skip_blank_direct_write(
+                        prog, chip, range, buffers, &options, cancel, report, modified, p,
+                    );
+                }
                 report.differential_mode = Some(DifferentialMode::Realtime);
                 let segments = differential_segments(chip, range)?;
                 let total_segments = segments.len();
@@ -1055,6 +1098,7 @@ impl ProgrammerSession {
                         fast_verify: false,
                         preserve_outside: true,
                         write_mode: WriteMode::Differential,
+                        skip_blank: false,
                     };
                     {
                         let mut rmw_progress = |event: Progress| {
@@ -2137,6 +2181,60 @@ struct ModifySink<'a> {
     progress: &'a mut dyn FnMut(Progress),
 }
 
+/// Direct skip-blank write path. Blankness is judged solely from the write
+/// buffer: all-0xFF pages are skipped and remaining pages are programmed
+/// directly, with no read, erase, blank check or differential RMW. When the
+/// user also selected differential write, only a log note reminds them that
+/// blank checking was not performed automatically.
+#[allow(clippy::too_many_arguments)]
+fn skip_blank_direct_write(
+    prog: &mut dyn Programmer,
+    chip: &ChipSpec,
+    range: ByteRange,
+    buffers: &DualBuffer,
+    options: &OperationOptions,
+    cancel: &CancelToken,
+    report: &mut OperationReport,
+    modified: &mut bool,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<()> {
+    if range.len == 0 {
+        return Ok(());
+    }
+    if options.write_mode == WriteMode::Differential {
+        report.notes.push(
+            "跳空+差分：不会自动查空，直接按写入缓冲执行跳空写入；请先确认芯片为空（可先执行查空/擦除），否则请关闭跳空以使用差分 RMW".into(),
+        );
+    }
+    let desired = buffers
+        .write_buffer()
+        .get(range.offset, range.len as usize)?;
+    let desired_spare = buffers
+        .write_buffer()
+        .spare_edited()
+        .then(|| buffers.write_buffer().spare());
+    let mut direct_options = *options;
+    direct_options.write_mode = WriteMode::Full;
+    let mut sink = ModifySink {
+        cancel,
+        report,
+        modified,
+        progress,
+    };
+    modify_chip(
+        prog,
+        chip,
+        range,
+        Some(desired),
+        ModifyMode::Write,
+        &direct_options,
+        Some(buffers.read_buffer()),
+        desired_spare,
+        &mut sink,
+    )?;
+    Ok(())
+}
+
 /// Split `range` into real-time differential segments aligned to hardware
 /// erase units: SPI NOR erase units (including non-uniform bands) and SPI NAND
 /// blocks, clipped to the requested range. I2C EEPROM and Microwire have no
@@ -2599,6 +2697,10 @@ fn modify_memory_programmer(
                             .sum::<u64>();
                     }
                 }
+            } else if options.skip_blank && matches!(chip.geometry, ChipGeometry::SpiNor { .. }) {
+                direct_skip_blank_memory_programmer(
+                    prog, chip, range, data, cancel, progress, report, modified,
+                )?;
             } else {
                 *modified = true;
                 let mut wp = |p: Progress| {
@@ -2624,6 +2726,58 @@ fn modify_memory_programmer(
             }
         }
     }
+    Ok(())
+}
+
+/// High-level (XTW-5) direct skip-blank write: build NOR pages from the write
+/// buffer, skip all-0xFF pages, and program contiguous non-blank page groups.
+#[allow(clippy::too_many_arguments)]
+fn direct_skip_blank_memory_programmer(
+    prog: &mut dyn Programmer,
+    chip: &ChipSpec,
+    range: ByteRange,
+    data: &[u8],
+    cancel: &CancelToken,
+    progress: &mut dyn FnMut(Progress),
+    report: &mut OperationReport,
+    modified: &mut bool,
+) -> Result<()> {
+    let plan = build_nor_pages(chip, range, data, true)?;
+    record_skip_blank_plan(report, &plan);
+    if plan.pages.is_empty() {
+        return Ok(());
+    }
+    *modified = true;
+    let total: u64 = plan.pages.iter().map(|page| page.data.len() as u64).sum();
+    let mut index = 0usize;
+    while index < plan.pages.len() {
+        let start = plan.pages[index].offset;
+        let mut expected = start;
+        let mut bytes = Vec::new();
+        while index < plan.pages.len() {
+            let page = &plan.pages[index];
+            if page.offset != expected {
+                break;
+            }
+            bytes.extend_from_slice(&page.data);
+            expected += page.data.len() as u64;
+            index += 1;
+        }
+        if bytes.is_empty() {
+            index += 1;
+            continue;
+        }
+        let program_range = ByteRange::new(start, bytes.len() as u64);
+        let mut wp = |p: Progress| {
+            progress(Progress {
+                phase: Phase::Programming,
+                ..progress_in_range(range, p)
+            })
+        };
+        cancel.check()?;
+        prog.write_memory(chip, program_range, &bytes, cancel, &mut wp)?;
+    }
+    report.bytes_written += total;
     Ok(())
 }
 
@@ -2725,17 +2879,18 @@ fn verify_nor_range(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn program_nor_range_pages(
-    prog: &mut dyn Programmer,
+struct NorPagePlan {
+    pages: Vec<PageProgram>,
+    skipped_blank_pages: u64,
+    skipped_blank_bytes: u64,
+}
+
+fn build_nor_pages(
     chip: &ChipSpec,
     range: ByteRange,
     data: &[u8],
-    cancel: &CancelToken,
-    progress: &mut dyn FnMut(Progress),
-    report: &mut OperationReport,
-    modified: &mut bool,
-) -> Result<()> {
+    skip_blank: bool,
+) -> Result<NorPagePlan> {
     let ChipGeometry::SpiNor { page_size, .. } = &chip.geometry else {
         unreachable!()
     };
@@ -2743,12 +2898,19 @@ fn program_nor_range_pages(
     if page == 0 {
         return Err(Error::Protocol("SPI NOR page size is zero".into()));
     }
+    if data.len() as u64 != range.len {
+        return Err(Error::InvalidArgument(
+            "write data length does not match range".into(),
+        ));
+    }
     let end = range
         .offset
         .checked_add(range.len)
         .ok_or_else(|| Error::InvalidArgument("write range overflows u64".into()))?;
     let first_page = range.offset / page * page;
     let mut pages: Vec<PageProgram> = Vec::new();
+    let mut skipped_blank_pages = 0u64;
+    let mut skipped_blank_bytes = 0u64;
     let mut pos = first_page;
     while pos < end {
         let page_end = (pos + page).min(chip.size_bytes);
@@ -2762,7 +2924,10 @@ fn program_nor_range_pages(
             let len = (overlap_end - overlap_start) as usize;
             buf[dst..dst + len].copy_from_slice(&data[src..src + len]);
         }
-        if buf.iter().any(|b| *b != 0xFF) {
+        if skip_blank && buf.iter().all(|byte| *byte == 0xFF) {
+            skipped_blank_pages += 1;
+            skipped_blank_bytes += buf.len() as u64;
+        } else {
             pages.push(PageProgram {
                 offset: pos,
                 data: buf,
@@ -2770,11 +2935,56 @@ fn program_nor_range_pages(
         }
         pos = page_end;
     }
-    if pages.is_empty() {
+    Ok(NorPagePlan {
+        pages,
+        skipped_blank_pages,
+        skipped_blank_bytes,
+    })
+}
+
+fn record_skip_blank_plan(report: &mut OperationReport, plan: &NorPagePlan) {
+    report.skipped_blank_pages += plan.skipped_blank_pages;
+    report.skipped_blank_bytes += plan.skipped_blank_bytes;
+    let programmed_pages = plan.pages.len() as u64;
+    let programmed_bytes: u64 = plan.pages.iter().map(|page| page.data.len() as u64).sum();
+    if plan.pages.is_empty() {
+        report.notes.push(format!(
+            "跳空写入：目标范围内容全为 0xFF，跳过 {} 个空白页（{}），未编程",
+            plan.skipped_blank_pages,
+            crate::fmt_size(plan.skipped_blank_bytes)
+        ));
+    } else {
+        report.notes.push(format!(
+            "跳空写入：跳过 {} 个全 FF 页（{}），直接编程 {} 页（{}）",
+            plan.skipped_blank_pages,
+            crate::fmt_size(plan.skipped_blank_bytes),
+            programmed_pages,
+            crate::fmt_size(programmed_bytes)
+        ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn program_nor_range_pages(
+    prog: &mut dyn Programmer,
+    chip: &ChipSpec,
+    range: ByteRange,
+    data: &[u8],
+    skip_blank: bool,
+    cancel: &CancelToken,
+    progress: &mut dyn FnMut(Progress),
+    report: &mut OperationReport,
+    modified: &mut bool,
+) -> Result<()> {
+    let plan = build_nor_pages(chip, range, data, skip_blank)?;
+    if skip_blank {
+        record_skip_blank_plan(report, &plan);
+    }
+    if plan.pages.is_empty() {
         return Ok(());
     }
     *modified = true;
-    let total: u64 = pages.iter().map(|p| p.data.len() as u64).sum();
+    let total: u64 = plan.pages.iter().map(|p| p.data.len() as u64).sum();
     let mut pp = |p: Progress| {
         progress(Progress {
             phase: Phase::Programming,
@@ -2782,7 +2992,7 @@ fn program_nor_range_pages(
         })
     };
     let mut nor = SpiNor::new(prog, chip)?;
-    nor.program_pages(&pages, cancel, &mut pp)?;
+    nor.program_pages(&plan.pages, cancel, &mut pp)?;
     report.bytes_written += total;
     Ok(())
 }
@@ -2800,7 +3010,17 @@ fn direct_nor_write(
     let modified: &mut bool = &mut *sink.modified;
     let progress: &mut dyn FnMut(Progress) = &mut *sink.progress;
     // Write is literal: program the target pages only, never erase first.
-    program_nor_range_pages(prog, chip, range, data, cancel, progress, report, modified)?;
+    program_nor_range_pages(
+        prog,
+        chip,
+        range,
+        data,
+        options.skip_blank,
+        cancel,
+        progress,
+        report,
+        modified,
+    )?;
     if options.verify {
         verify_nor_range(prog, chip, range, data, cancel, progress, report)?;
     }
