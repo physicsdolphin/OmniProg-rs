@@ -6,15 +6,15 @@ use omniprog_core::operation::{
 };
 use omniprog_core::plan::PlanMode;
 use omniprog_core::{
-    BufferVerifyStatus, ByteRange, CancelToken, ChipDatabase, ChipFamily, ChipSpec, Error,
-    FastBlankCheckResult, Image, MemoryDetection, MemoryPattern, MemoryPatternCheckResult, Phase,
-    Programmer, ProgrammerCapabilities, ProgrammerInfo, Progress, SpiChannelSetting,
+    BufferVerifyStatus, BusStats, ByteRange, CancelToken, ChipDatabase, ChipFamily, ChipSpec,
+    Error, FastBlankCheckResult, Image, MemoryDetection, MemoryPattern, MemoryPatternCheckResult,
+    Phase, Programmer, ProgrammerCapabilities, ProgrammerInfo, Progress, SpiChannelSetting,
     SpiChannelState, VerifyMismatchInfo,
 };
 use omniprog_testkit::MockProgrammer;
 use omniprog_testkit::samples::{i2c_chip, microwire_chip, spi_nand_chip, spi_nor_chip};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 fn noop(_: omniprog_core::Progress) {}
 
@@ -1280,6 +1280,130 @@ fn differential_write_nor_only_touches_changed_units() {
     let mut actual = DualBuffer::new(layout).unwrap();
     read_all(&mut session, &chip, &mut actual);
     assert_eq!(actual.read_buffer().main(), buffers.write_buffer().main());
+}
+
+struct RecordingProgrammer {
+    inner: MockProgrammer,
+    spi_log: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl Programmer for RecordingProgrammer {
+    fn info(&self) -> &ProgrammerInfo {
+        self.inner.info()
+    }
+
+    fn spi_transfer(&mut self, write: &[u8], read_len: usize) -> omniprog_core::Result<Vec<u8>> {
+        self.spi_log.lock().unwrap().push(write.to_vec());
+        self.inner.spi_transfer(write, read_len)
+    }
+
+    fn now(&mut self) -> std::time::Duration {
+        self.inner.now()
+    }
+
+    fn delay(&mut self, duration: std::time::Duration) {
+        self.inner.delay(duration);
+    }
+
+    fn stats(&self) -> BusStats {
+        self.inner.stats()
+    }
+
+    fn reset_stats(&mut self) {
+        self.inner.reset_stats();
+    }
+}
+
+fn raw_erase_commands(log: &[Vec<u8>]) -> Vec<(u8, Option<u64>)> {
+    log.iter()
+        .filter_map(|transaction| {
+            let opcode = *transaction.first()?;
+            if !matches!(opcode, 0x20 | 0x52 | 0xD8 | 0xC7) {
+                return None;
+            }
+            let address = if opcode == 0xC7 || transaction.len() < 4 {
+                None
+            } else {
+                Some(
+                    (u64::from(transaction[1]) << 16)
+                        | (u64::from(transaction[2]) << 8)
+                        | u64::from(transaction[3]),
+                )
+            };
+            Some((opcode, address))
+        })
+        .collect()
+}
+
+#[test]
+fn raw_differential_rmw_erases_only_units_needing_0_to_1_and_restores_outside() {
+    let chip = spi_nor_chip(64 * 1024, 4096, false);
+    let target = ByteRange::new(0x100, 0x1006); // 0x100..0x1106 spans units 0 and 1
+    let mut expected = vec![0xAAu8; chip.size_bytes as usize];
+    expected[0x100] = 0xFF; // 0 -> 1 in unit 0 forces erase
+    expected[0x1005] = 0x00; // 1 -> 0 in unit 1 needs no erase
+
+    for (pre_read, expected_mode) in [
+        (
+            Some(ByteRange::full(chip.size_bytes)),
+            DifferentialMode::FullRange,
+        ),
+        (Some(target), DifferentialMode::FullRange),
+        (None, DifferentialMode::Realtime),
+    ] {
+        let mut mock = MockProgrammer::for_chip(&chip).unwrap();
+        mock.as_spi_nor_mut().unwrap().memory = vec![0xAA; chip.size_bytes as usize];
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut session = ProgrammerSession::new(Box::new(RecordingProgrammer {
+            inner: mock,
+            spi_log: Arc::clone(&log),
+        }));
+        let layout = ImageLayout::for_chip(&chip).unwrap();
+        let mut buffers = DualBuffer::new(layout).unwrap();
+        if let Some(read_range) = pre_read {
+            session
+                .read(&chip, read_range, &mut buffers, &mut noop)
+                .into_result()
+                .unwrap();
+        }
+        buffers
+            .write_buffer_mut()
+            .write_range(0x100, &[0xFF])
+            .unwrap();
+        buffers
+            .write_buffer_mut()
+            .write_range(0x1005, &[0x00])
+            .unwrap();
+
+        let outcome = session.write_differential_auto(
+            &chip,
+            target,
+            &mut buffers,
+            OperationOptions {
+                verify: true,
+                fast_verify: false,
+                ..Default::default()
+            },
+            &mut noop,
+        );
+        let report = outcome.into_result().unwrap();
+        assert_eq!(report.differential_mode, Some(expected_mode));
+        assert!(report.verified);
+        assert_eq!(report.bytes_erased, 4096);
+        assert_eq!(
+            raw_erase_commands(&log.lock().unwrap()),
+            vec![(0x20, Some(0))],
+            "only the unit that needs 0->1 must be erased"
+        );
+
+        let mut actual = DualBuffer::new(ImageLayout::for_chip(&chip).unwrap()).unwrap();
+        read_all(&mut session, &chip, &mut actual);
+        assert_eq!(
+            actual.read_buffer().main(),
+            expected.as_slice(),
+            "RMW must restore bytes outside the target range inside erased units"
+        );
+    }
 }
 
 #[test]
