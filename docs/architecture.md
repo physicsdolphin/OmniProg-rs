@@ -114,6 +114,8 @@ The UI has:
 
 - a connection bar with automatic probing (CH341A backends, XTW-5, then Mock),
   transport-specific controls and a device selector;
+- a title-bar language toggle that switches the whole UI (labels, tooltips,
+  dialogs, existing logs and result text) between Chinese and English at runtime;
 - a chip search pane with candidate selection, detection results and collapsible
   source details;
 - range input in either offset/length or start/end (exclusive) mode;

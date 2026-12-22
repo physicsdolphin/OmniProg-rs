@@ -20,11 +20,14 @@ First public release under the OmniProg-rs name.
   are programmed directly without erase or read-modify-write. When combined
   with differential write, skip-blank runs directly without an automatic blank
   check and emits a log reminder so the user can confirm blankness separately.
+- Added live Chinese/English UI switching from the title bar, covering static
+  labels, dialogs, tooltips, logs, results and error text, with compact English
+  top-bar controls that fit the minimum window width. Existing logs and results
+  update immediately when the language changes.
 - Added English and Chinese READMEs and a concise public architecture overview.
 
 Known limitations:
 
-- The application UI is Chinese-only.
 - Builds are unsigned and there is no installer yet.
 - Real-hardware validation is still incomplete for some transports, security
   register operations and SPI NAND paths.

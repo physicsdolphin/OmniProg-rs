@@ -9,7 +9,7 @@ WinUSB, and a built-in Mock programmer for testing without hardware.
 
 [中文说明](README.zh-CN.md)
 
-> The application UI is currently Chinese-only. Prebuilt packages are unsigned.
+> The application UI supports live Chinese/English switching (default Chinese). Prebuilt packages are unsigned.
 
 ![OmniProg-rs application window](docs/app-screenshot.png)
 
@@ -48,6 +48,8 @@ WinUSB, and a built-in Mock programmer for testing without hardware.
   EEPROM, SPI NAND and clearly-labelled unsupported families, with JEDEC-ID
   grouping and searchable aliases. Every public overlay record carries a pinned
   source URL in its metadata.
+- **Bilingual UI**: switch between Chinese and English at runtime from the title
+  bar; existing logs, results and dialogs update immediately.
 - **CLI**: the same core engine, Mock workflows, CRC32, image conversion, and
   hardware smoke-test commands.
 
@@ -143,14 +145,14 @@ overview.
 
 ## Limitations
 
-- The UI is Chinese-only at this time.
+- The UI defaults to Chinese and can be switched to English at runtime.
 - Real-hardware validation is incomplete for some transports, security-register
   operations and SPI NAND paths; use read-only checks first on sacrificial parts.
 - Unsupported database families are intentionally read-only.
 - XTW-5 firmware is not included, linked or licensed by this project. The
   firmware-update feature only accepts files provided separately by the user;
   obtain firmware from the device vendor.
-- No installer, code signing, automatic updater or English UI yet.
+- No installer, code signing or automatic updater yet.
 
 ## License and credits
 

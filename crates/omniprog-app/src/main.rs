@@ -7,8 +7,10 @@
 //! and protocol work is executed by the `service` worker thread.
 
 mod clipboard;
+mod i18n;
 mod service;
 
+use i18n::Language;
 use omniprog_core::model::ChipFamily;
 use omniprog_core::plan::PlanMode;
 use omniprog_core::range::ByteRange;
@@ -454,6 +456,7 @@ enum Message {
     Benchmark,
     DismissInfo,
     ToggleAlwaysOnTop,
+    ToggleLanguage,
     // Output scroll panes
     LogScroll(ScrollViewMetrics),
     DetailScroll(ScrollViewMetrics),
@@ -635,6 +638,7 @@ struct OmniProgApp {
     _detail_scroll_obs: ElementObservation,
     // UI environment
     dark: bool,
+    language: Language,
     window_width: f64,
     always_on_top: bool,
     // Auto sequence
@@ -2924,6 +2928,7 @@ impl Component for OmniProgApp {
             _log_scroll_obs: log_scroll_obs,
             _detail_scroll_obs: detail_scroll_obs,
             dark: false,
+            language: Language::Zh,
             window_width: 1100.0,
             always_on_top: false,
             auto_panel_open: false,
@@ -3110,8 +3115,8 @@ impl Component for OmniProgApp {
                     return;
                 }
                 let _ = OpenFilePicker::new()
-                    .title("选择 XTW-5 固件更新包 (.iap)")
-                    .filter_extensions("XTW-5 固件包", ["iap"])
+                    .title(i18n::tr("选择 XTW-5 固件更新包 (.iap)"))
+                    .filter_extensions(i18n::tr("XTW-5 固件包"), ["iap"])
                     .filter_all()
                     .request(context, |result| {
                         Message::XtwFirmwarePicked(result.map_err(|e| e.to_string()))
@@ -3397,8 +3402,11 @@ impl Component for OmniProgApp {
                     return;
                 }
                 let _ = OpenFilePicker::new()
-                    .title("加载文件到写入缓冲")
-                    .filter_extensions("固件 / 镜像", ["bin", "rom", "img", "hex", "ihex"])
+                    .title(i18n::tr("加载文件到写入缓冲"))
+                    .filter_extensions(
+                        i18n::tr("固件 / 镜像"),
+                        ["bin", "rom", "img", "hex", "ihex"],
+                    )
                     .filter_all()
                     .request(context, |result| {
                         Message::LoadFilePicked(result.map_err(|e| e.to_string()))
@@ -3426,10 +3434,10 @@ impl Component for OmniProgApp {
                     Ok(range) => {
                         self.pending_save_range = Some(range);
                         let _ = SaveFilePicker::new()
-                            .title("保存选区到文件")
+                            .title(i18n::tr("保存选区到文件"))
                             .suggested_name("firmware.bin")
                             .default_extension("bin")
-                            .filter_extensions("二进制 BIN", ["bin"])
+                            .filter_extensions(i18n::tr("二进制 BIN"), ["bin"])
                             .filter_extensions("Intel HEX", ["hex", "ihex"])
                             .filter_all()
                             .request(context, |result| {
@@ -3474,7 +3482,7 @@ impl Component for OmniProgApp {
                     return;
                 }
                 let _ = FolderPicker::new()
-                    .title("选择备份输出文件夹")
+                    .title(i18n::tr("选择备份输出文件夹"))
                     .request(context, |result| {
                         Message::BackupDirPicked(result.map_err(|e| e.to_string()))
                     });
@@ -3729,6 +3737,11 @@ impl Component for OmniProgApp {
             | Message::CandidatePicked(None) => {}
             Message::DismissInfo => self.info = None,
             Message::ToggleAlwaysOnTop => self.always_on_top = !self.always_on_top,
+            Message::ToggleLanguage => {
+                let next = self.language.toggled();
+                self.language = next;
+                i18n::set(next);
+            }
         }
     }
 
@@ -3751,6 +3764,22 @@ impl Component for OmniProgApp {
         let size_callback = context.callback(Message::WindowSizeChanged);
         context.on_window_size(size_callback);
         let dark = self.dark;
+        let compact_en = self.language == Language::En;
+        let channel_combo_width = if compact_en { 100.0 } else { 118.0 };
+        let speed_combo_width = if compact_en { 92.0 } else { 104.0 };
+        let vcc_combo_width = if compact_en { 78.0 } else { 80.0 };
+        let device_combo_width = if compact_en { 78.0 } else { 114.0 };
+        let sidebar_width = if self.language == Language::En {
+            316.0
+        } else {
+            292.0
+        };
+        let sidebar_inner_width = sidebar_width - 32.0;
+        let detail_label_width = if self.language == Language::En {
+            108.0
+        } else {
+            78.0
+        };
 
         let idle = !self.busy;
         let has_chip = self.selected_chip.is_some();
@@ -3770,8 +3799,8 @@ impl Component for OmniProgApp {
         // ---- Error InfoBar ----
         let info_bar = match &self.info {
             Some(info) => InfoBar::new()
-                .title(info.title.clone())
-                .message(info.message.clone())
+                .title(i18n::string(&info.title))
+                .message(i18n::translated_block(&info.message))
                 .severity(info.severity)
                 .is_open(true)
                 .is_closable(true)
@@ -3782,10 +3811,10 @@ impl Component for OmniProgApp {
         // ---- Top command strip: file actions and connection controls ----
         let profile_names: Vec<String> = profiles_for_transport(self.transport_index)
             .iter()
-            .map(|p| profile_display_name(p.id).to_string())
+            .map(|p| i18n::tr(profile_display_name(p.id)).to_string())
             .collect();
-        let mut device_items = vec!["自动选择".to_string()];
-        device_items.extend(self.devices.iter().cloned());
+        let mut device_items = vec![i18n::tr("自动选择").to_string()];
+        device_items.extend(self.devices.iter().map(|device| i18n::string(device)));
 
         let menu_items = StackPanel::new()
             .orientation(Orientation::Horizontal)
@@ -3828,20 +3857,20 @@ impl Component for OmniProgApp {
                     idle,
                     context.message(Message::AutoProbe),
                 )
-                .tooltip(
+                .tooltip(i18n::tr(
                     "依次探测 CH341A WinUSB / libusb / WCH 与 XTW-5 并连接一次；无实机时回退到 Mock 模拟器",
-                ),
+                )),
                 compact_label("接口"),
                 ComboBox::new()
                     .items_source([
-                        "Mock 模拟器",
+                        i18n::tr("Mock 模拟器"),
                         "CH341A (WinUSB)",
                         "CH341A (libusb)",
-                        "CH341A (WCH 驱动)",
+                        i18n::tr("CH341A (WCH 驱动)"),
                         "XTW-5 (WinUSB)",
                     ])
                     .selected_index(self.transport_index)
-                    .width(155.0)
+                    .width(200.0)
                     .is_enabled(idle)
                     .on_selection_changed(context.callback(Message::TransportChanged)),
             ));
@@ -3853,7 +3882,7 @@ impl Component for OmniProgApp {
                 ComboBox::new()
                     .items_source(profile_names)
                     .selected_index(self.profile_index)
-                    .width(172.0)
+                    .width(200.0)
                     .is_enabled(idle)
                     .on_selection_changed(context.callback(Message::ProfileChanged)),
             ));
@@ -3865,41 +3894,46 @@ impl Component for OmniProgApp {
             speed_items.extend(SpiSpeed::ALL.iter().map(|speed| speed.label().to_string()));
             let channel_items: Vec<String> = SpiChannelSetting::SELECTOR_LABELS
                 .iter()
-                .map(|label| label.to_string())
+                .map(|label| i18n::string(label))
                 .collect();
             StackPanel::new()
                 .orientation(Orientation::Horizontal)
                 .spacing(TOP_BAR_CONTROL_SPACING)
                 .children((
-                    compact_label("通道"),
+                    compact_label(if compact_en { "Ch" } else { "通道" }),
                     ComboBox::new()
                         .items_source(channel_items)
                         .selected_index(self.channel_index.min(2))
-                        .width(138.0)
+                        .width(channel_combo_width)
                         .automation_name("XTWSPI通道")
                         .is_enabled(idle && (!self.connected || self.channel_supported))
                         .on_selection_changed(context.callback(Message::ChannelChanged))
-                        .tooltip(
+                        .tooltip(i18n::tr(
                             "XTW-5 双 SPI 通道：自动按 0x31 检测标志选择；通道 0 (SPI1) 最高 36 MHz 并支持读写翻倍；通道 1 (SPI2) 固定最高 18 MHz，不支持翻倍",
-                        ),
+                        )),
                     compact_label("速率"),
                     action_button(
-                        "自动训练",
+                        if compact_en { "Train" } else { "自动训练" },
                         ButtonTone::Green,
                         dark,
                         idle,
                         context.message(Message::TrainXtwSpi),
                     )
-                    .automation_name("XTWSPI训练"),
+                    .automation_name("XTWSPI训练")
+                    .tooltip(i18n::tr("对 XTW-5 执行 SPI 速率自动训练")),
                     ComboBox::new()
                         .items_source(speed_items)
                         .selected_index(self.spi_speed_selector_index())
-                        .width(112.0)
+                        .width(speed_combo_width)
                         .is_enabled(idle)
                         .on_selection_changed(context.callback(Message::SpiSpeedChanged))
-                        .tooltip("XTW-5 SPI 速率（通道 1/SPI2 固定最高 18 MHz）"),
+                        .tooltip(i18n::tr("XTW-5 SPI 速率（通道 1/SPI2 固定最高 18 MHz）")),
                     CheckBox::new()
-                        .content("读取翻倍")
+                        .content(
+                            TextBlock::new()
+                                .text(i18n::tr(if compact_en { "Read ×2" } else { "读取翻倍" }))
+                                .font_size(if compact_en { 11.5 } else { 14.0 }),
+                        )
                         .min_width(0.0)
                         .is_checked(self.read_boost_enabled)
                         .is_enabled(
@@ -3909,13 +3943,17 @@ impl Component for OmniProgApp {
                         )
                         .on_is_checked_changed(context.callback(Message::ReadBoostChanged))
                         .vertical_alignment(VerticalAlignment::Center)
-                        .tooltip(if !self.xtw_channel_allows_boost() {
+                        .tooltip(i18n::tr(if !self.xtw_channel_allows_boost() {
                             "当前为通道 1 (SPI2)，固定最高 18 MHz，不支持读取翻倍（仅通道 0/SPI1 支持）"
                         } else {
                             "将 SPI1 读取数据阶段时钟升一档（18 MHz 时数据阶段 36 MHz，接近硬件采样时序极限）"
-                        }),
+                        })),
                     CheckBox::new()
-                        .content("写入翻倍")
+                        .content(
+                            TextBlock::new()
+                                .text(i18n::tr(if compact_en { "Write ×2" } else { "写入翻倍" }))
+                                .font_size(if compact_en { 11.5 } else { 14.0 }),
+                        )
                         .min_width(0.0)
                         .is_checked(self.write_boost_enabled)
                         .is_enabled(
@@ -3925,21 +3963,21 @@ impl Component for OmniProgApp {
                         )
                         .on_is_checked_changed(context.callback(Message::WriteBoostChanged))
                         .vertical_alignment(VerticalAlignment::Center)
-                        .tooltip(if !self.xtw_channel_allows_boost() {
+                        .tooltip(i18n::tr(if !self.xtw_channel_allows_boost() {
                             "当前为通道 1 (SPI2)，固定最高 18 MHz，不支持写入翻倍（仅通道 0/SPI1 支持）"
                         } else {
                             "将 SPI1 写入数据阶段时钟升一档（仅通道 0/SPI1 支持；通道 1/SPI2 固定最高 18 MHz）"
-                        }),
+                        })),
                     compact_label("VCC"),
                     ComboBox::new()
-                        .items_source(["自动", "1.8 V", "3.3 V"])
+                        .items_source([i18n::tr("自动"), "1.8 V", "3.3 V"])
                         .selected_index(self.spi_vcc_index)
-                        .width(80.0)
+                        .width(vcc_combo_width)
                         .is_enabled(idle && (!self.connected || self.vcc_override_supported))
                         .on_selection_changed(context.callback(Message::SpiVccChanged))
-                        .tooltip(
+                        .tooltip(i18n::tr(
                             "通过 0x39 配置覆盖 XTW-5 SPI VCC 电压代码（自动 = 跟随芯片元数据）",
-                        ),
+                        )),
                 ))
                 .into()
         });
@@ -3951,13 +3989,13 @@ impl Component for OmniProgApp {
                 ComboBox::new()
                     .items_source(device_items)
                     .selected_index(self.device_index)
-                    .width(114.0)
+                    .width(device_combo_width)
                     .is_enabled(idle && self.transport_index != 0)
                     .on_selection_changed(context.callback(Message::DeviceChanged)),
                 Button::new()
-                    .content("连接")
+                    .content(i18n::tr("连接"))
                     .style(ButtonStyle::Accent)
-                    .padding(Thickness::xy(6.0, 2.0))
+                    .padding(Thickness::xy(2.0, 2.0))
                     .is_enabled(idle && !self.connected)
                     .on_click(context.message(Message::Connect)),
                 action_button(
@@ -3967,10 +4005,10 @@ impl Component for OmniProgApp {
                     idle && self.connected,
                     context.message(Message::Disconnect),
                 )
-                .padding(Thickness::xy(6.0, 2.0)),
+                .padding(Thickness::xy(2.0, 2.0)),
                 Button::new()
-                    .content("刷新")
-                    .padding(Thickness::xy(6.0, 2.0))
+                    .content(i18n::tr("刷新"))
+                    .padding(Thickness::xy(2.0, 2.0))
                     .is_enabled(idle && self.transport_index != 0)
                     .on_click(context.message(Message::RefreshDevices)),
             ));
@@ -4139,7 +4177,7 @@ impl Component for OmniProgApp {
                 .vertical_alignment(VerticalAlignment::Center)
                 .is_enabled(idle && self.transport_index == 4)
                 .on_click(context.message(Message::ToggleXtwCopyDirection))
-                .tooltip("量产（片内复制）方向：点击切换 SPI1→SPI2 / SPI2→SPI1"),
+                .tooltip(i18n::tr("量产（片内复制）方向：点击切换 SPI1→SPI2 / SPI2→SPI1")),
             tool_button(
                 Symbol::Copy,
                 "量产复制",
@@ -4147,9 +4185,9 @@ impl Component for OmniProgApp {
                 context.message(Message::RunXtwCopy),
             )
             .automation_name("量产片内复制")
-            .tooltip(
+            .tooltip(i18n::tr(
                 "量产（片内复制）：按方向按钮所示的 SPI 通道方向整片复制（目标 RMW 差分写入并校验）",
-            ),
+            )),
             tool_separator(dark).into(),
             tool_button(
                 Symbol::Document,
@@ -4173,7 +4211,7 @@ impl Component for OmniProgApp {
                 context.message(Message::PickXtwFirmware),
             )
             .automation_name("XTW固件更新")
-            .tooltip("XTW-5 固件更新：选择 .iap 固件包并通过 BOOT 协议刷写（仅 XTW-5 可用）"),
+            .tooltip(i18n::tr("XTW-5 固件更新：选择 .iap 固件包并通过 BOOT 协议刷写（仅 XTW-5 可用）")),
         ];
         let toolbar = bar_card(
             StackPanel::new()
@@ -4184,17 +4222,21 @@ impl Component for OmniProgApp {
 
         // ---- Left sidebar: chip selection ----
         let family_options = [
-            "全部类型",
+            i18n::tr("全部类型"),
             "SPI NOR",
             "I2C EEPROM",
             "Microwire EEPROM",
             "SPI NAND",
         ];
-        let chip_items: Vec<String> = self.chips.iter().map(|c| c.summary.clone()).collect();
+        let chip_items: Vec<String> = self
+            .chips
+            .iter()
+            .map(|c| i18n::string(&c.summary))
+            .collect();
         let candidate_items: Vec<String> = self
             .detection_candidates
             .iter()
-            .map(|c| c.summary.clone())
+            .map(|c| i18n::string(&c.summary))
             .collect();
         let search_on_enter = context.sender();
         let mut chip_children: Vec<View> = vec![
@@ -4212,14 +4254,14 @@ impl Component for OmniProgApp {
                         context.message(Message::DetectChip),
                     )
                     .grid_column(1)
-                    .tooltip("读取 JEDEC ID（0x9F）并自动匹配芯片型号"),
+                    .tooltip(i18n::tr("读取 JEDEC ID（0x9F）并自动匹配芯片型号")),
                 ))
                 .into(),
             group_label("类型", dark).into(),
             ComboBox::new()
                 .items_source(family_options)
                 .selected_index(self.family_index)
-                .width(260.0)
+                .width(sidebar_inner_width)
                 .is_enabled(idle)
                 .on_selection_changed(context.callback(Message::FamilyChanged))
                 .into(),
@@ -4231,9 +4273,9 @@ impl Component for OmniProgApp {
                     Border::new()
                         .content(
                             TextBox::new()
-                                .placeholder_text("型号 / 厂商 / 系列")
+                                .placeholder_text(i18n::tr("型号 / 厂商 / 系列"))
                                 .text(self.chip_query.clone())
-                                .width(192.0)
+                                .width(sidebar_inner_width - 64.0)
                                 .is_enabled(idle)
                                 .on_text_changed(context.callback(|v: Rc<str>| {
                                     Message::ChipQueryChanged(v.to_string())
@@ -4250,22 +4292,22 @@ impl Component for OmniProgApp {
                             }
                         })),
                     Button::new()
-                        .content("查找")
+                        .content(i18n::tr("查找"))
                         .is_enabled(idle)
                         .on_click(context.message(Message::SearchChips)),
                 ))
                 .into(),
             group_label("芯片名称", dark).into(),
             ComboBox::new()
-                .placeholder_text(format!(
+                .placeholder_text(i18n::string(&format!(
                     "选择芯片（显示 {} / 共 {}）",
                     self.chips.len(),
                     self.chips_total
-                ))
+                )))
                 .items_source(chip_items)
                 .selected_index(self.chip_index)
                 .is_drop_down_open(self.chip_dropdown_open)
-                .width(260.0)
+                .width(sidebar_inner_width)
                 .is_enabled(idle && !self.chips.is_empty())
                 .on_selection_changed(context.callback(Message::ChipPicked))
                 .element_ref(&self.chip_combo)
@@ -4275,15 +4317,18 @@ impl Component for OmniProgApp {
                 .spacing(4.0)
                 .children((
                     Button::new()
-                        .content("检测 NOR")
+                        .content(i18n::tr("检测 NOR"))
+                        .padding(Thickness::xy(6.0, 2.0))
                         .is_enabled(self.connected && idle)
                         .on_click(context.message(Message::DetectNor)),
                     Button::new()
-                        .content("检测 NAND")
+                        .content(i18n::tr("检测 NAND"))
+                        .padding(Thickness::xy(6.0, 2.0))
                         .is_enabled(self.connected && idle)
                         .on_click(context.message(Message::DetectNand)),
                     Button::new()
-                        .content("探测 I2C")
+                        .content(i18n::tr("探测 I2C"))
+                        .padding(Thickness::xy(6.0, 2.0))
                         .is_enabled(self.connected && idle)
                         .on_click(context.message(Message::ProbeI2c)),
                 ))
@@ -4300,13 +4345,13 @@ impl Component for OmniProgApp {
         if self.detection_candidates.len() > 1 {
             chip_children.push(
                 ComboBox::new()
-                    .placeholder_text(format!(
+                    .placeholder_text(i18n::string(&format!(
                         "检测候选（{} 个，请选择）",
                         self.detection_candidates.len()
-                    ))
+                    )))
                     .items_source(candidate_items)
                     .selected_index(self.candidate_index)
-                    .width(260.0)
+                    .width(sidebar_inner_width)
                     .is_enabled(idle)
                     .on_selection_changed(context.callback(Message::CandidatePicked))
                     .into(),
@@ -4319,15 +4364,24 @@ impl Component for OmniProgApp {
             Some(chip) => {
                 let mut detail_rows: Vec<View> = Vec::new();
                 let expanded = self.source_details_open;
-                for line in chip.detail.lines() {
-                    let (label, value) = line
+                for raw_line in chip.detail.lines() {
+                    let canonical_line = if let Some(value) = raw_line.strip_prefix("系列:") {
+                        format!("类型:{value}")
+                    } else {
+                        raw_line.to_string()
+                    };
+                    let (raw_label, _) = canonical_line
                         .split_once(':')
                         .map(|(label, value)| (label.trim(), value.trim()))
-                        .unwrap_or(("", line));
-                    let label = if label == "系列" { "类型" } else { label };
+                        .unwrap_or(("", canonical_line.as_str()));
+                    let localized_line = i18n::string(&canonical_line);
+                    let (label, value) = localized_line
+                        .split_once(':')
+                        .map(|(label, value)| (label.trim(), value.trim()))
+                        .unwrap_or((localized_line.as_str(), ""));
                     detail_rows.push(
                         Grid::new()
-                            .columns([GridLength::Pixel(78.0), GridLength::STAR])
+                            .columns([GridLength::Pixel(detail_label_width), GridLength::STAR])
                             .column_spacing(2.0)
                             .children((
                                 TextBlock::new()
@@ -4348,18 +4402,18 @@ impl Component for OmniProgApp {
                             ))
                             .into(),
                     );
-                    if label == "来源" && !chip.source_details.is_empty() {
+                    if raw_label == "来源" && !chip.source_details.is_empty() {
                         detail_rows.push(
                             Button::new()
                                 .style(ButtonStyle::Subtle)
                                 .automation_name("来源详情")
                                 .content(
                                     TextBlock::new()
-                                        .text(if expanded {
+                                        .text(i18n::tr(if expanded {
                                             "▾ 来源详情（点击收起）"
                                         } else {
                                             "▸ 来源详情（点击展开）"
-                                        })
+                                        }))
                                         .font_size(10.5)
                                         .line_height(14.0)
                                         .foreground(muted_color(dark)),
@@ -4377,7 +4431,7 @@ impl Component for OmniProgApp {
                                 .iter()
                                 .map(|line| {
                                     TextBlock::new()
-                                        .text(line.clone())
+                                        .text(i18n::string(line))
                                         .font_size(10.5)
                                         .line_height(14.0)
                                         .foreground(ink_color(dark))
@@ -4418,7 +4472,7 @@ impl Component for OmniProgApp {
                         context.message(Message::Benchmark),
                     )
                     .grid_column(1)
-                    .tooltip("对芯片执行只读吞吐测试并显示速率"),
+                    .tooltip(i18n::tr("对芯片执行只读吞吐测试并显示速率")),
                 ))
                 .into(),
             StackPanel::new()
@@ -4426,14 +4480,14 @@ impl Component for OmniProgApp {
                 .spacing(6.0)
                 .children((
                     CheckBox::new()
-                        .content("写后校验")
+                        .content(i18n::tr("写后校验"))
                         .min_width(0.0)
                         .is_checked(self.verify_enabled)
                         .is_enabled(idle)
                         .on_is_checked_changed(context.callback(Message::VerifyChanged))
                         .vertical_alignment(VerticalAlignment::Center),
                     CheckBox::new()
-                        .content("差分写入")
+                        .content(i18n::tr("差分写入"))
                         .automation_name("差分写入")
                         .min_width(0.0)
                         .is_checked(self.differential_write)
@@ -4441,16 +4495,16 @@ impl Component for OmniProgApp {
                         .on_is_checked_changed(context.callback(Message::DifferentialChanged))
                         .vertical_alignment(VerticalAlignment::Center),
                     CheckBox::new()
-                        .content("跳空")
+                        .content(i18n::tr("跳空"))
                         .automation_name("跳空")
                         .min_width(0.0)
                         .is_checked(self.skip_blank_write)
                         .is_enabled(idle)
                         .on_is_checked_changed(context.callback(Message::SkipBlankChanged))
                         .vertical_alignment(VerticalAlignment::Center)
-                        .tooltip(
+                        .tooltip(i18n::tr(
                             "跳空写入：从写入缓冲判定并跳过全 FF 页，直接写入其余页（不读改写）。与差分写入同时勾选时不会自动查空，仍按跳空写入执行并在日志提示；请先自行确认芯片为空（查空/擦除），否则请关闭跳空以使用差分 RMW。",
-                        ),
+                        )),
                 ))
                 .into(),
         ];
@@ -4460,7 +4514,7 @@ impl Component for OmniProgApp {
             card(StackPanel::new().spacing(2.0).children(option_children)).into(),
         ];
         let left_panel = ScrollViewer::new()
-            .width(292.0)
+            .width(sidebar_width)
             .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
             .content(
                 StackPanel::new()
@@ -4506,10 +4560,13 @@ impl Component for OmniProgApp {
                     .hex_pending_nibble
                     .map(|(_, high)| format!(" · 高半字节 {high:X}_"))
                     .unwrap_or_default();
-                format!("选区 0x{start:X}..0x{end:X} · {len} 字节{scope}{crc_text}{pending_text}")
+                i18n::string(&format!(
+                    "选区 0x{start:X}..0x{end:X} · {len} 字节{scope}{crc_text}{pending_text}"
+                ))
             }
             None => {
-                "点击字节选择 · Shift+点击扩展 · Ctrl+A 全选 · 直接输入十六进制字节覆写".to_string()
+                i18n::tr("点击字节选择 · Shift+点击扩展 · Ctrl+A 全选 · 直接输入十六进制字节覆写")
+                    .to_string()
             }
         };
         let dual_buffers = self.dual_buffer_layout();
@@ -4569,7 +4626,7 @@ impl Component for OmniProgApp {
                 .automation_name("切换范围模式")
                 .content(
                     TextBlock::new()
-                        .text(mode_label)
+                        .text(i18n::tr(mode_label))
                         .font_size(10.5)
                         .text_trimming(TextTrimming::CharacterEllipsis),
                 )
@@ -4578,17 +4635,17 @@ impl Component for OmniProgApp {
                 .is_enabled(idle)
                 .on_click(context.message(Message::ToggleRangeMode))
                 .grid_column(0)
-                .tooltip(mode_tip),
+                .tooltip(i18n::tr(mode_tip)),
             first_box.grid_column(1).into(),
             second_box.grid_column(2).into(),
             Button::new()
-                .content("整片")
+                .content(i18n::tr("整片"))
                 .is_enabled(has_chip && idle)
                 .on_click(context.message(Message::SetFullRange))
                 .grid_column(3)
                 .into(),
             Button::new()
-                .content("跳转视图")
+                .content(i18n::tr("跳转视图"))
                 .is_enabled(has_buffer && idle)
                 .on_click(context.message(Message::JumpHexView))
                 .grid_column(4)
@@ -4612,7 +4669,10 @@ impl Component for OmniProgApp {
             range_children.push(
                 Button::new()
                     .automation_name("切换缓冲区")
-                    .content(format!("当前: {} ⇄", self.active_buffer_label()))
+                    .content(i18n::string(&format!(
+                        "当前: {} ⇄",
+                        self.active_buffer_label()
+                    )))
                     .is_enabled(has_buffer && idle)
                     .on_click(context.message(Message::SelectBufferView(next_view)))
                     .grid_column(6)
@@ -4626,17 +4686,19 @@ impl Component for OmniProgApp {
                 .children(range_children),
         );
 
+        let output_title = i18n::string(&self.output_title);
+        let output_body = i18n::translated_block(&self.output_text);
         let output_text = if self.output_text.is_empty() {
-            "暂无输出：执行计划预览、SFDP、坏块扫描或读写操作后在此显示详情。".to_string()
+            i18n::tr("暂无输出：执行计划预览、SFDP、坏块扫描或读写操作后在此显示详情。").to_string()
         } else if self.output_title.is_empty() {
-            self.output_text.clone()
+            output_body
         } else {
-            format!("[{}]\n{}", self.output_title, self.output_text)
+            format!("[{output_title}]\n{output_body}")
         };
         let footer_height: f64 = 92.0;
         let log_paragraphs: Vec<RichTextParagraph> = if self.logs.is_empty() {
             vec![RichTextParagraph::new([RichTextInline::Run(
-                RichTextRun::colored("暂无日志", muted_color(dark)),
+                RichTextRun::colored(i18n::tr("暂无日志"), muted_color(dark)),
             )])]
         } else {
             self.logs
@@ -4678,7 +4740,7 @@ impl Component for OmniProgApp {
                 .columns([GridLength::STAR, GridLength::Auto])
                 .children((
                     TextBlock::new()
-                        .text("操作日志")
+                        .text(i18n::tr("操作日志"))
                         .font_size(11.0)
                         .font_weight(FontWeight::SEMI_BOLD)
                         .foreground(muted_color(dark))
@@ -4687,7 +4749,7 @@ impl Component for OmniProgApp {
                     Button::new()
                         .style(ButtonStyle::Subtle)
                         .automation_name("日志回到底部")
-                        .content(TextBlock::new().text("↓ 最新").font_size(10.0))
+                        .content(TextBlock::new().text(i18n::tr("↓ 最新")).font_size(10.0))
                         .padding(Thickness::xy(6.0, 0.0))
                         .on_click(context.message(Message::ScrollLogsToBottom))
                         .grid_column(1),
@@ -4699,7 +4761,7 @@ impl Component for OmniProgApp {
                 .columns([GridLength::STAR, GridLength::Auto])
                 .children((
                     TextBlock::new()
-                        .text("结果 / 详情")
+                        .text(i18n::tr("结果 / 详情"))
                         .font_size(11.0)
                         .font_weight(FontWeight::SEMI_BOLD)
                         .foreground(muted_color(dark))
@@ -4708,7 +4770,7 @@ impl Component for OmniProgApp {
                     Button::new()
                         .style(ButtonStyle::Subtle)
                         .automation_name("详情回到底部")
-                        .content(TextBlock::new().text("↓ 最新").font_size(10.0))
+                        .content(TextBlock::new().text(i18n::tr("↓ 最新")).font_size(10.0))
                         .padding(Thickness::xy(6.0, 0.0))
                         .on_click(context.message(Message::ScrollDetailsToBottom))
                         .grid_column(1),
@@ -4732,7 +4794,7 @@ impl Component for OmniProgApp {
             ));
 
         let main_grid = Grid::new()
-            .columns([GridLength::Pixel(292.0), GridLength::STAR])
+            .columns([GridLength::Pixel(sidebar_width), GridLength::STAR])
             .column_spacing(8.0)
             .children((left_panel.grid_column(0), right_panel.grid_column(1)));
 
@@ -4743,9 +4805,9 @@ impl Component for OmniProgApp {
             .foreground(status_dot_color(self.connected, dark))
             .vertical_alignment(VerticalAlignment::Center);
         let status_text = if self.connected {
-            format!("设备在线 · {}", self.connection_summary)
+            i18n::string(&format!("设备在线 · {}", self.connection_summary))
         } else {
-            "设备离线 · 点击“自动探测”或选择接口/驱动和板型后点击“连接”".to_string()
+            i18n::tr("设备离线 · 点击“自动探测”或选择接口/驱动和板型后点击“连接”").to_string()
         };
         let progress_bar_width = if self.log_metrics.viewport_width > 120.0 {
             self.log_metrics.viewport_width
@@ -4863,7 +4925,7 @@ impl Component for OmniProgApp {
             .width(progress_bar_width)
             .children((
                 TextBlock::new()
-                    .text(overall_label)
+                    .text(i18n::string(&overall_label))
                     .font_size(10.0)
                     .foreground(muted_color(dark))
                     .text_trimming(TextTrimming::CharacterEllipsis)
@@ -4903,14 +4965,14 @@ impl Component for OmniProgApp {
                         .grid_column(0),
                     overall_progress_panel.grid_column(1),
                     TextBlock::new()
-                        .text(progress_metrics)
+                        .text(i18n::string(&progress_metrics))
                         .font_size(10.5)
                         .text_trimming(TextTrimming::CharacterEllipsis)
                         .is_text_selection_enabled(false)
                         .vertical_alignment(VerticalAlignment::Center)
                         .grid_column(2),
                     TextBlock::new()
-                        .text(self.progress_text.clone())
+                        .text(i18n::string(&self.progress_text))
                         .font_size(10.5)
                         .max_width(130.0)
                         .text_trimming(TextTrimming::CharacterEllipsis)
@@ -4918,7 +4980,7 @@ impl Component for OmniProgApp {
                         .vertical_alignment(VerticalAlignment::Center)
                         .grid_column(3),
                     Button::new()
-                        .content("取消")
+                        .content(i18n::tr("取消"))
                         .style(ButtonStyle::Subtle)
                         .is_enabled(self.busy && !self.cancel_requested && !self.firmware_updating)
                         .on_click(context.message(Message::CancelOperation))
@@ -4937,42 +4999,44 @@ impl Component for OmniProgApp {
                 .spacing(8.0)
                 .children((
                     TextBlock::new()
-                        .text("自动操作（顺序：ID 校验 → 擦除 → 查空 → 写入 → 校验）")
+                        .text(i18n::tr(
+                            "自动操作（顺序：ID 校验 → 擦除 → 查空 → 写入 → 校验）",
+                        ))
                         .font_size(11.5)
                         .font_weight(FontWeight::SEMI_BOLD)
                         .vertical_alignment(VerticalAlignment::Center),
                     CheckBox::new()
-                        .content("ID 校验")
+                        .content(i18n::tr("ID 校验"))
                         .min_width(0.0)
                         .is_checked(self.auto_id_check)
                         .is_enabled(idle)
                         .on_is_checked_changed(context.callback(Message::AutoIdChanged)),
                     CheckBox::new()
-                        .content("擦除")
+                        .content(i18n::tr("擦除"))
                         .min_width(0.0)
                         .is_checked(self.auto_erase)
                         .is_enabled(idle)
                         .on_is_checked_changed(context.callback(Message::AutoEraseChanged)),
                     CheckBox::new()
-                        .content("查空")
+                        .content(i18n::tr("查空"))
                         .min_width(0.0)
                         .is_checked(self.auto_blank_check)
                         .is_enabled(idle)
                         .on_is_checked_changed(context.callback(Message::AutoBlankChanged)),
                     CheckBox::new()
-                        .content("写入")
+                        .content(i18n::tr("写入"))
                         .min_width(0.0)
                         .is_checked(self.auto_write)
                         .is_enabled(idle)
                         .on_is_checked_changed(context.callback(Message::AutoWriteChanged)),
                     CheckBox::new()
-                        .content("校验")
+                        .content(i18n::tr("校验"))
                         .min_width(0.0)
                         .is_checked(self.auto_verify)
                         .is_enabled(idle)
                         .on_is_checked_changed(context.callback(Message::AutoVerifyChanged)),
                     Button::new()
-                        .content("开始自动")
+                        .content(i18n::tr("开始自动"))
                         .style(ButtonStyle::Accent)
                         .is_enabled(can_op && any_auto)
                         .on_click(context.message(Message::RunAuto)),
@@ -5006,11 +5070,12 @@ impl Component for OmniProgApp {
                 "将通过 XTW-5 BOOT 模式刷写固件包：\n\n{}\n\n刷写期间请勿断电或拔出 USB；完成后设备会自动重启并重新连接。\n若刷写中断或设备停留在 BOOT 模式，可再次点击“XTW固件更新”选择官方 .iap 固件包恢复。",
                 path.display()
             );
+            let message = i18n::string(&message);
             let dialog = ContentDialog::new()
                 .is_open(true)
-                .title("确认 XTW-5 固件更新")
-                .primary_button_text("开始刷写")
-                .close_button_text("取消")
+                .title(i18n::tr("确认 XTW-5 固件更新"))
+                .primary_button_text(i18n::tr("开始刷写"))
+                .close_button_text(i18n::tr("取消"))
                 .default_button(ContentDialogButton::Close)
                 .content(
                     ScrollViewer::new()
@@ -5046,9 +5111,9 @@ impl Component for OmniProgApp {
             };
             let dialog = ContentDialog::new()
                 .is_open(true)
-                .title(title)
-                .primary_button_text(primary)
-                .close_button_text("取消")
+                .title(i18n::tr(title))
+                .primary_button_text(i18n::tr(primary))
+                .close_button_text(i18n::tr("取消"))
                 .default_button(ContentDialogButton::Close)
                 .content(
                     ScrollViewer::new()
@@ -5057,7 +5122,7 @@ impl Component for OmniProgApp {
                         .max_height(220.0)
                         .content(
                             TextBlock::new()
-                                .text(confirm.lines.join("\n"))
+                                .text(i18n::translated_block(&confirm.lines.join("\n")))
                                 .font_size(13.0)
                                 .line_height(17.0)
                                 .text_wrapping(TextWrapping::Wrap)
@@ -5083,7 +5148,7 @@ impl Component for OmniProgApp {
             );
             children.push(
                 CheckBox::new()
-                    .content("按 DWORD（32 位小端）检查")
+                    .content(i18n::tr("按 DWORD（32 位小端）检查"))
                     .is_checked(pattern.dword)
                     .on_is_checked_changed(context.callback(Message::PatternDwordChanged))
                     .into(),
@@ -5109,11 +5174,11 @@ impl Component for OmniProgApp {
                             )
                             .grid_column(1),
                         TextBlock::new()
-                            .text(if pattern.dword {
+                            .text(i18n::tr(if pattern.dword {
                                 "1-8 位十六进制，例如 12345678（内存字节 78 56 34 12）"
                             } else {
                                 "1-2 位十六进制，例如 FF / AA"
-                            })
+                            }))
                             .font_size(10.5)
                             .foreground(muted_color(dark))
                             .text_wrapping(TextWrapping::Wrap)
@@ -5150,7 +5215,7 @@ impl Component for OmniProgApp {
             };
             children.push(
                 TextBlock::new()
-                    .text(summary)
+                    .text(i18n::string(&summary))
                     .font_size(11.0)
                     .foreground(if valid {
                         muted_color(dark)
@@ -5162,9 +5227,9 @@ impl Component for OmniProgApp {
             );
             let dialog = ContentDialog::new()
                 .is_open(true)
-                .title("图案检查")
-                .primary_button_text("检查")
-                .close_button_text("取消")
+                .title(i18n::tr("图案检查"))
+                .primary_button_text(i18n::tr("检查"))
+                .close_button_text(i18n::tr("取消"))
                 .default_button(ContentDialogButton::Close)
                 .is_primary_button_enabled(valid)
                 .content(
@@ -5228,7 +5293,7 @@ impl Component for OmniProgApp {
                 Button::new()
                     .style(ButtonStyle::Subtle)
                     .automation_name("切换填充范围模式")
-                    .content(TextBlock::new().text(mode_label).font_size(11.0))
+                    .content(TextBlock::new().text(i18n::tr(mode_label)).font_size(11.0))
                     .height(28.0)
                     .padding(Thickness::xy(8.0, 2.0))
                     .on_click(context.message(Message::ToggleFillRangeMode))
@@ -5286,7 +5351,7 @@ impl Component for OmniProgApp {
                             )
                             .grid_column(1),
                         TextBlock::new()
-                            .text("单个字节，默认 FF，例如 0A")
+                            .text(i18n::tr("单个字节，默认 FF，例如 0A"))
                             .font_size(10.5)
                             .foreground(muted_color(dark))
                             .vertical_alignment(VerticalAlignment::Center)
@@ -5308,7 +5373,7 @@ impl Component for OmniProgApp {
             };
             children.push(
                 TextBlock::new()
-                    .text(summary)
+                    .text(i18n::string(&summary))
                     .font_size(11.0)
                     .foreground(if valid {
                         muted_color(dark)
@@ -5320,9 +5385,9 @@ impl Component for OmniProgApp {
             );
             let dialog = ContentDialog::new()
                 .is_open(true)
-                .title("填充写入缓冲")
-                .primary_button_text("填充")
-                .close_button_text("取消")
+                .title(i18n::tr("填充写入缓冲"))
+                .primary_button_text(i18n::tr("填充"))
+                .close_button_text(i18n::tr("取消"))
                 .default_button(ContentDialogButton::Close)
                 .is_primary_button_enabled(valid)
                 .content(
@@ -5345,11 +5410,12 @@ impl Component for OmniProgApp {
             let message = format!(
                 "{action_line}\n\n接近硬件时序极限，实测需要通过固件校正补偿，是否接受风险？\n\n确认后主机会在读取时自动探测 36 MHz 数据采样；若检测到 1-bit 延迟，则按每 8192 B 原始数据解码 8191 B 进行对齐补偿，末尾不足部分回退到未升档读取。补偿依赖板卡与芯片时序，仍可能失败。"
             );
+            let message = i18n::string(&message);
             let dialog = ContentDialog::new()
                 .is_open(true)
-                .title("接近硬件时序极限")
-                .primary_button_text("接受风险并继续")
-                .close_button_text("取消")
+                .title(i18n::tr("接近硬件时序极限"))
+                .primary_button_text(i18n::tr("接受风险并继续"))
+                .close_button_text(i18n::tr("取消"))
                 .default_button(ContentDialogButton::Close)
                 .content(
                     ScrollViewer::new()
@@ -5372,7 +5438,7 @@ impl Component for OmniProgApp {
             root.into()
         };
 
-        let title = "OmniProg-rs · 通用编程器";
+        let title = i18n::tr("OmniProg-rs · 通用编程器");
         context.window_title(title);
         let title_text = TextBlock::new()
             .text(title)
@@ -5382,10 +5448,28 @@ impl Component for OmniProgApp {
         let title_header = Border::new()
             .padding(Thickness::new(12.0, 0.0, 0.0, 0.0))
             .content(title_text);
+        let language_label = match self.language {
+            Language::Zh => "EN",
+            Language::En => "中文",
+        };
+        let language_tip = i18n::tr(match self.language {
+            Language::Zh => "切换到英文",
+            Language::En => "切换到中文",
+        });
+        let language_button = Button::new()
+            .style(ButtonStyle::Subtle)
+            .automation_name("切换语言")
+            .content(TextBlock::new().text(language_label).font_size(12.0))
+            .min_width(48.0)
+            .height(CAPTION_BUTTON_HEIGHT)
+            .padding(Thickness::xy(8.0, 0.0))
+            .vertical_alignment(VerticalAlignment::Top)
+            .on_click(context.message(Message::ToggleLanguage))
+            .tooltip(language_tip);
         let pin_button = Button::new()
             .style(ButtonStyle::Accent)
             .automation_name("置顶")
-            .content(TextBlock::new().text("置顶").font_size(12.0))
+            .content(TextBlock::new().text(i18n::tr("置顶")).font_size(12.0))
             .width(CAPTION_BUTTON_WIDTH)
             .height(CAPTION_BUTTON_HEIGHT)
             .padding(Thickness::xy(0.0, 0.0))
@@ -5396,14 +5480,20 @@ impl Component for OmniProgApp {
         // top-aligned with the caption buttons. Leave the rightmost 138 DIP
         // clear for Minimize / Maximize / Close.
         let title_row = Grid::new()
-            .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
+            .columns([
+                GridLength::STAR,
+                GridLength::Auto,
+                GridLength::Auto,
+                GridLength::Auto,
+            ])
             .children((
                 TitleBar::new()
                     .title("")
                     .left_header(title_header)
                     .grid_column(0),
-                pin_button.grid_column(1),
-                Border::new().width(CAPTION_BUTTONS_WIDTH).grid_column(2),
+                Grid::new().children((language_button,)).grid_column(1),
+                pin_button.grid_column(2),
+                Border::new().width(CAPTION_BUTTONS_WIDTH).grid_column(3),
             ));
         Grid::new()
             .rows([GridLength::Auto, GridLength::STAR])
@@ -5573,7 +5663,7 @@ impl OmniProgApp {
                 ButtonStyle::Subtle
             })
             .automation_name(automation)
-            .content(TextBlock::new().text(label).font_size(11.5))
+            .content(TextBlock::new().text(i18n::string(&label)).font_size(11.5))
             .height(28.0)
             .padding(Thickness::xy(10.0, 2.0))
             .on_click(callback)
@@ -5613,10 +5703,10 @@ impl OmniProgApp {
         let menu_sender = context.sender();
         let menu = Menu::new(
             [
-                MenuItem::item("fill", "填充..."),
-                MenuItem::item("insert_paste", "插入粘贴"),
+                MenuItem::item("fill", i18n::tr("填充...")),
+                MenuItem::item("insert_paste", i18n::tr("插入粘贴")),
                 MenuItem::separator("sep"),
-                MenuItem::item("select_all", "全选"),
+                MenuItem::item("select_all", i18n::tr("全选")),
             ],
             move |key: Key| {
                 let action = key.as_str().unwrap_or_default().to_string();
@@ -6033,7 +6123,7 @@ impl OmniProgApp {
             );
             let info = hex_info_bar(
                 TextBlock::new()
-                    .text(info_line)
+                    .text(i18n::string(&info_line))
                     .font_size(10.5)
                     .foreground(muted_color(dark))
                     .text_trimming(TextTrimming::CharacterEllipsis)
@@ -6062,7 +6152,7 @@ impl OmniProgApp {
         );
         let info = hex_info_bar(
             TextBlock::new()
-                .text(info_line)
+                .text(i18n::string(&info_line))
                 .font_size(10.5)
                 .foreground(muted_color(dark))
                 .text_trimming(TextTrimming::CharacterEllipsis)
@@ -6154,7 +6244,7 @@ impl OmniProgApp {
                     .automation_name("读取安全寄存器")
                     .content(
                         TextBlock::new()
-                            .text(if loaded { "刷新" } else { "读取" })
+                            .text(i18n::tr(if loaded { "刷新" } else { "读取" }))
                             .font_size(11.5),
                     )
                     .height(26.0)
@@ -6168,7 +6258,7 @@ impl OmniProgApp {
                 Button::new()
                     .style(ButtonStyle::Subtle)
                     .automation_name("写入安全寄存器")
-                    .content(TextBlock::new().text("写入").font_size(11.5))
+                    .content(TextBlock::new().text(i18n::tr("写入")).font_size(11.5))
                     .height(26.0)
                     .padding(Thickness::xy(8.0, 2.0))
                     .is_enabled(self.connected && idle && loaded)
@@ -6180,7 +6270,7 @@ impl OmniProgApp {
                 Button::new()
                     .style(ButtonStyle::Subtle)
                     .automation_name("擦除安全寄存器")
-                    .content(TextBlock::new().text("擦除").font_size(11.5))
+                    .content(TextBlock::new().text(i18n::tr("擦除")).font_size(11.5))
                     .height(26.0)
                     .padding(Thickness::xy(8.0, 2.0))
                     .is_enabled(self.connected && idle && loaded && erase_supported)
@@ -6202,7 +6292,7 @@ impl OmniProgApp {
                 Button::new()
                     .style(ButtonStyle::Subtle)
                     .automation_name("从读出缓冲复制")
-                    .content(TextBlock::new().text("读出→写入").font_size(11.0))
+                    .content(TextBlock::new().text(i18n::tr("读出→写入")).font_size(11.0))
                     .height(26.0)
                     .padding(Thickness::xy(8.0, 2.0))
                     .is_enabled(self.buffer.is_some() && idle)
@@ -6236,7 +6326,9 @@ impl OmniProgApp {
             None => {
                 let info = hex_info_bar(
                     TextBlock::new()
-                        .text("尚无缓冲区：连接并选择芯片后点击“读出”，或加载文件到写入缓冲。")
+                        .text(i18n::tr(
+                            "尚无缓冲区：连接并选择芯片后点击“读出”，或加载文件到写入缓冲。",
+                        ))
                         .font_size(10.5)
                         .foreground(muted_color(dark))
                         .text_trimming(TextTrimming::CharacterEllipsis)
@@ -6288,7 +6380,7 @@ impl OmniProgApp {
             );
             let info = hex_info_bar(
                 TextBlock::new()
-                    .text(info_line)
+                    .text(i18n::string(&info_line))
                     .font_size(10.5)
                     .foreground(muted_color(dark))
                     .text_trimming(TextTrimming::CharacterEllipsis)
@@ -6343,7 +6435,7 @@ impl OmniProgApp {
         );
         let info = hex_info_bar(
             TextBlock::new()
-                .text(info_line)
+                .text(i18n::string(&info_line))
                 .font_size(10.5)
                 .foreground(muted_color(dark))
                 .text_trimming(TextTrimming::CharacterEllipsis)
@@ -6378,9 +6470,10 @@ fn ensure_chip_in_list(chips: &mut Vec<ChipRow>, selected: &ChipRow) -> usize {
 }
 
 fn hex_placeholder(text: impl Into<String>, dark: bool) -> Border {
+    let text = i18n::string(&text.into());
     Border::new().padding(Thickness::uniform(12.0)).content(
         TextBlock::new()
-            .text(text.into())
+            .text(text)
             .font_size(12.0)
             .foreground(muted_color(dark)),
     )
@@ -6586,7 +6679,7 @@ fn hex_row_bytes_panel(
 
 fn hex_header_label(text: &str, dark: bool) -> TextBlock {
     TextBlock::new()
-        .text(text)
+        .text(i18n::tr(text))
         .font_size(11.0)
         .font_weight(FontWeight::SEMI_BOLD)
         .foreground(hex_blue(dark))
@@ -6647,11 +6740,11 @@ fn hex_dual_grid_header(dark: bool, show_ascii: bool) -> Grid {
     let mut children: Vec<View> = Vec::new();
     children.push(
         TextBlock::new()
-            .text(if show_ascii {
+            .text(i18n::tr(if show_ascii {
                 "读出缓冲 · 只读（来自芯片）"
             } else {
                 "读出缓冲 · 只读"
-            })
+            }))
             .font_size(11.5)
             .font_weight(FontWeight::SEMI_BOLD)
             .foreground(diff_read_accent(dark))
@@ -6664,11 +6757,11 @@ fn hex_dual_grid_header(dark: bool, show_ascii: bool) -> Grid {
     );
     children.push(
         TextBlock::new()
-            .text(if show_ascii {
+            .text(i18n::tr(if show_ascii {
                 "写入缓冲 · 可编辑（待写入）"
             } else {
                 "写入缓冲 · 可编辑"
-            })
+            }))
             .font_size(11.5)
             .font_weight(FontWeight::SEMI_BOLD)
             .foreground(diff_write_accent(dark))
@@ -6806,21 +6899,21 @@ fn format_progress_metrics(
 
 fn section_title(text: &str) -> TextBlock {
     TextBlock::new()
-        .text(text)
+        .text(i18n::tr(text))
         .font_size(14.0)
         .font_weight(FontWeight::SEMI_BOLD)
 }
 
 fn group_label(text: &str, dark: bool) -> TextBlock {
     TextBlock::new()
-        .text(text)
+        .text(i18n::tr(text))
         .font_size(11.0)
         .foreground(muted_color(dark))
 }
 
 fn small_text(text: impl AsRef<str>) -> TextBlock {
     TextBlock::new()
-        .text(text)
+        .text(i18n::string(text.as_ref()))
         .font_size(11.0)
         .line_height(15.0)
         .text_wrapping(TextWrapping::Wrap)
@@ -6839,7 +6932,7 @@ fn card(content: impl Into<View>) -> Border {
 
 fn compact_label(text: &str) -> TextBlock {
     TextBlock::new()
-        .text(text)
+        .text(i18n::tr(text))
         .font_size(11.5)
         .vertical_alignment(VerticalAlignment::Center)
 }
@@ -6858,9 +6951,9 @@ fn menu_button(label: &str, enabled: bool, callback: impl IntoUnitCallback) -> B
     Button::new()
         .style(ButtonStyle::Subtle)
         .automation_name(label)
-        .content(TextBlock::new().text(label).font_size(12.0))
+        .content(TextBlock::new().text(i18n::tr(label)).font_size(12.0))
         .height(28.0)
-        .padding(Thickness::xy(6.0, 2.0))
+        .padding(Thickness::xy(4.0, 2.0))
         .is_enabled(enabled)
         .on_click(callback)
 }
@@ -6996,7 +7089,11 @@ fn action_button(
     Button::new()
         .automation_name(label)
         .background(background)
-        .content(TextBlock::new().text(label).foreground(foreground))
+        .content(
+            TextBlock::new()
+                .text(i18n::tr(label))
+                .foreground(foreground),
+        )
         .is_enabled(enabled)
         .on_click(callback)
 }
@@ -7019,7 +7116,7 @@ fn compact_action_button(
         .resource_overrides(tone.resource_overrides(dark))
         .content(
             TextBlock::new()
-                .text(label)
+                .text(i18n::tr(label))
                 .font_size(11.5)
                 .foreground(foreground),
         )
@@ -7092,7 +7189,7 @@ fn tool_button_base(
         .symbol(symbol)
         .horizontal_alignment(HorizontalAlignment::Center);
     let mut text = TextBlock::new()
-        .text(label)
+        .text(i18n::tr(label))
         .font_size(11.0)
         .horizontal_alignment(HorizontalAlignment::Center);
     if let Some(color) = foreground {
@@ -7462,9 +7559,15 @@ fn log_tokens(text: &str) -> Vec<LogToken> {
 }
 
 fn colored_log_paragraphs(text: &str, dark: bool) -> Vec<RichTextParagraph> {
-    text.split('\n')
-        .map(|line| {
-            let kind = classify_log(line);
+    let canonical_lines: Vec<&str> = text.split('\n').collect();
+    let translated = i18n::translated_block(text);
+    let display_lines: Vec<&str> = translated.split('\n').collect();
+    canonical_lines
+        .iter()
+        .enumerate()
+        .map(|(index, canonical_line)| {
+            let line = display_lines.get(index).copied().unwrap_or(canonical_line);
+            let kind = classify_log(canonical_line);
             let base_color = log_color(kind, dark).unwrap_or_else(|| ink_color(dark));
             let inlines: Vec<RichTextInline> = log_tokens(line)
                 .into_iter()
