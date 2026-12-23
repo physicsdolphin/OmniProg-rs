@@ -31,10 +31,18 @@ use windows_pickers::{FolderPicker, OpenFilePicker, SaveFilePicker};
 use windows_reactor::*;
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
-use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetSystemMetrics, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED,
+    LoadImageW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SendMessageW, WM_SETICON,
+};
 
+/// Resource ID of the embedded multi-size application icon (see build.rs).
+const APP_ICON_RESOURCE_ID: u32 = 1;
+/// Small RGBA PNG used for the in-window title-bar logo.
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/omniprog-256.png");
 const HEX_ROW_BYTES: usize = 16;
 const HEX_WINDOW_ROWS: usize = 512; // rows kept realized at once around the viewport
 const HEX_PREFETCH_ROWS: usize = 128;
@@ -3631,7 +3639,10 @@ impl Component for OmniProgApp {
                 let _ = self.hex_focus.request_focus();
             }
             Message::HexDragTick => self.handle_hex_drag_tick(context),
-            Message::WindowHandleReady(handle) => self.window_hwnd = handle,
+            Message::WindowHandleReady(handle) => {
+                self.window_hwnd = handle;
+                apply_window_icon(handle);
+            }
             Message::HexRightClick { offset, view } => self.hex_right_click(offset, view),
             Message::HexKey(event) => {
                 let control = event.modifiers.contains(InputModifiers::CONTROL);
@@ -3766,7 +3777,7 @@ impl Component for OmniProgApp {
         let dark = self.dark;
         let compact_en = self.language == Language::En;
         let channel_combo_width = if compact_en { 100.0 } else { 118.0 };
-        let speed_combo_width = if compact_en { 92.0 } else { 104.0 };
+        let speed_combo_width = if compact_en { 110.0 } else { 128.0 };
         let vcc_combo_width = if compact_en { 78.0 } else { 80.0 };
         let device_combo_width = if compact_en { 78.0 } else { 114.0 };
         let sidebar_width = if self.language == Language::En {
@@ -5042,13 +5053,20 @@ impl Component for OmniProgApp {
                         .on_click(context.message(Message::RunAuto)),
                 )),
         );
-        let mut root_rows = vec![GridLength::Auto, GridLength::Auto, GridLength::Auto];
-        let mut root_children: Vec<View> = vec![
-            info_bar.grid_row(0).into(),
-            menu_bar.grid_row(1).into(),
-            toolbar.grid_row(2).into(),
-        ];
-        let mut next_row = 3;
+        let mut root_rows: Vec<GridLength> = Vec::new();
+        let mut root_children: Vec<View> = Vec::new();
+        let mut next_row = 0i32;
+        if self.info.is_some() {
+            root_rows.push(GridLength::Auto);
+            root_children.push(info_bar.grid_row(next_row).into());
+            next_row += 1;
+        }
+        root_rows.push(GridLength::Auto);
+        root_children.push(menu_bar.grid_row(next_row).into());
+        next_row += 1;
+        root_rows.push(GridLength::Auto);
+        root_children.push(toolbar.grid_row(next_row).into());
+        next_row += 1;
         if self.auto_panel_open {
             root_rows.push(GridLength::Auto);
             root_children.push(auto_bar.grid_row(next_row).into());
@@ -5062,7 +5080,7 @@ impl Component for OmniProgApp {
         let root = Grid::new()
             .rows(root_rows)
             .row_spacing(5.0)
-            .margin(Thickness::uniform(8.0))
+            .margin(Thickness::new(8.0, 0.0, 8.0, 8.0))
             .children(root_children);
 
         let with_dialog = if let Some(path) = &self.xtw_firmware_confirm {
@@ -5445,9 +5463,19 @@ impl Component for OmniProgApp {
             .font_size(14.5)
             .font_weight(FontWeight::SEMI_BOLD)
             .vertical_alignment(VerticalAlignment::Center);
+        let title_icon = Image::new()
+            .source_data(EncodedImage::from_static(APP_ICON_PNG))
+            .width(18.0)
+            .height(18.0)
+            .vertical_alignment(VerticalAlignment::Center);
+        let title_content = StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(8.0)
+            .vertical_alignment(VerticalAlignment::Center)
+            .children((title_icon, title_text));
         let title_header = Border::new()
             .padding(Thickness::new(12.0, 0.0, 0.0, 0.0))
-            .content(title_text);
+            .content(title_content);
         let language_label = match self.language {
             Language::Zh => "EN",
             Language::En => "中文",
@@ -6551,6 +6579,47 @@ fn hex_pointer_offset(row_start: usize, info: &PointerEventInfo, cell_width: f64
 fn left_button_down() -> bool {
     // SAFETY: GetAsyncKeyState has no pointer preconditions.
     (unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) } as u16 & 0x8000) != 0
+}
+
+/// Sets the top-level window's large/small icons from the embedded icon
+/// resource so the taskbar, Alt+Tab and window switcher show the app logo.
+fn apply_window_icon(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    let hwnd = hwnd as HWND;
+    // SAFETY: hwnd is the live top-level window; the module resource ID is
+    // compiled into this executable, and LR_SHARED lets Windows manage the
+    // returned HICON handles.
+    unsafe {
+        let module = GetModuleHandleW(std::ptr::null());
+        if module.is_null() {
+            return;
+        }
+        let name: *const u16 = std::ptr::without_provenance(APP_ICON_RESOURCE_ID as usize);
+        let big = LoadImageW(
+            module,
+            name,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON),
+            GetSystemMetrics(SM_CYICON),
+            LR_DEFAULTCOLOR | LR_SHARED,
+        );
+        if !big.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, big as isize);
+        }
+        let small = LoadImageW(
+            module,
+            name,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR | LR_SHARED,
+        );
+        if !small.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small as isize);
+        }
+    }
 }
 
 /// Returns the cursor in root-content DIPs for the given top-level window.

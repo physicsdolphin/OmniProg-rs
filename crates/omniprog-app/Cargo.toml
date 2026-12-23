@@ -21,4 +21,5 @@ windows-reactor = { workspace = true }
 windows-sys = { workspace = true }
 
 [build-dependencies]
+embed-resource = "3.0.12"
 windows-reactor-setup = { workspace = true }

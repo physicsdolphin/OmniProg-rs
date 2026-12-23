@@ -460,12 +460,22 @@ fn parse_response(bytes: &[u8]) -> Result<Response> {
 }
 
 fn validate_command_response(cmd: u8, response: &Response) -> Result<()> {
+    // A generic ACK (cmd 0, empty payload) is a valid response for commands
+    // whose success is signalled by the ACK itself (0x39/0x20/boost), and for
+    // 0x31 where the firmware returns it when neither channel detects a chip
+    // (or the two channels disagree). detect_memory/refresh_channel interpret
+    // the empty payload as "no chip" instead of treating it as a protocol
+    // error; a non-empty payload on a generic ACK is still rejected.
     let generic_ack = response.kind == 0;
     if generic_ack {
         if !response.payload.is_empty()
             || !matches!(
                 cmd,
-                CMD_CONFIGURE | CMD_FLOW_CONTROL | CMD_SET_WRITE_BOOST | CMD_SET_READ_BOOST
+                CMD_CONFIGURE
+                    | CMD_FLOW_CONTROL
+                    | CMD_DETECT_ID
+                    | CMD_SET_WRITE_BOOST
+                    | CMD_SET_READ_BOOST
             )
         {
             return Err(Error::Protocol(format!(
@@ -1535,6 +1545,13 @@ impl Xtw5Programmer {
 
     fn refresh_channel(&mut self) -> Result<Option<u8>> {
         let response = self.command(CMD_DETECT_ID, &[])?;
+        if response.payload.is_empty() {
+            // 0x31 returns a generic ACK when no chip is seen on either
+            // channel; drop any previously cached channel detection state.
+            self.spi_channel = None;
+            self.available_channels.clear();
+            return Ok(None);
+        }
         let channel = self.update_channel_from_detect_payload(&response.payload);
         if channel.is_none() {
             self.spi_channel = None;
@@ -3452,6 +3469,8 @@ impl Programmer for Xtw5Programmer {
     fn detect_memory(&mut self) -> Result<MemoryDetection> {
         let response = self.command(CMD_DETECT_ID, &[])?;
         if response.payload.is_empty() {
+            self.spi_channel = None;
+            self.available_channels.clear();
             return Ok(MemoryDetection {
                 family: ChipFamily::SpiNor,
                 id: None,
@@ -4019,7 +4038,7 @@ mod tests {
         assert!(validate_command_response(CMD_CONFIGURE, &ack).is_ok());
         assert!(validate_command_response(CMD_FLOW_CONTROL, &ack).is_ok());
         assert!(validate_command_response(CMD_ERASE_STATUS, &ack).is_err());
-        assert!(validate_command_response(CMD_DETECT_ID, &ack).is_err());
+        assert!(validate_command_response(CMD_DETECT_ID, &ack).is_ok());
 
         let wrong = Response {
             kind: 0x32,

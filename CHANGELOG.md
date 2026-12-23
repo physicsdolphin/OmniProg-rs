@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+- Added an original application logo (SVG source, multi-size ICO and title-bar
+  image), embedded Windows icon/version resources in `omniprog-app.exe`, and
+  set the runtime window/taskbar icon.
+- Fixed XTW-5 `0x31` no-chip responses being reported as protocol errors; a
+  generic ACK now clears cached channel detection state and reports that no SPI
+  chip was detected.
+- Removed the extra gap between the custom title bar and the top command bar.
+
 ## [0.1.0] - Unreleased
 
 First public release under the OmniProg-rs name.
