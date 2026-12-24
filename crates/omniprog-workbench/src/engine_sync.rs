@@ -211,6 +211,9 @@ impl WorkbenchState {
                 self.handle_event(event);
             }
         }
+        if self.flush_pending_search() {
+            changed = true;
+        }
         if self.poll_hotplug() {
             changed = true;
         }
@@ -359,8 +362,20 @@ impl WorkbenchState {
                 self.handle_security_event(SecurityActionKind::Erase, data);
             }
             Event::TokenConsumed { .. } | Event::TokensInvalidated { .. } => {}
-            Event::ChipSearchResults { items, total, .. } => {
-                self.apply_search_results(&items, total)
+            Event::ChipSearchResults {
+                query,
+                family,
+                total,
+                items,
+            } => {
+                let expected_family = FamilyFilter::ALL
+                    .get(self.family_index)
+                    .copied()
+                    .unwrap_or(FamilyFilter::All)
+                    .to_core();
+                if query == self.search_query && family == expected_family {
+                    self.apply_search_results(&items, total);
+                }
             }
             Event::ChipSelected {
                 channel,

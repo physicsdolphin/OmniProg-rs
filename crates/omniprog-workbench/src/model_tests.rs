@@ -1113,7 +1113,7 @@ fn engine_database_search_and_filters_populate_candidates() {
     assert!(total > 50, "expected bundled database rows, got {total}");
     assert!(state.candidates.len() <= crate::model::CHIP_PAGE_LIMIT);
 
-    // Search is explicit (Find/Enter), matching the legacy Chips event flow.
+    // Find/Enter flushes the search immediately and locates the result.
     assert!(state.set_search_query("w25q64".into()));
     let rev = state.candidates_rev;
     assert!(state.find_candidates());
@@ -1143,6 +1143,92 @@ fn engine_database_search_and_filters_populate_candidates() {
     let rev = state.candidates_rev;
     assert!(state.find_candidates());
     pump(&mut state, |s| s.candidates_rev != rev);
+}
+
+#[test]
+fn chip_search_filters_live_with_debounce_and_family_overlay() {
+    let mut state = state_for(MockProfile::Ch341a, true);
+    wait_connected(&mut state);
+    pump(&mut state, |s| !s.candidates.is_empty());
+    settle(&mut state);
+
+    let initial_rev = state.candidates_rev;
+    let initial_total = state.chips_total;
+    assert!(state.set_search_query(" w25q64 ".into()));
+    // Typing alone schedules a short debounce; no search has run yet.
+    state.tick();
+    assert_eq!(state.candidates_rev, initial_rev);
+    pump(&mut state, |s| {
+        s.candidates_rev != initial_rev && !s.candidates.is_empty()
+    });
+    for &idx in &state.candidates {
+        let name = state.chips[idx].display_name().to_ascii_lowercase();
+        assert!(name.contains("w25q64"), "unexpected live-search row {name}");
+    }
+    assert!(state.chips_total >= state.candidates.len());
+
+    // Family filter combines with the active query.
+    let rev = state.candidates_rev;
+    assert!(state.set_family_index(4)); // SPI NAND
+    pump(&mut state, |s| s.candidates_rev != rev);
+    assert!(state.candidates.is_empty());
+    assert_eq!(state.chips_total, 0);
+
+    let rev = state.candidates_rev;
+    assert!(state.set_family_index(1)); // SPI NOR
+    pump(&mut state, |s| {
+        s.candidates_rev != rev && !s.candidates.is_empty()
+    });
+    assert!(
+        state
+            .candidates
+            .iter()
+            .all(|&idx| state.chips[idx].family == ChipFamily::SpiNor)
+    );
+    let w25q_total = state.chips_total;
+    assert!(w25q_total > 0 && w25q_total < initial_total);
+
+    // Clearing the query restores the selected family immediately after debounce.
+    let rev = state.candidates_rev;
+    assert!(state.set_search_query(String::new()));
+    pump(&mut state, |s| {
+        s.candidates_rev != rev && s.chips_total > w25q_total
+    });
+    assert!(
+        state
+            .candidates
+            .iter()
+            .all(|&idx| state.chips[idx].family == ChipFamily::SpiNor)
+    );
+    assert!(state.candidates.len() <= CHIP_PAGE_LIMIT);
+}
+
+#[test]
+fn stale_chip_search_responses_do_not_overwrite_newer_query() {
+    let mut state = state_for(MockProfile::Ch341a, true);
+    wait_connected(&mut state);
+    settle(&mut state);
+
+    // Flush an older query to the worker, then replace it before draining.
+    assert!(state.set_search_query("W25Q".into()));
+    std::thread::sleep(SEARCH_DEBOUNCE + Duration::from_millis(10));
+    state.tick();
+    assert!(state.set_search_query("MX25".into()));
+    assert!(state.find_candidates());
+    pump(&mut state, |s| {
+        !s.candidates.is_empty()
+            && s.candidates.iter().all(|&idx| {
+                s.chips
+                    .get(idx)
+                    .is_some_and(|chip| chip.display_name().to_ascii_lowercase().contains("mx25"))
+            })
+    });
+    assert!(state.candidates.iter().all(|&idx| {
+        !state.chips[idx]
+            .display_name()
+            .to_ascii_lowercase()
+            .contains("w25q")
+    }));
 }
 
 // ---------------------------------------------------------------------------
@@ -2002,6 +2088,8 @@ fn xtw_offline_controls_preselect_and_log_legacy_messages() {
 #[test]
 fn xtw_auto_train_rejects_non_nor_selection_offline() {
     let mut state = offline_xtw_state();
+    state.chips.clear();
+    state.candidates.clear();
     state.chips.push(test_chip(ChipFamily::SpiNand));
     state.selected_chip = Some(0);
     state.chip_source = Some(ChipSource::Database);
@@ -4029,6 +4117,8 @@ fn repeat_write_replays_last_intent_through_confirmation() {
 #[test]
 fn chip_info_copy_includes_provenance_for_details_view() {
     let mut state = offline_xtw_state();
+    state.chips.clear();
+    state.candidates.clear();
     state.chips.push(test_chip(ChipFamily::SpiNor));
     state.chips[0].source_labels = vec!["vendor".into()];
     state.chips[0].source_details = vec!["omniprog chip database / vendor datasheet".into()];

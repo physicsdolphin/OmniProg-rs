@@ -822,6 +822,12 @@ impl Component for MainModel {
                 let live = self.w.combo_type.selection()?;
                 if let Some(i) = live {
                     let changed = self.state.set_family_index(i);
+                    if !changed {
+                        sync_combo_selection(
+                            &mut self.w.combo_type,
+                            Some(self.state.family_index),
+                        )?;
+                    }
                     return Ok(changed);
                 }
                 Ok(false)

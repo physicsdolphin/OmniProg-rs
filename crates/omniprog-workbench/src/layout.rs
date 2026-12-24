@@ -169,7 +169,6 @@ pub struct LeftLayout {
     pub detection_summary: Option<Rect>,
     pub detection_candidates: Option<Rect>,
     pub candidates_list: Rect,
-    pub candidates_header: Rect,
     pub opt_verify: Rect,
     pub opt_diff: Rect,
     pub opt_skip: Rect,
@@ -1026,10 +1025,10 @@ fn compute_left(rect: Rect, flags: &LayoutFlags) -> LeftLayout {
         detect_h,
     );
     let mut yy = probe_y + detect_h + if left_compact { 6.0 } else { 8.0 };
-    let (summary_h, summary_step, combo_h, combo_step, header_h, header_gap) = if left_compact {
-        (20.0, 22.0, 22.0, 24.0, 12.0, 2.0)
+    let (summary_h, summary_step, combo_h, combo_step) = if left_compact {
+        (20.0, 22.0, 22.0, 24.0)
     } else {
-        (26.0, 28.0, 24.0, 26.0, 13.0, 2.0)
+        (26.0, 28.0, 24.0, 26.0)
     };
     let detection_summary = if flags.has_detection {
         let r = mk_rect(inner_x, yy, inner_w, summary_h);
@@ -1045,8 +1044,7 @@ fn compute_left(rect: Rect, flags: &LayoutFlags) -> LeftLayout {
     } else {
         None
     };
-    let candidates_header = mk_rect(inner_x, yy, inner_w, header_h);
-    let list_y = yy + header_h + header_gap;
+    let list_y = yy + 2.0;
     let list_h = (chip_panel.y() + chip_panel.height() - 8.0 - list_y).max(24.0);
     let candidates_list = mk_rect(inner_x, list_y, inner_w, list_h);
 
@@ -1110,7 +1108,6 @@ fn compute_left(rect: Rect, flags: &LayoutFlags) -> LeftLayout {
         detection_summary,
         detection_candidates,
         candidates_list,
-        candidates_header,
         opt_verify,
         opt_diff,
         opt_skip,
@@ -2095,6 +2092,20 @@ mod tests {
         let r = &layout.right.range;
         let toggle = r.view_toggle.unwrap();
         assert!(r.jump.x() + r.jump.width() <= toggle.x());
+    }
+
+    #[test]
+    fn chip_list_starts_directly_below_filters_without_count_header() {
+        let layout = wide();
+        let list = layout.left.candidates_list;
+        let combo = layout
+            .left
+            .detection_candidates
+            .expect("wide layout has detection candidates combo");
+        assert!(list.y() >= combo.bottom());
+        assert!(list.y() - combo.bottom() <= 4.0);
+        assert_inside(layout.left.chip_panel, list, "list");
+        assert!(list.height() >= 60.0);
     }
 
     #[test]

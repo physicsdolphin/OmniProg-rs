@@ -949,32 +949,6 @@ fn paint_left(
         0.0,
         0.5,
     )?;
-    let header_text = if state.chips_loaded {
-        let tpl = tr(lang, Key::ChipCount);
-        let mut parts = tpl.split("{}");
-        format!(
-            "{}{}{}{}{}",
-            parts.next().unwrap_or(""),
-            state.chips.len(),
-            parts.next().unwrap_or(""),
-            state.chips_total,
-            parts.next().unwrap_or("")
-        )
-    } else {
-        tr(lang, Key::Candidates).to_string()
-    };
-    put_fit(
-        ctx,
-        &header_text,
-        l.candidates_header,
-        ui_font_family(),
-        true,
-        11.0,
-        8.6,
-        p.muted,
-        0.0,
-        0.5,
-    )?;
     if state.candidates.is_empty() {
         // Painted hint in the list area; the empty native list sits above it
         // but has a transparent viewport, so draw inside its rect.

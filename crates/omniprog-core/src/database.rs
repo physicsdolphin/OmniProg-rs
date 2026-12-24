@@ -1208,6 +1208,16 @@ mod tests {
         let db = ChipDatabase::bundled().unwrap();
         let w25q = db.search("W25Q", Some(ChipFamily::SpiNor));
         assert!(!w25q.is_empty());
+        let padded = db.search("  w25q  ", Some(ChipFamily::SpiNor));
+        assert_eq!(
+            padded.iter().map(|c| c.id).collect::<Vec<_>>(),
+            w25q.iter().map(|c| c.id).collect::<Vec<_>>(),
+            "query whitespace/case must not change matches"
+        );
+        assert!(
+            db.search("  w25q  ", Some(ChipFamily::I2cEeprom))
+                .is_empty()
+        );
         let hit = db
             .chips()
             .iter()

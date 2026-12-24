@@ -413,10 +413,10 @@ impl ChipSpec {
     }
 
     pub fn search_matches(&self, query: &str) -> bool {
-        if query.trim().is_empty() {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
             return true;
         }
-        let q = query.to_ascii_lowercase();
         self.name.to_ascii_lowercase().contains(&q)
             || self.manufacturer.to_ascii_lowercase().contains(&q)
             || self.family.label().to_ascii_lowercase().contains(&q)

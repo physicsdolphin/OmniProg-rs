@@ -10,7 +10,7 @@
 #![allow(dead_code)] // Reusable state API exercised by tests and UI layer.
 
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use omniprog_core::bus::{MemoryPattern, SpiChannelSetting, SpiSpeed, SpiVcc};
 use omniprog_core::control::Phase;
@@ -36,6 +36,7 @@ use crate::i18n::{
 
 pub const TICK_MS: u64 = 60;
 pub const CHIP_PAGE_LIMIT: usize = 150;
+pub const SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
 
 pub const DEMO_LEN: usize = 65536;
 pub const DEMO_READ_RANGE: u64 = 0x10000;
@@ -2803,6 +2804,8 @@ pub struct WorkbenchState {
     pub family_index: usize,
     pub search_query: String,
     pub search_open_pending: bool,
+    /// Live search debounce: the query is sent once this deadline passes.
+    pub(crate) pending_search_due: Option<Instant>,
     /// Multi-match explicit search moves focus to the result list once
     /// (legacy opened and focused the chip dropdown).
     pub chip_list_focus_pending: bool,
@@ -2951,6 +2954,7 @@ impl WorkbenchState {
             family_index: 0,
             search_query: String::new(),
             search_open_pending: false,
+            pending_search_due: None,
             chip_list_focus_pending: false,
             candidates: Vec::new(),
             candidates_rev: 1,
@@ -4102,8 +4106,9 @@ impl WorkbenchState {
         }
     }
 
-    /// Legacy explicit chip search: typing only updates the query field; the
-    /// list refreshes when the user presses Find/Enter or changes family.
+    /// Live chip search: typing updates the query and schedules a short
+    /// debounced search; Find/Enter still flushes immediately and locates the
+    /// result. Family changes filter immediately and combine with the query.
     pub fn set_search_query(&mut self, query: String) -> bool {
         if self.op.busy() || self.connecting {
             return false;
@@ -4112,6 +4117,23 @@ impl WorkbenchState {
             return false;
         }
         self.search_query = query;
+        self.search_open_pending = false;
+        self.pending_search_due = Some(omniprog_platform::monotonic_now() + SEARCH_DEBOUNCE);
+        true
+    }
+
+    pub(crate) fn flush_pending_search(&mut self) -> bool {
+        if self.op.busy() || self.connecting {
+            return false;
+        }
+        let Some(due) = self.pending_search_due else {
+            return false;
+        };
+        if omniprog_platform::monotonic_now() < due {
+            return false;
+        }
+        self.pending_search_due = None;
+        self.send_search();
         true
     }
 
@@ -4125,6 +4147,7 @@ impl WorkbenchState {
         }
         self.family_index = index;
         self.search_open_pending = false;
+        self.pending_search_due = None;
         self.send_search();
         true
     }
@@ -4267,6 +4290,7 @@ impl WorkbenchState {
             self.push_log(Severity::Warn, LogMsg::BusyRefused);
             return true;
         }
+        self.pending_search_due = None;
         self.search_open_pending = true;
         self.send_search();
         true
