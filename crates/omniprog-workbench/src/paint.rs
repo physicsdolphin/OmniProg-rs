@@ -3870,7 +3870,7 @@ fn paint_footer(
         state.op.rate_bps(),
         lang,
     );
-    let metrics_cy = bar_y + bar_h / 2.0;
+    let metrics_cy = center_y;
     let m_right = row_right;
     let m_left = (row_right - metrics_w).max(prog_x + prog_w + 8.0);
     let avail = (m_right - m_left).max(40.0);
