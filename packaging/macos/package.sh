@@ -55,6 +55,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 install -m 0755 "$GUI" "$APP/Contents/MacOS/omniprog-workbench"
 install -m 0755 "$CLI" "$APP/Contents/MacOS/omniprog"
+install -m 0644 assets/omniprog.icns "$APP/Contents/Resources/omniprog.icns"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 cat > "$APP/Contents/Info.plist" <<EOF
@@ -68,6 +69,8 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <string>OmniProg-rs</string>
   <key>CFBundleExecutable</key>
   <string>omniprog-workbench</string>
+  <key>CFBundleIconFile</key>
+  <string>omniprog.icns</string>
   <key>CFBundleIdentifier</key>
   <string>io.github.physicsdolphin.omniprog</string>
   <key>CFBundleInfoDictionaryVersion</key>

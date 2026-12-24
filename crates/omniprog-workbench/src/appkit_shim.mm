@@ -59,6 +59,20 @@ extern "C" void omniprog_appkit_style_checkbox(void *view_ptr, bool compact) {
     [button setFont:[NSFont systemFontOfSize:size]];
 }
 
+extern "C" void omniprog_appkit_set_window_icon(void *window_ptr,
+                                                const unsigned char *data,
+                                                int len) {
+    (void)window_ptr;
+    if (!data || len <= 0)
+        return;
+    NSData *bytes = [NSData dataWithBytes:data length:(NSUInteger)len];
+    NSImage *image = [[NSImage alloc] initWithData:bytes];
+    if (!image)
+        return;
+    [NSApp setApplicationIconImage:image];
+    [image release];
+}
+
 extern "C" void omniprog_appkit_set_always_on_top(void *window_ptr, bool on) {
     NSWindow *window = (__bridge NSWindow *)window_ptr;
     if (!window)

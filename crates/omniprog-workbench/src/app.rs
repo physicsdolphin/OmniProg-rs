@@ -461,6 +461,7 @@ impl Component for MainModel {
         ))?;
 
         platform::install_search_enter(&*edit_search);
+        platform::apply_window_icon(&*window);
         window.show()?;
         platform::set_min_window_size(&*window, min_outer_size(&window)?);
         enforce_min_client_size(&mut window)?;

@@ -5,6 +5,10 @@
 use crate::theme::Theme;
 use winio::primitive::Size;
 
+/// Small RGBA PNG used for the runtime application icon on Linux/macOS.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/omniprog-256.png");
+
 /// Semantic accent kinds applied to native push buttons.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +34,7 @@ mod imp {
         fn omniprog_qt_set_min_size(window: *mut c_void, width: i32, height: i32);
         fn omniprog_qt_style_button(widget: *mut c_void, kind: i32);
         fn omniprog_qt_style_checkbox(widget: *mut c_void, compact: bool);
+        fn omniprog_qt_set_window_icon(window: *mut c_void, data: *const u8, len: i32);
         fn omniprog_qt_set_always_on_top(window: *mut c_void, on: bool);
         fn omniprog_qt_cursor_pos(x: *mut f64, y: *mut f64) -> bool;
         fn omniprog_qt_left_button_down() -> bool;
@@ -111,6 +116,21 @@ mod imp {
                     min_size.width.round() as i32,
                     min_size.height.round() as i32,
                 );
+            }
+        }
+    }
+
+    pub fn apply_window_icon<W: AsWindow>(window: &W) {
+        let ptr = window.as_window().as_qt::<c_void>();
+        if !ptr.is_null() {
+            // Safety: pointer comes from a live native window owned by winio,
+            // and APP_ICON_PNG is static data valid for the call duration.
+            unsafe {
+                omniprog_qt_set_window_icon(
+                    ptr,
+                    super::APP_ICON_PNG.as_ptr(),
+                    super::APP_ICON_PNG.len() as i32,
+                )
             }
         }
     }
@@ -209,6 +229,9 @@ mod imp {
     pub fn set_min_window_size<W: AsWindow>(_window: &W, _min_size: Size) {}
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    pub fn apply_window_icon<W: AsWindow>(_window: &W) {}
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     pub fn set_always_on_top<W: AsWindow>(_window: &W, _on: bool) {}
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -231,14 +254,62 @@ mod imp {
 mod win_window {
     use windows_core::Interface;
     use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SetWindowPos,
+        GetCursorPos, GetSystemMetrics, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL,
+        IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, LoadImageW, SM_CXICON, SM_CXSMICON, SM_CYICON,
+        SM_CYSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetWindowPos,
+        WM_SETICON,
     };
     use winio::handle::{AsWidget, AsWindow};
     use winui3::Microsoft::UI::Xaml::{FocusState, IWindowNative, UIElement};
+
+    const APP_ICON_RESOURCE_ID: u32 = 1;
+
+    pub fn apply_window_icon<W: AsWindow>(window: &W) {
+        let handle = window.as_window();
+        let win = handle.as_winui();
+        let Ok(native) = win.cast::<IWindowNative>() else {
+            return;
+        };
+        let Ok(hwnd) = (unsafe { native.WindowHandle() }) else {
+            return;
+        };
+        // Safety: hwnd is the live top-level window; the module resource ID is
+        // compiled into this executable (see build.rs), and LR_SHARED lets
+        // Windows manage the returned HICON handles.
+        unsafe {
+            let module = GetModuleHandleW(std::ptr::null());
+            if module.is_null() {
+                return;
+            }
+            let name: *const u16 = std::ptr::without_provenance(APP_ICON_RESOURCE_ID as usize);
+            let big = LoadImageW(
+                module,
+                name,
+                IMAGE_ICON,
+                GetSystemMetrics(SM_CXICON),
+                GetSystemMetrics(SM_CYICON),
+                LR_DEFAULTCOLOR | LR_SHARED,
+            );
+            if !big.is_null() {
+                SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, big as isize);
+            }
+            let small = LoadImageW(
+                module,
+                name,
+                IMAGE_ICON,
+                GetSystemMetrics(SM_CXSMICON),
+                GetSystemMetrics(SM_CYSMICON),
+                LR_DEFAULTCOLOR | LR_SHARED,
+            );
+            if !small.is_null() {
+                SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small as isize);
+            }
+        }
+    }
 
     pub fn set_always_on_top<W: AsWindow>(window: &W, on: bool) {
         let handle = window.as_window();
@@ -300,10 +371,28 @@ mod mac_window {
     use winio::handle::{AsWidget, AsWindow};
 
     unsafe extern "C" {
+        fn omniprog_appkit_set_window_icon(window: *mut c_void, data: *const u8, len: i32);
         fn omniprog_appkit_set_always_on_top(window: *mut c_void, on: bool);
         fn omniprog_appkit_cursor_pos(x: *mut f64, y: *mut f64) -> bool;
         fn omniprog_appkit_left_button_down() -> bool;
         fn omniprog_appkit_focus_view(view: *mut c_void) -> bool;
+    }
+
+    pub fn apply_window_icon<W: AsWindow>(window: &W) {
+        let handle = window.as_window();
+        let ns_window = handle.as_app_kit();
+        let ptr = objc2::rc::Retained::as_ptr(ns_window) as *mut c_void;
+        if !ptr.is_null() {
+            // Safety: pointer comes from a live native NSWindow owned by winio,
+            // and APP_ICON_PNG is static data valid for the call duration.
+            unsafe {
+                omniprog_appkit_set_window_icon(
+                    ptr,
+                    super::APP_ICON_PNG.as_ptr(),
+                    super::APP_ICON_PNG.len() as i32,
+                )
+            }
+        }
     }
 
     pub fn set_always_on_top<W: AsWindow>(window: &W, on: bool) {
@@ -346,21 +435,25 @@ mod mac_window {
     }
 }
 
-#[cfg(target_os = "linux")]
-pub use imp::set_always_on_top;
-#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-pub use imp::set_always_on_top;
 pub use imp::{
     apply_theme, detect_system_theme, set_min_window_size, style_button, style_checkbox,
 };
+#[cfg(target_os = "linux")]
+pub use imp::{apply_window_icon, set_always_on_top};
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+pub use imp::{apply_window_icon, set_always_on_top};
 #[cfg(target_os = "linux")]
 pub use imp::{cursor_position, focus_widget, left_button_down};
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 pub use imp::{cursor_position, focus_widget, left_button_down};
 #[cfg(target_os = "macos")]
-pub use mac_window::{cursor_position, focus_widget, left_button_down, set_always_on_top};
+pub use mac_window::{
+    apply_window_icon, cursor_position, focus_widget, left_button_down, set_always_on_top,
+};
 #[cfg(target_os = "windows")]
-pub use win_window::{cursor_position, focus_widget, left_button_down, set_always_on_top};
+pub use win_window::{
+    apply_window_icon, cursor_position, focus_widget, left_button_down, set_always_on_top,
+};
 
 /// Detect the operating system's appearance and apply the matching native
 /// Qt palette on Linux, returning the theme for the painted workbench surface.

@@ -59,11 +59,12 @@ copy_legal() {
 # ---- Portable tarball -----------------------------------------------------
 NAME="OmniProg-rs-v${VERSION}-linux-${ARCH}"
 STAGE="$OUT/$NAME"
-mkdir -p "$STAGE/share/applications" "$STAGE/share/icons/hicolor/scalable/apps" "$STAGE/udev/headless"
+mkdir -p "$STAGE/share/applications" "$STAGE/share/icons/hicolor/scalable/apps" "$STAGE/share/icons/hicolor/256x256/apps" "$STAGE/udev/headless"
 install -m 0755 "$GUI" "$STAGE/omniprog-workbench"
 install -m 0755 "$CLI" "$STAGE/omniprog"
 install -m 0644 packaging/linux/omniprog-rs.desktop "$STAGE/share/applications/"
-install -m 0644 packaging/linux/omniprog-rs.svg "$STAGE/share/icons/hicolor/scalable/apps/"
+install -m 0644 assets/omniprog.svg "$STAGE/share/icons/hicolor/scalable/apps/omniprog-rs.svg"
+install -m 0644 assets/omniprog-256.png "$STAGE/share/icons/hicolor/256x256/apps/omniprog-rs.png"
 install -m 0644 packaging/linux/udev/99-omniprog-xtw5.rules packaging/linux/udev/99-omniprog-ch341a.rules "$STAGE/udev/"
 install -m 0644 packaging/linux/udev/headless/*.rules "$STAGE/udev/headless/"
 install -m 0644 packaging/linux/udev/README.md "$STAGE/udev/"
@@ -96,12 +97,14 @@ if command -v dpkg-deb >/dev/null 2>&1; then
     "$PKG/usr/bin" \
     "$PKG/usr/share/applications" \
     "$PKG/usr/share/icons/hicolor/scalable/apps" \
+    "$PKG/usr/share/icons/hicolor/256x256/apps" \
     "$PKG/usr/lib/udev/rules.d" \
     "$PKG/usr/share/doc/omniprog-rs"
   install -m 0755 "$GUI" "$PKG/usr/bin/omniprog-workbench"
   install -m 0755 "$CLI" "$PKG/usr/bin/omniprog"
   install -m 0644 packaging/linux/omniprog-rs.desktop "$PKG/usr/share/applications/"
-  install -m 0644 packaging/linux/omniprog-rs.svg "$PKG/usr/share/icons/hicolor/scalable/apps/"
+  install -m 0644 assets/omniprog.svg "$PKG/usr/share/icons/hicolor/scalable/apps/omniprog-rs.svg"
+  install -m 0644 assets/omniprog-256.png "$PKG/usr/share/icons/hicolor/256x256/apps/omniprog-rs.png"
   install -m 0644 packaging/linux/udev/99-omniprog-xtw5.rules packaging/linux/udev/99-omniprog-ch341a.rules "$PKG/usr/lib/udev/rules.d/"
   copy_legal "$PKG/usr/share/doc/omniprog-rs"
   cat > "$PKG/usr/share/doc/omniprog-rs/copyright" <<EOF

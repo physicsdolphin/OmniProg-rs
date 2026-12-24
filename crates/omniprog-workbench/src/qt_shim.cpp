@@ -12,6 +12,8 @@
 #include <QCursor>
 #include <QFont>
 #include <QPalette>
+#include <QPixmap>
+#include <QIcon>
 #include <QPushButton>
 #include <QStyleFactory>
 #include <QStyleHints>
@@ -125,6 +127,19 @@ extern "C" void omniprog_qt_set_min_size(void *window, int width, int height) {
     if (!widget)
         return;
     widget->setMinimumSize(width, height);
+}
+
+extern "C" void omniprog_qt_set_window_icon(void *window, const unsigned char *data, int len) {
+    auto *widget = static_cast<QWidget *>(window);
+    if (!widget || !data || len <= 0)
+        return;
+    QPixmap pixmap;
+    if (!pixmap.loadFromData(data, static_cast<uint>(len), "PNG"))
+        return;
+    const QIcon icon(pixmap);
+    widget->setWindowIcon(icon);
+    if (QApplication::instance())
+        QApplication::setWindowIcon(icon);
 }
 
 extern "C" void omniprog_qt_set_always_on_top(void *window, bool on) {

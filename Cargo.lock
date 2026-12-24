@@ -1410,6 +1410,7 @@ name = "omniprog-workbench"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "embed-resource",
  "futures-util",
  "objc2",
  "omniprog-core",
