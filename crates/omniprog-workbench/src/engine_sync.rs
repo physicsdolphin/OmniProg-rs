@@ -2439,7 +2439,7 @@ impl WorkbenchState {
                 });
             }
             AutoStage::Verify => {
-                let fast_verify = self.can_fast_verify();
+                let fast_verify = self.fast_verify_enabled();
                 self.send(Command::Verify { range, fast_verify });
             }
         }
@@ -3840,7 +3840,7 @@ impl WorkbenchState {
                     phases: 1,
                     ..OperationState::idle()
                 };
-                let fast_verify = self.can_fast_verify();
+                let fast_verify = self.fast_verify_enabled();
                 self.send(Command::Verify { range, fast_verify });
             }
             OpKind::Program => {
@@ -3857,7 +3857,7 @@ impl WorkbenchState {
                         verify: self.options.verify_after_write,
                         differential: self.options.differential_write,
                         skip_blank: self.options.skip_blank,
-                        fast_verify: self.options.verify_after_write && self.can_fast_verify(),
+                        fast_verify: self.options.verify_after_write && self.fast_verify_enabled(),
                     }),
                 });
             }

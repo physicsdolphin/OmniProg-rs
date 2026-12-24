@@ -10,7 +10,9 @@ use winio::prelude::*;
 
 use crate::hex::{HexMetrics, HexSide, HexWorkspace, Selection};
 use crate::i18n::{Key, Lang, Severity, fmt_addr, fmt_bytes, tr};
-use crate::layout::{HexLayout, Layout, MORE_ITEMS, OverlayLayout, RectExt, TabTarget};
+use crate::layout::{
+    ADVANCED_ITEMS, HexLayout, Layout, MORE_ITEMS, OverlayLayout, RectExt, TabTarget,
+};
 use crate::model::{
     Action, OpKind, Overlay, RangeMode, RegionTab, SecurityRegView, Tool, WorkbenchState,
 };
@@ -2626,6 +2628,96 @@ fn paint_overlay(
                 } else {
                     button(ctx, *r, tr(lang, *key), bg, border, fg, p)?;
                 }
+            }
+            Ok(())
+        }
+        OverlayLayout::Advanced {
+            panel: pr,
+            title: title_r,
+            close,
+            items,
+        } => {
+            frame(ctx, *pr, p)?;
+            title(ctx, *title_r, tr(lang, Key::SettingsTitle), p)?;
+            let close_hover = ps.hover == HoverTarget::OverlayClose;
+            let (bg, border, fg) = neutral_colors(close_hover, p);
+            let (font, fitted) = fit_text(
+                ctx,
+                ui_font_family(),
+                true,
+                11.5,
+                9.4,
+                "×",
+                close.width() - 8.0,
+            );
+            draw_button(ctx, *close, &fitted, bg, border, fg, font)?;
+            for ((action, r), (_, label_key, hint_key)) in items.iter().zip(ADVANCED_ITEMS.iter()) {
+                let checked = match action {
+                    Action::ToggleErasePreserveOutside => state.options.erase_preserve_outside,
+                    Action::ToggleForceSlowVerify => state.options.force_slow_verify,
+                    _ => false,
+                };
+                let hovered = ps.hover == HoverTarget::OverlayMore(*action);
+                let row_bg = if checked {
+                    blend(p.accent_soft, p.panel, 0.55)
+                } else if hovered {
+                    p.panel_alt
+                } else {
+                    blend(p.panel, p.panel_alt, 0.55)
+                };
+                let row_border = if checked { p.accent } else { p.border_strong };
+                ctx.fill_round_rect(brush(row_bg), *r, Size::new(6.0, 6.0))?;
+                ctx.draw_round_rect(
+                    pen(row_border, 1.0),
+                    shrink(*r, 0.5, 0.5),
+                    Size::new(6.0, 6.0),
+                )?;
+                let box_r = rect(r.x() + 12.0, r.y() + 11.0, 18.0, 18.0);
+                ctx.fill_round_rect(
+                    brush(if checked { p.accent } else { p.input_bg }),
+                    box_r,
+                    Size::new(4.0, 4.0),
+                )?;
+                ctx.draw_round_rect(
+                    pen(row_border, 1.0),
+                    shrink(box_r, 0.5, 0.5),
+                    Size::new(4.0, 4.0),
+                )?;
+                if checked {
+                    put_in(
+                        ctx,
+                        "✓",
+                        box_r,
+                        ui(12.0, true),
+                        Rgba::rgb(255, 255, 255),
+                        0.5,
+                        0.5,
+                    )?;
+                }
+                put_fit(
+                    ctx,
+                    tr(lang, *label_key),
+                    rect(r.x() + 40.0, r.y() + 5.0, r.width() - 52.0, 22.0),
+                    ui_font_family(),
+                    true,
+                    12.2,
+                    9.4,
+                    p.ink,
+                    0.0,
+                    0.5,
+                )?;
+                put_fit(
+                    ctx,
+                    tr(lang, *hint_key),
+                    rect(r.x() + 40.0, r.y() + 27.0, r.width() - 52.0, 25.0),
+                    ui_font_family(),
+                    false,
+                    10.2,
+                    8.2,
+                    p.muted,
+                    0.0,
+                    0.5,
+                )?;
             }
             Ok(())
         }

@@ -1130,7 +1130,7 @@ impl Component for MainModel {
 fn overlay_kind(overlay: &Overlay) -> OverlayKind {
     match overlay {
         Overlay::None => OverlayKind::None,
-        Overlay::Advanced => OverlayKind::More,
+        Overlay::Advanced => OverlayKind::Advanced,
         Overlay::More => OverlayKind::More,
         Overlay::Confirm(_) => OverlayKind::Confirm,
         Overlay::Fill(_) => OverlayKind::Fill,
@@ -1867,6 +1867,23 @@ impl MainModel {
                 self.copy_to_clipboard().await;
                 Ok(true)
             }
+            Action::CopyLog => {
+                let text = self.state.copy_log_text();
+                self.copy_text_to_clipboard(text, Key::UiCopiedLog).await;
+                Ok(true)
+            }
+            Action::CopyResults => {
+                let text = self.state.copy_results_text();
+                self.copy_text_to_clipboard(text, Key::UiCopiedResults)
+                    .await;
+                Ok(true)
+            }
+            Action::CopyChipInfo => {
+                let text = self.state.copy_chip_info_text();
+                self.copy_text_to_clipboard(text, Key::UiCopiedChipInfo)
+                    .await;
+                Ok(true)
+            }
             Action::Paste => {
                 self.paste_from_clipboard(false).await;
                 Ok(true)
@@ -2187,6 +2204,20 @@ impl MainModel {
                 },
                 Err(e) => self.state.copy_clipboard_error(format!("{e}")),
             }
+        }
+    }
+
+    async fn copy_text_to_clipboard(&mut self, text: Option<String>, log_key: Key) {
+        let Some(text) = text else {
+            self.state.log_nothing_to_copy();
+            return;
+        };
+        match Data::new(DataEntry::Text(text)).await {
+            Ok(data) => match self.clipboard.write(&data).await {
+                Ok(()) => self.state.confirm_text_copied(log_key),
+                Err(e) => self.state.copy_clipboard_error(format!("{e}")),
+            },
+            Err(e) => self.state.copy_clipboard_error(format!("{e}")),
         }
     }
 
@@ -2675,6 +2706,8 @@ impl MainModel {
                             | Action::PreviewPlan
                             | Action::PatternCheck
                             | Action::OpenChipDetails
+                            | Action::ToggleErasePreserveOutside
+                            | Action::ToggleForceSlowVerify
                     ) {
                         self.state.overlay = Overlay::None;
                     }
@@ -2871,7 +2904,7 @@ fn compute_hover(
 ) -> HoverTarget {
     if layout.overlay_open() {
         match &layout.overlay {
-            layout::OverlayLayout::More { .. } => {
+            layout::OverlayLayout::More { .. } | layout::OverlayLayout::Advanced { .. } => {
                 if let Some(action) = layout.more_action_at(p)
                     && action != Action::CloseOverlay
                     && state.action_enabled(action)

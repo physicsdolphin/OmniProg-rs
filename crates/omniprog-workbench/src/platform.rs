@@ -167,6 +167,7 @@ mod imp {
 
     pub fn set_min_window_size<W: AsWindow>(_window: &W, _min_size: Size) {}
 
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     pub fn set_always_on_top<W: AsWindow>(_window: &W, _on: bool) {}
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -254,9 +255,8 @@ mod win_window {
 
 #[cfg(target_os = "macos")]
 mod mac_window {
-    use super::AsWindow;
     use std::ffi::c_void;
-    use winio::handle::AsWidget;
+    use winio::handle::{AsWidget, AsWindow};
 
     unsafe extern "C" {
         fn omniprog_appkit_set_always_on_top(window: *mut c_void, on: bool);

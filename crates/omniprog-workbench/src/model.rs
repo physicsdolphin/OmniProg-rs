@@ -962,6 +962,9 @@ pub enum Action {
     CloseBuffer,
     Exit,
     Copy,
+    CopyLog,
+    CopyResults,
+    CopyChipInfo,
     Paste,
     InsertPaste,
     FillFF,
@@ -999,6 +1002,8 @@ pub enum Action {
     ToggleCopyDirection,
     Advanced,
     More,
+    ToggleErasePreserveOutside,
+    ToggleForceSlowVerify,
     FirmwareUpgrade,
     ToggleLang,
     ToggleSingleView,
@@ -1047,17 +1052,6 @@ pub enum UiAction {
     SecurityRead,
     SecurityWrite,
     SecurityErase,
-    Benchmark,
-    DetectNor,
-    DetectNand,
-    ProbeI2c,
-    ToggleSourceDetails,
-    OpenChipDetails,
-    ToggleCopyDirection,
-    RunProductionCopy,
-    FirmwareUpgrade,
-    PreviewPlan,
-    PatternCheck,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1272,6 +1266,8 @@ pub struct OperationOptions {
     pub verify_after_write: bool,
     pub differential_write: bool,
     pub skip_blank: bool,
+    pub erase_preserve_outside: bool,
+    pub force_slow_verify: bool,
 }
 
 impl Default for OperationOptions {
@@ -1280,6 +1276,8 @@ impl Default for OperationOptions {
             verify_after_write: true,
             differential_write: true,
             skip_blank: false,
+            erase_preserve_outside: false,
+            force_slow_verify: false,
         }
     }
 }
@@ -3686,6 +3684,9 @@ impl WorkbenchState {
                 .active_hex()
                 .selected_bytes(self.active_hex().active)
                 .is_some(),
+            Action::CopyLog => !self.logs.is_empty(),
+            Action::CopyResults => !self.results.is_empty(),
+            Action::CopyChipInfo => self.selected_chip.is_some(),
             Action::Paste | Action::InsertPaste | Action::FillDialog => {
                 self.active_can_edit_write() && self.tab != RegionTab::Security
                     || (self.tab == RegionTab::Security
@@ -3757,6 +3758,7 @@ impl WorkbenchState {
             }
             Action::ToggleCopyDirection => idle && self.is_xtw5_interface(),
             Action::Advanced | Action::More => idle,
+            Action::ToggleErasePreserveOutside | Action::ToggleForceSlowVerify => true,
             Action::FirmwareUpgrade => idle && self.is_xtw5_interface(),
             Action::ToggleSourceDetails => self.selected_chip.is_some(),
             Action::OpenChipDetails => self.selected_chip.is_some(),
@@ -4665,6 +4667,12 @@ impl WorkbenchState {
                 .is_some_and(|s| s.fast_verify_supported())
     }
 
+    /// Fast verification is used only when supported and not explicitly
+    /// disabled by the force-full-verify option.
+    pub fn fast_verify_enabled(&self) -> bool {
+        !self.options.force_slow_verify && self.can_fast_verify()
+    }
+
     fn make_plan_view(&self, action: ConfirmActionKind, range: ByteRange) -> PlanView {
         match action {
             ConfirmActionKind::Write => PlanView {
@@ -4674,14 +4682,14 @@ impl WorkbenchState {
                 verify: self.options.verify_after_write,
                 differential: self.options.differential_write,
                 skip_blank: self.options.skip_blank,
-                fast_verify: self.options.verify_after_write && self.can_fast_verify(),
+                fast_verify: self.options.verify_after_write && self.fast_verify_enabled(),
                 plan: None,
                 diff: None,
             },
             ConfirmActionKind::Erase => PlanView {
                 action,
                 range,
-                preserve_outside: false,
+                preserve_outside: self.options.erase_preserve_outside,
                 verify: false,
                 differential: false,
                 skip_blank: false,
@@ -5700,6 +5708,85 @@ impl WorkbenchState {
         );
     }
 
+    /// Plain-text diagnostics for non-HEX panels: operation log, results and
+    /// selected chip details including provenance lines.
+    pub fn copy_log_text(&self) -> Option<String> {
+        if self.logs.is_empty() {
+            return None;
+        }
+        let lang = self.lang;
+        let mut out = String::new();
+        for entry in &self.logs {
+            let level = match entry.level {
+                Severity::Info => "INFO",
+                Severity::Ok => "OK",
+                Severity::Warn => "WARN",
+                Severity::Error => "ERROR",
+            };
+            out.push_str(&format!(
+                "[{}] {} {}\n",
+                entry.time,
+                level,
+                entry.text(lang)
+            ));
+        }
+        Some(out)
+    }
+
+    pub fn copy_results_text(&self) -> Option<String> {
+        if self.results.is_empty() {
+            return None;
+        }
+        let lang = self.lang;
+        let entries: Vec<String> = self
+            .results
+            .iter()
+            .map(|entry| entry.lines(lang).join("\n"))
+            .filter(|text| !text.is_empty())
+            .collect();
+        if entries.is_empty() {
+            None
+        } else {
+            Some(entries.join("\n\n"))
+        }
+    }
+
+    pub fn copy_chip_info_text(&self) -> Option<String> {
+        let chip = self.selected_chip_info()?;
+        let lang = self.lang;
+        let zh = lang == Lang::Zh;
+        let mut out = String::new();
+        for (label, value) in chip.detail_rows(lang) {
+            out.push_str(&format!("{label}: {value}\n"));
+        }
+        if !chip.source_details.is_empty() {
+            out.push_str(if zh {
+                "\n来源详情:\n"
+            } else {
+                "\nSource details:\n"
+            });
+            for detail in &chip.source_details {
+                out.push_str(detail);
+                out.push('\n');
+            }
+        }
+        Some(out)
+    }
+
+    /// Confirm a successful non-HEX text clipboard write with a log entry.
+    pub fn confirm_text_copied(&mut self, log_key: Key) {
+        self.push_log(Severity::Info, LogMsg::Ui { key: log_key });
+    }
+
+    pub fn log_nothing_to_copy(&mut self) {
+        self.push_log(
+            Severity::Info,
+            LogMsg::Ui {
+                key: Key::UiNothingToCopy,
+            },
+        );
+    }
+
     pub fn paste(&mut self, system_text: Option<&str>) -> PasteOutcome {
         self.paste_mode(system_text, false)
     }
@@ -6118,21 +6205,6 @@ impl WorkbenchState {
             UiAction::SecurityRefresh | UiAction::SecurityRead => self.request_security_read(),
             UiAction::SecurityWrite => self.request_security_write(),
             UiAction::SecurityErase => self.request_security_erase(),
-            UiAction::Benchmark => self.benchmark(),
-            UiAction::DetectNor => self.detect_family(omniprog_core::model::ChipFamily::SpiNor),
-            UiAction::DetectNand => self.detect_family(omniprog_core::model::ChipFamily::SpiNand),
-            UiAction::ProbeI2c => self.probe_i2c(),
-            UiAction::ToggleSourceDetails => self.toggle_source_details(),
-            UiAction::OpenChipDetails => {
-                self.overlay_scroll = 0;
-                self.overlay = Overlay::ChipDetails;
-                true
-            }
-            UiAction::ToggleCopyDirection => self.toggle_copy_direction(),
-            UiAction::RunProductionCopy => self.request_production_copy(),
-            UiAction::FirmwareUpgrade => false,
-            UiAction::PreviewPlan => self.preview_plan(),
-            UiAction::PatternCheck => self.open_pattern_dialog(),
         }
     }
 
@@ -6168,6 +6240,7 @@ impl WorkbenchState {
                 }
                 true
             }
+            Action::CopyLog | Action::CopyResults | Action::CopyChipInfo => true,
             Action::Paste => {
                 self.paste(None);
                 true
@@ -6226,6 +6299,16 @@ impl WorkbenchState {
                     self.overlay = Overlay::Advanced;
                     true
                 }
+            }
+            Action::ToggleErasePreserveOutside => {
+                self.options.erase_preserve_outside = !self.options.erase_preserve_outside;
+                self.ui_rev = self.ui_rev.wrapping_add(1);
+                true
+            }
+            Action::ToggleForceSlowVerify => {
+                self.options.force_slow_verify = !self.options.force_slow_verify;
+                self.ui_rev = self.ui_rev.wrapping_add(1);
+                true
             }
             Action::More => {
                 if self.op.busy() {

@@ -70,6 +70,7 @@ pub enum BandMode {
 pub enum OverlayKind {
     None,
     More,
+    Advanced,
     Confirm,
     Fill,
     Pattern,
@@ -319,7 +320,27 @@ pub enum OverlayLayout {
         insert_paste: Rect,
         select_all: Rect,
     },
+    Advanced {
+        panel: Rect,
+        title: Rect,
+        close: Rect,
+        items: Vec<(Action, Rect)>,
+    },
 }
+
+/// Entries shown in the "Advanced settings" overlay.
+pub const ADVANCED_ITEMS: &[(Action, Key, Key)] = &[
+    (
+        Action::ToggleErasePreserveOutside,
+        Key::OptErasePreserveOutside,
+        Key::OptErasePreserveOutsideHint,
+    ),
+    (
+        Action::ToggleForceSlowVerify,
+        Key::OptForceSlowVerify,
+        Key::OptForceSlowVerifyHint,
+    ),
+];
 
 /// Entries shown in the "More tools" overlay.
 pub const MORE_ITEMS: &[(Action, Key)] = &[
@@ -342,6 +363,7 @@ pub const MORE_ITEMS: &[(Action, Key)] = &[
     (Action::SelectAll, Key::MiSelectAll),
     (Action::DeviceDetails, Key::MiDeviceDetails),
     (Action::OpenChipDetails, Key::MiChipDetails),
+    (Action::Advanced, Key::MiAdvanced),
     (Action::LoadDemo, Key::MiLoadDemo),
     (Action::ClearAll, Key::MiClearAll),
 ];
@@ -421,7 +443,7 @@ impl Layout {
         let right_w = (width - OUTER - right_x).max(0.0);
         let right_rect = mk_rect(right_x, main_top, right_w, main_h);
         let single_view = flags.force_single || width < DUAL_HEX_MIN_WIDTH;
-        let right = compute_right(right_rect, compact, single_view, height, &flags);
+        let right = compute_right(right_rect, compact, single_view, height, flags);
         let overlay = compute_overlay(Size::new(width, height), flags.overlay, flags);
 
         Self {
@@ -607,8 +629,9 @@ impl Layout {
     }
 
     pub fn more_action_at(&self, p: Point) -> Option<Action> {
-        let OverlayLayout::More { items, .. } = &self.overlay else {
-            return None;
+        let items = match &self.overlay {
+            OverlayLayout::More { items, .. } | OverlayLayout::Advanced { items, .. } => items,
+            _ => return None,
         };
         items.iter().find(|(_, r)| point_in(*r, p)).map(|(a, _)| *a)
     }
@@ -635,9 +658,9 @@ impl Layout {
 
     pub fn overlay_close_at(&self, p: Point) -> bool {
         match &self.overlay {
-            OverlayLayout::More { close, .. } | OverlayLayout::ChipDetails { close, .. } => {
-                point_in(*close, p)
-            }
+            OverlayLayout::More { close, .. }
+            | OverlayLayout::Advanced { close, .. }
+            | OverlayLayout::ChipDetails { close, .. } => point_in(*close, p),
             _ => false,
         }
     }
@@ -1391,6 +1414,35 @@ fn compute_overlay(size: Size, kind: OverlayKind, flags: &LayoutFlags) -> Overla
                 items.push((*action, mk_rect(x, y, item_w, row_h)));
             }
             OverlayLayout::More {
+                panel,
+                title,
+                close,
+                items,
+            }
+        }
+        OverlayKind::Advanced => {
+            let row_h = 58.0;
+            let gap = 8.0;
+            let w = 560.0_f64;
+            let title_h = 46.0;
+            let rows = ADVANCED_ITEMS.len();
+            let h = title_h + rows as f64 * row_h + rows.saturating_sub(1) as f64 * gap + 18.0;
+            let panel = centered_panel(size, w, h);
+            let title = mk_rect(
+                panel.x() + 16.0,
+                panel.y() + 10.0,
+                panel.width() - 70.0,
+                26.0,
+            );
+            let close = mk_rect(panel.right() - 40.0, panel.y() + 9.0, 28.0, 28.0);
+            let inner_x = panel.x() + 16.0;
+            let inner_w = panel.width() - 32.0;
+            let mut items = Vec::new();
+            for (i, (action, _, _)) in ADVANCED_ITEMS.iter().enumerate() {
+                let y = panel.y() + title_h + i as f64 * (row_h + gap);
+                items.push((*action, mk_rect(inner_x, y, inner_w, row_h)));
+            }
+            OverlayLayout::Advanced {
                 panel,
                 title,
                 close,

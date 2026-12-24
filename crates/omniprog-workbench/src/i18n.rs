@@ -504,6 +504,13 @@ catalog! {
     MiCloseBuffer => ("关闭写入缓冲", "Close Write Buffer"),
     MiExit => ("退出", "Exit"),
     MiCopy => ("复制选区", "Copy Selection"),
+    MiCopyLog => ("复制操作日志", "Copy Operation Log"),
+    MiCopyResults => ("复制结果", "Copy Results"),
+    MiCopyChipInfo => ("复制芯片信息", "Copy Chip Info"),
+    UiCopiedLog => ("已复制操作日志", "Copied operation log"),
+    UiCopiedResults => ("已复制结果", "Copied results"),
+    UiCopiedChipInfo => ("已复制芯片信息", "Copied chip info"),
+    UiNothingToCopy => ("没有可复制的内容", "Nothing to copy"),
     MiPaste => ("粘贴", "Paste"),
     MiFill => ("填充选区 (0xFF)", "Fill Selection (0xFF)"),
     MiSelectAll => ("全选", "Select All"),
@@ -595,6 +602,16 @@ catalog! {
     OptVerifyHint => ("写入后读回并逐字节比对，确认写入结果。", "Read back after writing and compare every byte."),
     OptDiffHint => ("只写入与芯片内容不同的字节，减少编程时间。", "Only program bytes that differ from the chip contents."),
     OptSkipHint => ("跳过全 0xFF 的空白区域；批量写入时请谨慎使用。", "Skip blank 0xFF regions; use with care on batch writes."),
+    OptErasePreserveOutside => ("擦除保留范围外数据", "Erase: preserve data outside range"),
+    OptErasePreserveOutsideHint => (
+        "擦除时先读出同一擦除单元内的范围外数据并在结束后写回；不勾选则按传统擦除语义处理。",
+        "Read and restore data outside the range within the same erase unit; unchecked keeps raw erase semantics."
+    ),
+    OptForceSlowVerify => ("强制完整校验（禁用快速校验）", "Force full verify (disable fast verify)"),
+    OptForceSlowVerifyHint => (
+        "写后校验和手动校验都逐字节读回，不使用固件快速校验。",
+        "Always read back byte by byte for write verification and manual Verify; never use firmware fast verify."
+    ),
 
     TabMain => ("主存储区", "Main"),
     TabSpare => ("spare 区", "Spare"),
