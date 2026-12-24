@@ -1079,7 +1079,7 @@ impl Component for MainModel {
         for tool in Tool::ALL {
             let font = Font::builder()
                 .family(crate::theme::ui_font_family())
-                .size(12.4)
+                .size(13.4)
                 .bold(true)
                 .build();
             let mut w = ctx
