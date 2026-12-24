@@ -5,7 +5,7 @@
 //! the libusb-win32 driver (`libusb0.sys`), and transfers go through the
 //! dynamically loaded `libusb0.dll` 0.1 API. No libusb DLL is linked at build
 //! time. `libusb0.dll` is installed with the libusb-win32 driver (System32) or
-//! can be placed beside `omniprog-app.exe`.
+//! can be placed beside `omniprog-workbench.exe`.
 //!
 //! Large SPI transactions submit the bulk OUT stream and a queue of bulk IN
 //! requests concurrently using libusb0's async API, matching the reference
