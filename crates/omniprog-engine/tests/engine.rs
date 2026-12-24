@@ -3118,3 +3118,129 @@ fn i2c_and_microwire_mutations_work_with_manual_selection() {
         assert_logs_are_semantic(&exec);
     }
 }
+
+#[test]
+fn mock_connect_unsupported_chip_stays_attached_and_recovers_on_selection() {
+    let db = ChipDatabase::bundled().unwrap();
+    let unsupported = db
+        .chips()
+        .iter()
+        .find(|chip| !chip.is_supported())
+        .cloned()
+        .expect("bundled database has unsupported geometry records");
+    let supported = small_chip_id(&db);
+    let provider = TestProvider::new(
+        || {
+            Err(EngineError::new(
+                ErrorCode::DeviceNotFound,
+                MessageId::ConnectionFailed,
+            ))
+        },
+        |chip, seed| {
+            let mut mock = MockProgrammer::for_chip(chip).map_err(|err| {
+                EngineError::from_core(MessageId::MockConnected, Params::new(), &err)
+            })?;
+            if seed {
+                mock.fill_pattern();
+            }
+            Ok(Box::new(mock))
+        },
+    );
+    let mock_calls = Arc::clone(&provider.mock_calls);
+    let engine = spawn(provider);
+
+    let selected = send_collect(
+        &engine,
+        Command::SelectChip { id: unsupported.id },
+        |event| matches!(event, Event::BufferReset { .. }),
+    );
+    assert!(selected.iter().any(|event| matches!(
+        event,
+        Event::ChipSelected { chip, .. } if chip.id == unsupported.id
+    )));
+    assert_eq!(mock_calls.load(Ordering::SeqCst), 0);
+
+    let events = send_collect(
+        &engine,
+        Command::ConnectMockProfile {
+            profile: MockProfile::Generic,
+            profile_id: Some("ch341a_3v3".into()),
+            seed_pattern: true,
+        },
+        |event| matches!(event, Event::BufferSnapshot { .. }),
+    );
+    assert_eq!(
+        mock_calls.load(Ordering::SeqCst),
+        0,
+        "unsupported chip must not call open_mock"
+    );
+    let connected = events
+        .iter()
+        .find_map(|event| match event {
+            Event::Connected { session, chip, .. } => Some((session.as_ref(), chip.as_ref())),
+            _ => None,
+        })
+        .expect("legacy emits Connected before mock session creation");
+    assert!(connected.0.identity.simulator);
+    assert_eq!(connected.0.identity.profile_id, "ch341a_3v3");
+    assert!(connected.1.is_none());
+    assert!(events.iter().any(|event| event.as_log().is_some_and(|log| {
+        log.message_id == MessageId::MockConnected
+            && log.params.get("profile").and_then(|v| v.as_text()) == Some("ch341a_3v3")
+    })));
+    assert!(events.iter().any(|event| event.as_log().is_some_and(|log| {
+        log.message_id == MessageId::MockChipNotCreated
+            && log.params.get("chip").and_then(|v| v.as_text()) == Some(unsupported.name.as_str())
+    })));
+    let state_events = send_collect(&engine, Command::GetState, |event| {
+        matches!(event, Event::State(_))
+    });
+    let state = state_events
+        .iter()
+        .find_map(|event| match event {
+            Event::State(state) => Some(state.as_ref()),
+            _ => None,
+        })
+        .expect("state snapshot");
+    assert!(state.session.is_none());
+
+    // Selecting a supported chip while still attached creates the simulator
+    // session without emitting a disconnect/reconnect transition.
+    let selected = send_collect(&engine, Command::SelectChip { id: supported }, |event| {
+        matches!(event, Event::BufferReset { .. })
+    });
+    assert_eq!(mock_calls.load(Ordering::SeqCst), 1);
+    assert!(selected.iter().any(|event| {
+        event
+            .as_log()
+            .is_some_and(|log| log.message_id == MessageId::MockChipReady)
+    }));
+    assert!(
+        !selected
+            .iter()
+            .any(|event| matches!(event, Event::Disconnected { .. } | Event::Connected { .. }))
+    );
+    let state_events = send_collect(&engine, Command::GetState, |event| {
+        matches!(event, Event::State(_))
+    });
+    let state = state_events
+        .iter()
+        .find_map(|event| match event {
+            Event::State(state) => Some(state.as_ref()),
+            _ => None,
+        })
+        .expect("state snapshot");
+    let session = state.session.as_ref().expect("mock session attached");
+    assert!(session.identity.simulator);
+
+    // Disconnect closes the attached mock state.
+    let disconnected = send_collect(&engine, Command::Disconnect, |event| {
+        matches!(event, Event::Disconnected { .. })
+    });
+    assert!(disconnected.iter().any(|event| matches!(
+        event,
+        Event::Disconnected {
+            reason: DisconnectReason::Requested
+        }
+    )));
+}

@@ -1077,17 +1077,13 @@ impl Component for MainModel {
             },
         };
         let layout = Layout::compute(size, &flags, &tool_widths);
-        self.state.hex.dual = !layout.right.single_view;
-        self.state.spare_hex.dual = !layout.right.single_view;
-        self.state.security_hex.dual = !layout.right.single_view;
         let panel_rect = layout
             .hex_panel_rect(HexSide::Write)
             .unwrap_or(layout.right.hex);
         let metrics = HexMetrics::compute(cw, panel_rect.width());
         let rows = metrics.view_rows(panel_rect.height()).max(1);
-        self.state.hex.set_view_rows(rows);
-        self.state.spare_hex.set_view_rows(rows);
-        self.state.security_hex.set_view_rows(rows);
+        self.state
+            .set_hex_layout(layout.right.single_view, metrics.show_ascii, rows);
         let log_rect = layout.right.bottom.log;
         let log_line_h = if log_rect.height() < 80.0 { 15.5 } else { 19.0 };
         let log_n = ((layout.log_body_rect().height() - 4.0) / log_line_h)

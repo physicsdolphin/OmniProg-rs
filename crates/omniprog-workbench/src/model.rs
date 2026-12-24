@@ -2688,6 +2688,7 @@ pub struct WorkbenchState {
     pub(crate) suppress_next_error: Option<MessageId>,
     pub(crate) suppress_error_downgrade: bool,
     pub(crate) clock_initialized: bool,
+    pub(crate) hex_layout_mode: Option<u8>,
 }
 
 impl WorkbenchState {
@@ -2841,6 +2842,7 @@ impl WorkbenchState {
             suppress_next_error: None,
             suppress_error_downgrade: false,
             clock_initialized: false,
+            hex_layout_mode: None,
         };
         state.devices = state.rebuild_device_list();
         state.sync_mock_selection();
@@ -2972,15 +2974,27 @@ impl WorkbenchState {
     }
 
     pub fn push_log(&mut self, level: Severity, msg: LogMsg) {
+        let pinned = self.log_scroll > 0;
         let time = self.next_time();
         self.logs.push(LogEntry { time, level, msg });
         if self.logs.len() > 400 {
             let drop = self.logs.len() - 400;
             self.logs.drain(..drop);
         }
+        if pinned {
+            // Legacy disables log auto-follow while the user is reading older
+            // lines: keep the same top line visible when new entries arrive.
+            self.log_scroll = self.log_scroll.saturating_add(1).min(self.log_max_scroll());
+        }
     }
 
     pub fn push_result(&mut self, level: Severity, msg: ResultMsg) {
+        let pinned = self.detail_scroll > 0;
+        let added_lines = if pinned {
+            msg.lines(self.lang).len()
+        } else {
+            0
+        };
         if msg.footer_text(Lang::Zh).is_some() {
             self.footer_text = FooterText::Result(Box::new(msg.clone()));
         }
@@ -2988,6 +3002,12 @@ impl WorkbenchState {
         if self.results.len() > 60 {
             let drop = self.results.len() - 60;
             self.results.drain(..drop);
+        }
+        if pinned {
+            self.detail_scroll = self
+                .detail_scroll
+                .saturating_add(added_lines)
+                .min(self.detail_max_scroll());
         }
     }
 
@@ -3107,6 +3127,35 @@ impl WorkbenchState {
             NoticeKind::Mismatch => tr(lang, Key::NoticeMismatch).to_string(),
             NoticeKind::Offline => tr(lang, Key::NoticeOffline).to_string(),
         })
+    }
+
+    /// Apply the rendered HEX layout. Legacy resets the HEX window to the top
+    /// when resizing crosses a layout breakpoint (single, dual compact, dual
+    /// with ASCII); ordinary row/height changes only clamp scroll.
+    pub(crate) fn set_hex_layout(&mut self, single_view: bool, show_ascii: bool, rows: usize) {
+        let mode = if single_view {
+            0
+        } else if show_ascii {
+            2
+        } else {
+            1
+        };
+        if self
+            .hex_layout_mode
+            .is_some_and(|previous| previous != mode)
+        {
+            for ws in [&mut self.hex, &mut self.spare_hex, &mut self.security_hex] {
+                ws.scroll_rows = [0, 0];
+            }
+        }
+        self.hex_layout_mode = Some(mode);
+        let dual = !single_view;
+        self.hex.dual = dual;
+        self.spare_hex.dual = dual;
+        self.security_hex.dual = dual;
+        self.hex.set_view_rows(rows);
+        self.spare_hex.set_view_rows(rows);
+        self.security_hex.set_view_rows(rows);
     }
 
     pub(crate) fn set_pane_view_lines(&mut self, log: usize, detail: usize) {
@@ -3376,6 +3425,16 @@ impl WorkbenchState {
 
     fn spare_available_for(&self, side: HexSide) -> bool {
         !self.spare_hex.buffer(side).bytes.is_empty()
+    }
+
+    /// Legacy `has_spare_view`: dual layout checks either side, single layout
+    /// checks the currently selected buffer.
+    fn spare_tab_available(&self, view: HexSide) -> bool {
+        if self.hex.dual {
+            self.spare_available()
+        } else {
+            self.spare_available_for(view)
+        }
     }
 
     pub fn view_toggle_enabled(&self) -> bool {
@@ -4781,7 +4840,6 @@ impl WorkbenchState {
             return true;
         }
         self.overlay = Overlay::None;
-        self.tab = RegionTab::Main;
         self.jump_target = None;
         let kind = match view.action {
             ConfirmActionKind::Write => OpKind::Program,
@@ -5582,7 +5640,7 @@ impl WorkbenchState {
     /// cleared, and the HEX window resets to the top.
     pub fn select_buffer_view(&mut self, view: HexSide) -> bool {
         if self.tab == RegionTab::Security
-            || (self.tab == RegionTab::Spare && !self.spare_available_for(view))
+            || (self.tab == RegionTab::Spare && !self.spare_tab_available(view))
         {
             self.tab = RegionTab::Main;
         }
@@ -5609,7 +5667,7 @@ impl WorkbenchState {
 
     fn focus_buffer_view(&mut self, view: HexSide) -> bool {
         if self.tab == RegionTab::Security
-            || (self.tab == RegionTab::Spare && !self.spare_available_for(view))
+            || (self.tab == RegionTab::Spare && !self.spare_tab_available(view))
         {
             self.tab = RegionTab::Main;
             let ws = &mut self.hex;

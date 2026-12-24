@@ -585,7 +585,10 @@ fn explicit_real_connect_failure_never_falls_back_to_mock() {
         )
     }));
     let details = result_lines(&state).join("\n");
-    assert!(details.contains("Connection") || details.contains("连接"));
+    assert!(
+        details.to_ascii_lowercase().contains("connect") || details.contains("连接"),
+        "missing connection failure details: {details}"
+    );
 }
 
 #[test]
@@ -3452,4 +3455,345 @@ fn mock_connect_reports_selected_legacy_board_profile() {
         }
         _ => false,
     }));
+}
+
+// ---------------------------------------------------------------------------
+// Audit follow-up: legacy edge cases and navigation parity
+// ---------------------------------------------------------------------------
+
+fn inject_spare_bytes(state: &mut WorkbenchState) {
+    state.hex.dual = false;
+    state.spare_hex.buffers[0].bytes = vec![0xFF; 0x20];
+    state.spare_hex.buffers[1].bytes = vec![0xFF; 0x20];
+}
+
+#[test]
+fn mock_connect_with_unsupported_chip_stays_connected_and_recovers() {
+    let mut state = state_for(MockProfile::Generic, true);
+    wait_connected(&mut state);
+    assert!(state.disconnect());
+    pump(&mut state, |s| !s.connected && s.session.is_none());
+    settle(&mut state);
+
+    // AT90S1200 is a searchable bundled record with unsupported geometry.
+    assert!(state.set_search_query("AT90S1200".into()));
+    let rev = state.candidates_rev;
+    assert!(state.find_candidates());
+    pump(&mut state, |s| {
+        s.candidates_rev != rev && s.candidates.iter().any(|&idx| !s.chips[idx].supported)
+    });
+    settle(&mut state);
+    let unsupported = state
+        .candidates
+        .iter()
+        .copied()
+        .find(|&idx| !state.chips[idx].supported)
+        .expect("unsupported candidate");
+    if state.selected_chip != Some(unsupported) {
+        assert!(state.select_candidate_chip(unsupported));
+    }
+    pump(&mut state, |s| {
+        s.selected_chip
+            .and_then(|idx| s.chips.get(idx))
+            .is_some_and(|chip| !chip.supported)
+            && !s.connecting
+    });
+    settle(&mut state);
+    assert!(!state.connected);
+
+    assert!(state.connect());
+    pump(&mut state, |s| s.connected && !s.connecting);
+    settle(&mut state);
+    assert!(state.connected);
+    assert!(!state.connecting);
+    assert!(state.buffers_ready);
+    assert!(state.logs.iter().any(|entry| matches!(
+        &entry.msg,
+        LogMsg::Engine {
+            id: MessageId::MockChipNotCreated,
+            ..
+        }
+    )));
+    assert!(state.action_enabled(Action::Disconnect));
+    assert!(!state.action_enabled(Action::Connect));
+
+    // Selecting a supported chip while attached creates the simulator session
+    // and makes normal operations usable without reconnecting.
+    assert!(state.set_search_query("W25Q64".into()));
+    let rev = state.candidates_rev;
+    assert!(state.find_candidates());
+    pump(&mut state, |s| {
+        s.candidates_rev != rev && s.candidates.iter().any(|&idx| s.chips[idx].supported)
+    });
+    settle(&mut state);
+    let supported = state
+        .candidates
+        .iter()
+        .copied()
+        .find(|&idx| state.chips[idx].supported)
+        .expect("supported candidate");
+    assert!(state.select_candidate_chip(supported));
+    pump(&mut state, |s| {
+        s.selected_chip
+            .and_then(|idx| s.chips.get(idx))
+            .is_some_and(|chip| chip.supported)
+            && s.buffers_ready
+            && s.logs.iter().any(|entry| {
+                matches!(
+                    &entry.msg,
+                    LogMsg::Engine {
+                        id: MessageId::MockChipReady,
+                        ..
+                    }
+                )
+            })
+    });
+    settle(&mut state);
+    state.set_offset_text("0x0".into());
+    state.set_length_text("0x100".into());
+    let read_mark = state.logs.len();
+    assert!(state.begin_operation(OpKind::Read));
+    wait_read_completed(&mut state, read_mark);
+    assert!(state.hex_has_data(HexSide::Read));
+
+    assert!(state.disconnect());
+    pump(&mut state, |s| !s.connected && s.session.is_none());
+    settle(&mut state);
+    assert!(!state.connected);
+}
+
+#[test]
+fn operations_preserve_legacy_hex_tab_focus_rules() {
+    let mut state = state_for(MockProfile::Ch341a, true);
+    wait_connected(&mut state);
+    let path = load_bytes(&mut state, &sample_bytes(256));
+    state.set_offset_text("0x0".into());
+    state.set_length_text("0x100".into());
+
+    // Read focuses the read buffer but keeps a spare tab when spare data exists.
+    inject_spare_bytes(&mut state);
+    state.tab = RegionTab::Spare;
+    let read_mark = state.logs.len();
+    assert!(state.begin_operation(OpKind::Read));
+    assert_eq!(state.tab, RegionTab::Spare);
+    wait_read_completed(&mut state, read_mark);
+    settle(&mut state);
+
+    // Blank and Verify do not reset the tab at all (including Security).
+    inject_spare_bytes(&mut state);
+    state.tab = RegionTab::Spare;
+    assert!(state.begin_operation(OpKind::Blank));
+    assert_eq!(state.tab, RegionTab::Spare);
+    pump(&mut state, |s| s.op.kind.is_none());
+    settle(&mut state);
+
+    state.tab = RegionTab::Security;
+    assert!(state.begin_operation(OpKind::Verify));
+    assert_eq!(state.tab, RegionTab::Security);
+    pump(&mut state, |s| s.op.kind.is_none());
+    settle(&mut state);
+    assert_eq!(state.tab, RegionTab::Security);
+
+    // Read on the Security tab falls back to Main at focus time like legacy.
+    state.tab = RegionTab::Security;
+    let read_mark = state.logs.len();
+    assert!(state.begin_operation(OpKind::Read));
+    assert_eq!(state.tab, RegionTab::Main);
+    wait_read_completed(&mut state, read_mark);
+    settle(&mut state);
+
+    // Write focuses the write buffer before confirmation but preserves Spare.
+    inject_spare_bytes(&mut state);
+    state.tab = RegionTab::Spare;
+    let write_mark = state.logs.len();
+    assert!(state.request_confirm(ConfirmActionKind::Write));
+    pump(&mut state, |s| matches!(s.overlay, Overlay::Confirm(_)));
+    settle(&mut state);
+    assert_eq!(state.tab, RegionTab::Spare);
+    assert!(state.confirm_accept());
+    assert_eq!(state.tab, RegionTab::Spare);
+    wait_log_after(&mut state, write_mark, MessageId::WriteCompleted);
+    settle(&mut state);
+
+    // Erase keeps the Security tab through confirmation and execution.
+    state.tab = RegionTab::Security;
+    let erase_mark = state.logs.len();
+    assert!(state.request_confirm(ConfirmActionKind::Erase));
+    pump(&mut state, |s| matches!(s.overlay, Overlay::Confirm(_)));
+    settle(&mut state);
+    assert_eq!(state.tab, RegionTab::Security);
+    assert!(state.confirm_accept());
+    assert_eq!(state.tab, RegionTab::Security);
+    wait_log_after(&mut state, erase_mark, MessageId::EraseCompleted);
+    settle(&mut state);
+    assert_eq!(state.tab, RegionTab::Security);
+
+    cleanup(&[path]);
+}
+
+#[test]
+fn log_and_results_scroll_anchor_when_reading_history() {
+    let mut state = WorkbenchState::with_engine(Config::default(), Engine::spawn());
+    state.logs.clear();
+    state.results.clear();
+    for _ in 0..10 {
+        state.push_log(
+            Severity::Info,
+            LogMsg::Ui {
+                key: crate::i18n::Key::UiConfirmCancelled,
+            },
+        );
+    }
+    state.set_pane_view_lines(5, 4);
+    assert!(state.scroll_log_lines(3));
+    let top_index = state.logs.len() - state.log_scroll - 5;
+    let top_time = state.logs[top_index].time.clone();
+    state.push_log(
+        Severity::Info,
+        LogMsg::Ui {
+            key: crate::i18n::Key::UiCancelLoad,
+        },
+    );
+    assert_eq!(state.log_scroll, 4);
+    assert_eq!(state.logs.len() - state.log_scroll - 5, top_index);
+    assert_eq!(state.logs[top_index].time, top_time);
+    assert!(state.jump_log_latest());
+    state.push_log(
+        Severity::Info,
+        LogMsg::Ui {
+            key: crate::i18n::Key::UiCancelSave,
+        },
+    );
+    assert_eq!(state.log_scroll, 0);
+
+    for index in 0..10 {
+        let key = if index % 2 == 0 {
+            crate::i18n::Key::UiConfirmCancelled
+        } else {
+            crate::i18n::Key::UiCancelLoad
+        };
+        state.push_result(Severity::Info, ResultMsg::Ui { key });
+    }
+    state.set_pane_view_lines(5, 4);
+    assert_eq!(state.result_line_count(), 10);
+    assert!(state.scroll_detail_lines(2));
+    let before: Vec<String> = state
+        .results
+        .iter()
+        .flat_map(|entry| entry.lines(state.lang))
+        .collect();
+    let top_index = before.len() - state.detail_scroll - 4;
+    let top_text = before[top_index].clone();
+    state.push_result(
+        Severity::Info,
+        ResultMsg::Ui {
+            key: crate::i18n::Key::UiCancelSave,
+        },
+    );
+    let after: Vec<String> = state
+        .results
+        .iter()
+        .flat_map(|entry| entry.lines(state.lang))
+        .collect();
+    assert_eq!(after.len(), 11);
+    assert_eq!(state.detail_scroll, 3);
+    assert_eq!(after.len() - state.detail_scroll - 4, top_index);
+    assert_eq!(after[top_index], top_text);
+    assert!(state.jump_detail_latest());
+    state.push_result(
+        Severity::Info,
+        ResultMsg::Ui {
+            key: crate::i18n::Key::UiCancelBackupDir,
+        },
+    );
+    assert_eq!(state.detail_scroll, 0);
+}
+
+#[test]
+fn manual_connect_with_empty_device_list_attempts_backend_and_reports_error() {
+    let provider = FailingRealProvider {
+        mock_calls: Arc::new(AtomicUsize::new(0)),
+        devices: false,
+    };
+    let engine = Engine::spawn_with(provider, EngineConfig::default());
+    let cfg = Config {
+        lang: Lang::En,
+        device: Some(DeviceChoice::RealXtw5),
+        empty: true,
+        hotplug: false,
+        ..Config::default()
+    };
+    let mut state = WorkbenchState::with_engine(cfg, engine);
+    pump(&mut state, |s| s.listed[1..].iter().all(|listed| *listed));
+    settle(&mut state);
+    assert!(!state.connected);
+    assert!(state.devices.is_empty());
+    assert_eq!(state.interface_index, TransportChoice::Xtw5.index());
+    assert!(state.action_enabled(Action::Connect));
+
+    let mark = state.logs.len();
+    assert!(state.connect());
+    pump(&mut state, |s| {
+        !s.connecting
+            && has_result(
+                s,
+                |msg| matches!(msg, ResultMsg::EngineError { id, .. } if *id == MessageId::ConnectionFailed),
+            )
+    });
+    settle(&mut state);
+    assert!(!state.connected);
+    assert!(!state.connecting);
+    assert!(state.connection_error.is_some());
+    assert!(matches!(
+        state.notice(),
+        Some(NoticeKind::Diagnostic) | Some(NoticeKind::ConnectionFailed)
+    ));
+    assert!(
+        !state.logs[mark..]
+            .iter()
+            .any(|entry| matches!(&entry.msg, LogMsg::NoPhysicalDevice))
+    );
+    let details = result_lines(&state).join("\n");
+    assert!(
+        details.to_ascii_lowercase().contains("connect") || details.contains("连接"),
+        "missing connection failure details: {details}"
+    );
+}
+
+#[test]
+fn hex_resize_across_layout_breakpoints_resets_scroll() {
+    let mut state = WorkbenchState::with_engine(Config::default(), Engine::spawn());
+    for ws in [
+        &mut state.hex,
+        &mut state.spare_hex,
+        &mut state.security_hex,
+    ] {
+        ws.buffers[0].bytes = vec![0; 0x4000];
+        ws.buffers[1].bytes = vec![0; 0x4000];
+    }
+    state.set_hex_layout(false, false, 4);
+    assert!(state.hex.dual);
+    state.hex.scroll_rows = [5, 5];
+    state.spare_hex.scroll_rows = [2, 2];
+    state.set_hex_layout(false, false, 4);
+    assert_eq!(state.hex.scroll_rows, [5, 5]);
+    assert_eq!(state.spare_hex.scroll_rows, [2, 2]);
+
+    // Crossing the compact/full ASCII breakpoint resets to the first row.
+    state.set_hex_layout(false, true, 4);
+    assert_eq!(state.hex.scroll_rows, [0, 0]);
+    assert_eq!(state.spare_hex.scroll_rows, [0, 0]);
+
+    state.hex.scroll_rows = [3, 3];
+    state.spare_hex.scroll_rows = [1, 1];
+    // Crossing dual/single resets every plane, matching legacy layout mode 0.
+    state.set_hex_layout(true, false, 4);
+    assert!(!state.hex.dual);
+    assert_eq!(state.hex.scroll_rows, [0, 0]);
+    assert_eq!(state.spare_hex.scroll_rows, [0, 0]);
+
+    // A row-count change inside one mode only clamps, keeping the position.
+    state.hex.scroll_rows = [2, 2];
+    state.set_hex_layout(true, false, 6);
+    assert_eq!(state.hex.scroll_rows, [2, 2]);
 }

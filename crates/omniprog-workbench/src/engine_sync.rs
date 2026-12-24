@@ -165,6 +165,14 @@ fn backend_is_xtw5(backend: DriverBackend) -> bool {
     matches!(backend, DriverBackend::Xtw5)
 }
 
+fn real_device_choice(backend: DriverBackend) -> DeviceChoice {
+    if backend == DriverBackend::Xtw5 {
+        DeviceChoice::RealXtw5
+    } else {
+        DeviceChoice::RealCh341a
+    }
+}
+
 /// Maps a USB device to the XTW-5 vs CH341A split used by legacy hotplug
 /// filtering (`VID_1A86` + `PID_1001` or `PID_5512`).
 fn hotplug_kind(device: &HotplugDevice) -> Option<bool> {
@@ -2570,19 +2578,16 @@ impl WorkbenchState {
         if self.connected {
             return false;
         }
-        if self.devices.is_empty() {
-            self.push_log(Severity::Warn, LogMsg::NoPhysicalDevice);
-            return true;
-        }
-        let choice = match self.device().target.clone() {
-            DeviceTarget::Mock(profile) => DeviceChoice::Mock(profile),
-            DeviceTarget::Real { backend, .. } => {
-                if backend == DriverBackend::Xtw5 {
-                    DeviceChoice::RealXtw5
-                } else {
-                    DeviceChoice::RealCh341a
-                }
-            }
+        // Legacy always sends Connect even when enumeration is empty or still
+        // in flight; the backend open then reports the real error (or connects
+        // by auto-selecting a device), instead of a local "no device" warning.
+        let choice = match self.devices.get(self.selected_device).map(|d| &d.target) {
+            Some(DeviceTarget::Mock(profile)) => DeviceChoice::Mock(*profile),
+            Some(DeviceTarget::Real { backend, .. }) => real_device_choice(*backend),
+            None => match TransportChoice::from_index(self.interface_index).backend() {
+                Some(backend) => real_device_choice(backend),
+                None => DeviceChoice::Mock(MockProfile::Generic),
+            },
         };
         self.footer_text = FooterText::Busy(FooterBusy::Connect);
         self.start_connect(choice, false, false);
@@ -3799,7 +3804,6 @@ impl WorkbenchState {
         let Some(range) = self.legacy_range_or_local_error() else {
             return false;
         };
-        self.tab = RegionTab::Main;
         self.jump_target = None;
         let tuple = (range.offset, range.len);
         self.footer_text = FooterText::Busy(match kind {
@@ -3844,6 +3848,7 @@ impl WorkbenchState {
                 self.send(Command::Verify { range, fast_verify });
             }
             OpKind::Program => {
+                self.focus_write_view();
                 self.op = OperationState {
                     kind: Some(OpKind::Program),
                     range: tuple,

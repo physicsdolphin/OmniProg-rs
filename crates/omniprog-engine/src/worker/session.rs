@@ -80,6 +80,7 @@ impl Worker {
                 reason: DisconnectReason::SessionReplaced,
             });
         }
+        self.mock_attached = false;
         match self.provider.open_real(backend, device, &profile) {
             Ok(programmer) => self.install_real_session(backend, profile, programmer),
             Err(error) => {
@@ -178,6 +179,7 @@ impl Worker {
                 reason: DisconnectReason::SessionReplaced,
             });
         }
+        self.mock_attached = false;
         self.mock_seed_pattern = seed_pattern;
         self.mock_profile = profile;
         // Legacy mock connect switches to channel 0 context and keeps the
@@ -196,12 +198,60 @@ impl Worker {
         };
         let new_chip = existing_chip.is_none();
         if !chip.is_supported() {
+            // Legacy emits Connected before trying to create the simulator
+            // session. An unsupported chip only logs a warning and leaves the
+            // Mock connection up, so the user can disconnect or select a
+            // supported chip and get a session without reconnecting.
             self.session = None;
+            self.mock_attached = true;
+            let actual_info = ProgrammerInfo {
+                id: "mock".into(),
+                name: format!("Mock {}", chip.name),
+                detail: "in-memory simulator".into(),
+                capabilities: ProgrammerCapabilities::XTW5,
+            };
+            let (info, profile_id) = match self.mock_profile {
+                MockProfile::Generic => (
+                    actual_info,
+                    profile_id
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| self.config.default_profile_id.clone()),
+                ),
+                other => mock_profile_info(other, &actual_info),
+            };
+            let policy = DevicePolicy::from_programmer_info(&info);
+            let session_id = self.fresh_session_id();
+            let identity = DeviceIdentity::new(session_id, true, &info, None, &profile_id);
+            let capabilities = CapabilityFlags::from_capabilities(info.capabilities);
+            let session_info = DeviceSessionInfo {
+                identity,
+                policy,
+                capabilities,
+                channel: self.channel_binding(),
+                settings: self.settings,
+            };
+            self.emit(Event::Connected {
+                session: Box::new(session_info),
+                chip: None,
+                buffer: None,
+            });
+            self.emit_log(
+                LogLevel::Info,
+                MessageId::MockConnected,
+                Params::new()
+                    .with_bool("simulator", true)
+                    .with_text("profile", profile_id)
+                    .with_text("chip", chip.name.clone())
+                    .with_bool("seed_pattern", seed_pattern),
+            );
             self.emit_log(
                 LogLevel::Warning,
                 MessageId::MockChipNotCreated,
                 Params::new().with_text("chip", chip.name.clone()),
             );
+            if let Some(snapshot) = self.build_snapshot() {
+                self.emit(Event::BufferSnapshot { snapshot });
+            }
             return;
         }
         let programmer = match self.provider.open_mock(&chip, seed_pattern) {
@@ -404,6 +454,7 @@ impl Worker {
             *slot = None;
         }
         self.settings = OperationSettings::default();
+        self.mock_attached = false;
         self.revoke_tokens(reason);
     }
 
@@ -598,46 +649,75 @@ impl Worker {
         if let Err(error) = self.install_buffer_for_chip(&chip) {
             self.emit_error(error);
         }
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|session| session.simulator)
-        {
-            match self.provider.open_mock(&chip, self.mock_seed_pattern) {
-                Ok(programmer) => {
-                    let actual_info = programmer.info().clone();
-                    let existing_profile = self.session.as_ref().map_or_else(
-                        || self.config.default_profile_id.clone(),
-                        |s| s.profile_id.clone(),
-                    );
-                    let (info, profile_id) = match self.mock_profile {
-                        MockProfile::Generic => (actual_info, existing_profile),
-                        other => mock_profile_info(other, &actual_info),
-                    };
-                    let policy = DevicePolicy::from_programmer_info(&info);
-                    let session_id = self.session.as_ref().map_or(0, |session| session.id);
-                    let mut session = ProgrammerSession::new(programmer);
-                    let capabilities = capability_flags(&mut session, &info);
-                    if let Some(existing) = self.session.as_mut() {
-                        existing.programmer = session;
-                        existing.identity =
-                            DeviceIdentity::new(session_id, true, &info, None, &profile_id);
-                        existing.policy = policy;
-                        existing.capabilities = capabilities;
-                        existing.profile_id = profile_id;
-                    }
-                    self.emit_log(
-                        LogLevel::Info,
-                        MessageId::MockChipReady,
-                        Params::new().with_text("chip", chip.name.clone()),
-                    );
-                }
-                Err(error) => {
-                    self.emit_error(error);
+        let attached_mock = self.mock_attached
+            || self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.simulator);
+        if attached_mock {
+            if !chip.is_supported() {
+                if self.session.is_some() {
                     self.clear_session_for_disconnect(TokenInvalidationReason::SessionChanged);
-                    self.emit(Event::Disconnected {
-                        reason: DisconnectReason::SessionReplaced,
-                    });
+                }
+                self.session = None;
+                self.mock_attached = true;
+                self.emit_log(
+                    LogLevel::Warning,
+                    MessageId::MockChipNotCreated,
+                    Params::new().with_text("chip", chip.name.clone()),
+                );
+            } else {
+                match self.provider.open_mock(&chip, self.mock_seed_pattern) {
+                    Ok(programmer) => {
+                        let actual_info = programmer.info().clone();
+                        let existing_profile = self.session.as_ref().map_or_else(
+                            || self.config.default_profile_id.clone(),
+                            |s| s.profile_id.clone(),
+                        );
+                        let (info, profile_id) = match self.mock_profile {
+                            MockProfile::Generic => (actual_info, existing_profile),
+                            other => mock_profile_info(other, &actual_info),
+                        };
+                        let policy = DevicePolicy::from_programmer_info(&info);
+                        let mut session = ProgrammerSession::new(programmer);
+                        let capabilities = capability_flags(&mut session, &info);
+                        if let Some(existing) = self.session.as_mut() {
+                            let session_id = existing.id;
+                            existing.programmer = session;
+                            existing.identity =
+                                DeviceIdentity::new(session_id, true, &info, None, &profile_id);
+                            existing.policy = policy;
+                            existing.capabilities = capabilities;
+                            existing.profile_id = profile_id;
+                        } else {
+                            let session_id = self.fresh_session_id();
+                            let identity =
+                                DeviceIdentity::new(session_id, true, &info, None, &profile_id);
+                            self.session = Some(SessionState {
+                                id: session_id,
+                                programmer: session,
+                                identity,
+                                policy,
+                                capabilities,
+                                simulator: true,
+                                backend: None,
+                                profile_id,
+                            });
+                        }
+                        self.mock_attached = false;
+                        self.emit_log(
+                            LogLevel::Info,
+                            MessageId::MockChipReady,
+                            Params::new().with_text("chip", chip.name.clone()),
+                        );
+                    }
+                    Err(error) => {
+                        // Legacy drops the session and reports the error but
+                        // keeps the Mock connection attached.
+                        self.clear_session_for_disconnect(TokenInvalidationReason::SessionChanged);
+                        self.mock_attached = true;
+                        self.emit_error(error);
+                    }
                 }
             }
         }

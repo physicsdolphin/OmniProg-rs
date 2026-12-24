@@ -75,6 +75,10 @@ pub(crate) struct Worker {
     pub(crate) last_backend: Option<DriverBackend>,
     pub(crate) mock_seed_pattern: bool,
     pub(crate) mock_profile: MockProfile,
+    /// A mock connection is attached in the UI but the selected chip could
+    /// not create a simulator session (legacy keeps the connection usable so
+    /// another chip can be selected without reconnecting).
+    pub(crate) mock_attached: bool,
     pub(crate) settings: OperationSettings,
     pub(crate) chip: Option<ChipSpec>,
     pub(crate) selection_source: ChipSelectionSource,
@@ -113,6 +117,7 @@ impl Worker {
             last_backend: None,
             mock_seed_pattern: true,
             mock_profile: MockProfile::Generic,
+            mock_attached: false,
             settings: OperationSettings::default(),
             chip: None,
             selection_source: ChipSelectionSource::None,
@@ -316,9 +321,11 @@ impl Worker {
     }
 
     pub(crate) fn is_simulator(&self) -> bool {
-        self.session
-            .as_ref()
-            .is_some_and(|session| session.simulator)
+        self.mock_attached
+            || self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.simulator)
     }
 
     pub(crate) fn session_channel_capable(&self) -> bool {
