@@ -242,6 +242,7 @@ struct SyncCache {
     detection_items: Option<String>,
     pattern_hint: Option<(bool, u8)>,
     boost_tips: Option<(u8, bool)>,
+    options_compact: Option<bool>,
     enabled: Option<EnabledState>,
     visibility: Option<VisibilityState>,
     menu_sig: Option<u64>,
@@ -262,6 +263,7 @@ impl SyncCache {
             detection_items: None,
             pattern_hint: None,
             boost_tips: None,
+            options_compact: None,
             enabled: None,
             visibility: None,
             menu_sig: None,
@@ -1405,9 +1407,6 @@ fn sync_widgets(
         w.btn_detect_nand.set_text(tr(lang, Key::DetectNand))?;
         w.btn_detect_i2c.set_text(tr(lang, Key::ProbeI2c))?;
         w.btn_chip_details.set_text(tr(lang, Key::InfoLabel))?;
-        w.check_verify.set_text(tr(lang, Key::OptVerify))?;
-        w.check_diff.set_text(tr(lang, Key::OptDiff))?;
-        w.check_skip.set_text(tr(lang, Key::OptSkip))?;
         w.check_verify.set_tooltip(tr(lang, Key::OptVerifyHint))?;
         w.check_diff.set_tooltip(tr(lang, Key::OptDiffHint))?;
         w.check_skip.set_tooltip(tr(lang, Key::OptSkipHint))?;
@@ -1446,6 +1445,27 @@ fn sync_widgets(
         ))?;
         cache.lang = Some(lang);
         cache.boost_tips = None;
+    }
+    // Compact left-panel option checkboxes share one row, so they use shorter
+    // labels and a smaller native font there; full hints stay in tooltips.
+    let compact_options = l.compact;
+    if lang_changed || cache.options_compact != Some(compact_options) {
+        let (verify_key, diff_key, skip_key) = if compact_options {
+            (
+                Key::OptVerifyCompact,
+                Key::OptDiffCompact,
+                Key::OptSkipCompact,
+            )
+        } else {
+            (Key::OptVerify, Key::OptDiff, Key::OptSkip)
+        };
+        w.check_verify.set_text(tr(lang, verify_key))?;
+        w.check_diff.set_text(tr(lang, diff_key))?;
+        w.check_skip.set_text(tr(lang, skip_key))?;
+        platform::style_checkbox(&*w.check_verify, compact_options);
+        platform::style_checkbox(&*w.check_diff, compact_options);
+        platform::style_checkbox(&*w.check_skip, compact_options);
+        cache.options_compact = Some(compact_options);
     }
     let pin_text = if state.always_on_top {
         tr(lang, Key::PinOn)

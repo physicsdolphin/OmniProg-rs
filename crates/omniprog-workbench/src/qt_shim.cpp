@@ -159,6 +159,20 @@ extern "C" void omniprog_qt_focus_widget(void *widget) {
     w->setFocus(Qt::OtherFocusReason);
 }
 
+// Winio's CheckBox wrapper does not expose a font API. Compact option
+// checkboxes share one row, so the shim shrinks only their label font while
+// keeping the application's UI family and the native checkbox palette,
+// disabled state and hit-testing intact.
+extern "C" void omniprog_qt_style_checkbox(void *widget, bool compact) {
+    auto *box = static_cast<QWidget *>(widget);
+    if (!box)
+        return;
+    QFont font = QApplication::font();
+    if (compact)
+        font.setPointSizeF(8.0);
+    box->setFont(font);
+}
+
 extern "C" void omniprog_qt_style_button(void *widget, int kind) {
     auto *button = static_cast<QPushButton *>(widget);
     if (!button)

@@ -51,6 +51,14 @@ extern "C" void omniprog_appkit_watch_enter(void *view_ptr,
     g_enter_monitor = [monitor retain];
 }
 
+extern "C" void omniprog_appkit_style_checkbox(void *view_ptr, bool compact) {
+    NSButton *button = (__bridge NSButton *)view_ptr;
+    if (!button)
+        return;
+    const CGFloat size = compact ? 11.0 : [NSFont systemFontSize];
+    [button setFont:[NSFont systemFontOfSize:size]];
+}
+
 extern "C" void omniprog_appkit_set_always_on_top(void *window_ptr, bool on) {
     NSWindow *window = (__bridge NSWindow *)window_ptr;
     if (!window)

@@ -29,6 +29,7 @@ mod imp {
         fn omniprog_qt_system_dark() -> bool;
         fn omniprog_qt_set_min_size(window: *mut c_void, width: i32, height: i32);
         fn omniprog_qt_style_button(widget: *mut c_void, kind: i32);
+        fn omniprog_qt_style_checkbox(widget: *mut c_void, compact: bool);
         fn omniprog_qt_set_always_on_top(window: *mut c_void, on: bool);
         fn omniprog_qt_cursor_pos(x: *mut f64, y: *mut f64) -> bool;
         fn omniprog_qt_left_button_down() -> bool;
@@ -84,6 +85,17 @@ mod imp {
         if !ptr.is_null() {
             // Safety: pointer comes from a live native button owned by winio.
             unsafe { omniprog_qt_style_button(ptr, kind) }
+        }
+    }
+
+    /// Winio's CheckBox wrapper has no font API; compact left-panel options get
+    /// a smaller label font through the Qt shim while retaining the native
+    /// checkbox palette, disabled state, tooltip and hit-testing.
+    pub fn style_checkbox<W: AsWidget>(widget: &W, compact: bool) {
+        let ptr = widget.as_widget().as_qt::<c_void>();
+        if !ptr.is_null() {
+            // Safety: pointer comes from a live native checkbox owned by winio.
+            unsafe { omniprog_qt_style_checkbox(ptr, compact) }
         }
     }
 
@@ -164,6 +176,35 @@ mod imp {
     pub fn apply_theme(_theme: Theme) {}
 
     pub fn style_button<W: AsWidget>(_widget: &W, _style: ButtonStyle) {}
+
+    #[cfg(target_os = "windows")]
+    pub fn style_checkbox<W: AsWidget>(widget: &W, compact: bool) {
+        use windows_core::Interface;
+        use winui3::Microsoft::UI::Xaml::Controls as MUXC;
+        let element = widget.as_widget();
+        let Ok(checkbox) = element.as_winui().cast::<MUXC::CheckBox>() else {
+            return;
+        };
+        let _ = checkbox.SetFontSize(if compact { 11.0 } else { 14.0 });
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn style_checkbox<W: AsWidget>(widget: &W, compact: bool) {
+        use std::ffi::c_void;
+        unsafe extern "C" {
+            fn omniprog_appkit_style_checkbox(view: *mut c_void, compact: bool);
+        }
+        let handle = widget.as_widget();
+        let view = handle.as_app_kit();
+        let ptr = objc2::rc::Retained::as_ptr(view) as *mut c_void;
+        if !ptr.is_null() {
+            // Safety: pointer comes from a live native NSView owned by winio.
+            unsafe { omniprog_appkit_style_checkbox(ptr, compact) }
+        }
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    pub fn style_checkbox<W: AsWidget>(_widget: &W, _compact: bool) {}
 
     pub fn set_min_window_size<W: AsWindow>(_window: &W, _min_size: Size) {}
 
@@ -309,7 +350,9 @@ mod mac_window {
 pub use imp::set_always_on_top;
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 pub use imp::set_always_on_top;
-pub use imp::{apply_theme, detect_system_theme, set_min_window_size, style_button};
+pub use imp::{
+    apply_theme, detect_system_theme, set_min_window_size, style_button, style_checkbox,
+};
 #[cfg(target_os = "linux")]
 pub use imp::{cursor_position, focus_widget, left_button_down};
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]

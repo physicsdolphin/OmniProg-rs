@@ -1070,16 +1070,17 @@ fn compute_left(rect: Rect, flags: &LayoutFlags) -> LeftLayout {
         )
     };
     let (opt_verify, opt_diff, opt_skip) = if left_compact {
+        // Compact mode keeps all three operation options on one horizontal
+        // row below the title/benchmark strip. Equal columns fit the compact
+        // Chinese and shortened English labels at the minimum window width.
         let row_h = 26.0;
-        let row_gap = 6.0;
-        let col_gap = 6.0;
-        let col_w = ((ow - col_gap) / 2.0).max(40.0);
-        let row1 = options_panel.y() + 24.0;
-        let row2 = row1 + row_h + row_gap;
+        let col_gap = 4.0;
+        let col_w = ((ow - 2.0 * col_gap) / 3.0).max(40.0);
+        let row_y = options_panel.y() + 40.0;
         (
-            mk_rect(ox, row1, col_w, row_h),
-            mk_rect(ox + col_w + col_gap, row1, col_w, row_h),
-            mk_rect(ox, row2, ow, row_h),
+            mk_rect(ox, row_y, col_w, row_h),
+            mk_rect(ox + col_w + col_gap, row_y, col_w, row_h),
+            mk_rect(ox + 2.0 * (col_w + col_gap), row_y, col_w, row_h),
         )
     } else {
         (
@@ -1847,7 +1848,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_options_use_two_rows_with_comfortable_spacing() {
+    fn compact_options_use_one_row_with_comfortable_spacing() {
         let layout = narrow();
         assert!(layout.left.compact);
         let r = &layout.left;
@@ -1855,11 +1856,58 @@ mod tests {
         let diff = r.opt_diff;
         let skip = r.opt_skip;
         assert!((verify.y() - diff.y()).abs() < 0.01);
-        assert!(diff.x() - (verify.x() + verify.width()) >= 6.0);
-        assert!(skip.y() - (verify.y() + verify.height()) >= 6.0);
+        assert!((verify.y() - skip.y()).abs() < 0.01);
+        assert!(diff.x() - (verify.x() + verify.width()) >= 4.0);
+        assert!(skip.x() - (diff.x() + diff.width()) >= 4.0);
+        assert!(verify.y() >= r.benchmark.y() + r.benchmark.height());
         for cb in [verify, diff, skip] {
+            assert!(cb.width() >= 80.0);
             assert_inside(r.options_panel, cb, "compact option checkbox");
         }
+    }
+
+    #[test]
+    fn compact_option_labels_fit_minimum_width_in_both_languages() {
+        // Approximate glyph widths at the compact checkbox font plus the Qt
+        // Fusion indicator/spacing allowance; all labels must fit their column.
+        fn estimated_width(text: &str) -> f64 {
+            text.chars()
+                .map(|c| if c.is_ascii() { 5.5 } else { 11.0 })
+                .sum::<f64>()
+                + 26.0
+        }
+        for lang in [Lang::Zh, Lang::En] {
+            let layout = l(1024.0, 680.0, LayoutFlags::default(), lang);
+            assert!(layout.left.compact);
+            let columns = [
+                (layout.left.opt_verify, Key::OptVerifyCompact),
+                (layout.left.opt_diff, Key::OptDiffCompact),
+                (layout.left.opt_skip, Key::OptSkipCompact),
+            ];
+            for (col, key) in columns {
+                let text = match lang {
+                    Lang::Zh => key.zh(),
+                    Lang::En => key.en(),
+                };
+                assert!(
+                    estimated_width(text) <= col.width() + 0.01,
+                    "{lang:?} label {text:?} ({:.1}) exceeds column width {:.1}",
+                    estimated_width(text),
+                    col.width()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn non_compact_options_stay_stacked() {
+        let layout = wide();
+        assert!(!layout.left.compact);
+        let r = &layout.left;
+        assert!(r.opt_diff.y() >= r.opt_verify.y() + r.opt_verify.height());
+        assert!(r.opt_skip.y() >= r.opt_diff.y() + r.opt_diff.height());
+        assert!((r.opt_verify.x() - r.opt_diff.x()).abs() < 0.01);
+        assert!((r.opt_diff.x() - r.opt_skip.x()).abs() < 0.01);
     }
 
     #[test]
