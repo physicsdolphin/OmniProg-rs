@@ -7,6 +7,7 @@ use nusb::transfer::{Bulk, In, Out, TransferError};
 use nusb::{Endpoint, Interface, MaybeFuture};
 use omniprog_core::bus::{BusStats, ProgrammerInfo, ProgrammerProfile};
 use omniprog_core::error::{Error, Result};
+use std::collections::VecDeque;
 use std::time::Duration;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -18,6 +19,15 @@ fn map_nusb(err: impl std::fmt::Display) -> Error {
 
 fn map_transfer_error(err: TransferError) -> Error {
     Error::Usb(format!("USB transfer failed: {err:?}"))
+}
+
+/// nusb's Linux usbfs backend requires IN transfer lengths to be a nonzero
+/// multiple of the endpoint's maximum packet size. CH341A replies are framed
+/// in 31-byte logical segments; request whole packets and trim each completion
+/// back to its logical segment length.
+fn align_in_request(len: usize, packet_size: usize) -> usize {
+    let packet_size = packet_size.max(1);
+    len.div_ceil(packet_size) * packet_size
 }
 
 /// Enumerate CH341A/CH341B devices visible through WinUSB.
@@ -62,21 +72,14 @@ pub(super) fn open_link(index: Option<usize>, profile: &ProgrammerProfile) -> Re
         info.vendor_id(),
         info.product_id()
     );
-    let device = info.open().wait().map_err(|e| Error::DriverUnavailable {
-        device: display.clone(),
-        hint: format!(
-            "WinUSB 打开失败：{e}。请用 Zadig 将接口 0 绑定 WinUSB；若已安装 WCH 或 libusb 驱动，可改选对应的驱动后端。"
-        ),
-    })?;
+    let device = info
+        .open()
+        .wait()
+        .map_err(|e| crate::diag::describe_open_error(&display, "open CH341A", &e))?;
     let interface = device
         .claim_interface(0)
         .wait()
-        .map_err(|e| Error::DriverUnavailable {
-            device: display.clone(),
-            hint: format!(
-                "无法占用接口 0：{e}。请关闭其他占用设备的程序，并确认接口已绑定 WinUSB。"
-            ),
-        })?;
+        .map_err(|e| crate::diag::describe_open_error(&display, "claim CH341A interface 0", &e))?;
     let ep_out = interface
         .endpoint::<Bulk, Out>(EP_OUT)
         .map_err(|e| Error::Usb(format!("missing bulk OUT endpoint 0x{EP_OUT:02x}: {e}")))?;
@@ -141,17 +144,21 @@ impl WinUsbLink {
         stats.usb_transfers += 1;
         stats.bytes_out += out_data.len() as u64;
 
+        let packet_size = self.ep_in.max_packet_size().max(1);
         let mut response = Vec::with_capacity(in_len);
         let mut remaining = in_len;
         let mut pending_in = 0usize;
+        let mut expected_chunks = VecDeque::new();
         let mut failure: Option<Error> = None;
 
         loop {
             while pending_in < IN_QUEUE_DEPTH && remaining > 0 {
                 let len = remaining.min(31);
-                let mut buf = self.ep_in.allocate(len);
-                buf.set_requested_len(len);
+                let requested = align_in_request(len, packet_size);
+                let mut buf = self.ep_in.allocate(requested);
+                buf.set_requested_len(requested);
                 self.ep_in.submit(buf);
+                expected_chunks.push_back(len);
                 pending_in += 1;
                 remaining -= len;
                 stats.usb_transfers += 1;
@@ -162,6 +169,7 @@ impl WinUsbLink {
             match self.ep_in.wait_next_complete(IO_TIMEOUT) {
                 Some(completion) => {
                     pending_in -= 1;
+                    let expected = expected_chunks.pop_front().unwrap_or(0);
                     if let Err(err) = completion.status {
                         failure = Some(map_transfer_error(err));
                         break;
@@ -170,8 +178,9 @@ impl WinUsbLink {
                         failure = Some(Error::Protocol("empty CH341A IN response".into()));
                         break;
                     }
+                    let take = completion.actual_len.min(expected);
                     stats.bytes_in += completion.actual_len as u64;
-                    response.extend_from_slice(&completion.buffer[..completion.actual_len]);
+                    response.extend_from_slice(&completion.buffer[..take]);
                 }
                 None => {
                     failure = Some(Error::Timeout {
@@ -244,13 +253,18 @@ impl Link for WinUsbLink {
         if len == 0 {
             return Ok(Vec::new());
         }
-        let mut buf = self.ep_in.allocate(len);
-        buf.set_requested_len(len);
+        let packet_size = self.ep_in.max_packet_size().max(1);
+        let requested = align_in_request(len, packet_size);
+        let mut buf = self.ep_in.allocate(requested);
+        buf.set_requested_len(requested);
         let completion = self.ep_in.transfer_blocking(buf, IO_TIMEOUT);
         stats.usb_transfers += 1;
         stats.bytes_in += completion.actual_len as u64;
         match completion.status {
-            Ok(()) => Ok(completion.buffer[..completion.actual_len].to_vec()),
+            Ok(()) => {
+                let take = completion.actual_len.min(len);
+                Ok(completion.buffer[..take].to_vec())
+            }
             Err(err) => Err(map_transfer_error(err)),
         }
     }
@@ -262,5 +276,20 @@ impl Link for WinUsbLink {
         stats: &mut BusStats,
     ) -> Result<Vec<u8>> {
         self.spi_pipeline_inner(out_data, in_len, stats)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_requests_are_aligned_to_endpoint_packet_size() {
+        assert_eq!(align_in_request(31, 32), 32);
+        assert_eq!(align_in_request(32, 32), 32);
+        assert_eq!(align_in_request(1, 32), 32);
+        assert_eq!(align_in_request(33, 64), 64);
+        assert_eq!(align_in_request(65, 64), 128);
+        assert_eq!(align_in_request(5, 0), 5);
     }
 }

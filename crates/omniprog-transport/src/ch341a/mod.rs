@@ -11,7 +11,9 @@
 pub mod wire;
 
 mod core;
+#[cfg(windows)]
 mod libusb;
+#[cfg(windows)]
 mod wch;
 mod winusb;
 
@@ -85,11 +87,25 @@ pub fn list_devices() -> Result<Vec<DeviceEntry>> {
     list_devices_with(DriverBackend::WinUsb)
 }
 
+#[cfg(not(windows))]
+fn unsupported_backend(backend: DriverBackend) -> Error {
+    Error::Unsupported(format!(
+        "{} backend is only available on Windows",
+        backend.id()
+    ))
+}
+
 pub fn list_devices_with(backend: DriverBackend) -> Result<Vec<DeviceEntry>> {
     match backend {
         DriverBackend::WinUsb => winusb::list_devices(),
+        #[cfg(windows)]
         DriverBackend::Libusb => libusb::list_devices(),
+        #[cfg(not(windows))]
+        DriverBackend::Libusb => Err(unsupported_backend(backend)),
+        #[cfg(windows)]
         DriverBackend::Wch => wch::list_devices(),
+        #[cfg(not(windows))]
+        DriverBackend::Wch => Err(unsupported_backend(backend)),
         DriverBackend::Xtw5 => crate::xtw5::list_devices(),
     }
 }
@@ -111,12 +127,18 @@ pub fn open_with(
         DriverBackend::WinUsb => Ok(Box::new(core::ProtocolCore::new(winusb::open_link(
             index, profile,
         )?))),
+        #[cfg(windows)]
         DriverBackend::Libusb => Ok(Box::new(core::ProtocolCore::new(libusb::open_link(
             index, profile,
         )?))),
+        #[cfg(not(windows))]
+        DriverBackend::Libusb => Err(unsupported_backend(backend)),
+        #[cfg(windows)]
         DriverBackend::Wch => Ok(Box::new(core::ProtocolCore::new(wch::open_link(
             index, profile,
         )?))),
+        #[cfg(not(windows))]
+        DriverBackend::Wch => Err(unsupported_backend(backend)),
         DriverBackend::Xtw5 => unreachable!(),
     }
 }

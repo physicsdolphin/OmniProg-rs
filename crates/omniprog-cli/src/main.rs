@@ -260,11 +260,27 @@ enum Command {
         #[arg(long, value_parser = parse_num)]
         length: Option<u64>,
     },
+    /// Read-only diagnostics. Never reads, erases or programs a target chip.
+    Diag {
+        #[command(subcommand)]
+        action: DiagAction,
+    },
     /// Read, program, or erase an SPI NOR security register.
     Security {
         #[command(subcommand)]
         action: SecurityAction,
     },
+}
+
+#[derive(Subcommand, Clone)]
+enum DiagAction {
+    /// Enumerate known USB programmers, usbfs node permissions and kernel
+    /// driver bindings. Does not open the USB device.
+    Usb,
+    /// Open interface 0 of the selected XTW-5/XTW-5F, verify the endpoints and
+    /// query firmware, model and serial strings. Sends no chip, channel,
+    /// speed, voltage or BOOT command.
+    ProbeXtw5,
 }
 
 #[derive(Subcommand, Clone)]
@@ -693,6 +709,97 @@ fn progress_printer() -> impl FnMut(Progress) {
 fn run(cli: &Cli) -> Result<()> {
     let db = load_db(cli)?;
     match cli.command.clone() {
+        Command::Diag { action } => match action {
+            DiagAction::Usb => {
+                let devices = omniprog_transport::inspect_usb_devices()?;
+                if devices.is_empty() {
+                    println!("no known QinHeng programmer devices found (1a86:1001 or 1a86:5512)");
+                }
+                for device in &devices {
+                    println!(
+                        "{} ({:04x}:{:04x}) at bus {} address {}",
+                        device.display_name(),
+                        device.vendor_id,
+                        device.product_id,
+                        device.bus,
+                        device.address
+                    );
+                    println!("  type: {}", device.kind);
+                    if let Some(manufacturer) = &device.manufacturer {
+                        println!("  manufacturer: {manufacturer}");
+                    }
+                    if let Some(serial) = &device.serial {
+                        println!("  serial: {serial}");
+                    }
+                    if let Some(speed) = &device.speed {
+                        println!("  speed: {speed}");
+                    }
+                    if let Some(node) = &device.node {
+                        println!(
+                            "  node: {} mode {:04o} uid:{} gid:{} open-rw:{}",
+                            node.path.display(),
+                            node.mode,
+                            node.uid,
+                            node.gid,
+                            if node.can_open_rw { "yes" } else { "no" }
+                        );
+                        if let Some(err) = &node.open_error {
+                            println!("    open error: {err}");
+                        }
+                    } else if let Some(node) = &device.device_node {
+                        println!("  node: {} (missing)", node.display());
+                    }
+                    for iface in &device.interfaces {
+                        println!(
+                            "  interface {}: class {:02x}/{:02x}/{:02x} driver {} endpoints [{}]",
+                            iface.number,
+                            iface.class,
+                            iface.subclass,
+                            iface.protocol,
+                            iface.driver.as_deref().unwrap_or("none"),
+                            iface.endpoints.join(", ")
+                        );
+                    }
+                    for hint in omniprog_transport::device_hints(device) {
+                        println!("  hint: {hint}");
+                    }
+                }
+                Ok(())
+            }
+            DiagAction::ProbeXtw5 => {
+                let probe = omniprog_transport::probe_readonly(cli.device)?;
+                println!(
+                    "{} ({:04x}:{:04x}) at bus {} address {}",
+                    probe.product,
+                    omniprog_transport::diag::VID_QINHENG,
+                    omniprog_transport::diag::PID_XTW5,
+                    probe.bus,
+                    probe.address
+                );
+                if let Some(manufacturer) = &probe.manufacturer {
+                    println!("  manufacturer: {manufacturer}");
+                }
+                if let Some(serial) = &probe.usb_serial {
+                    println!("  usb serial: {serial}");
+                }
+                println!("  firmware: {}", probe.firmware);
+                println!("  model: {}", probe.model);
+                println!("  device serial: {}", probe.device_serial);
+                println!(
+                    "  interface {} claimed; bulk OUT 0x{:02x}, bulk IN 0x{:02x}",
+                    probe.interface_number, probe.endpoint_out, probe.endpoint_in
+                );
+                if probe.boot_mode {
+                    println!("  mode: BOOT firmware detected (no BOOT commands sent)");
+                } else {
+                    println!("  mode: normal application firmware");
+                }
+                println!(
+                    "  note: read-only probe; no chip, channel, speed, voltage or BOOT command was sent"
+                );
+                Ok(())
+            }
+        },
         Command::Devices => {
             let backend: DriverBackend = cli.driver.into();
             let devices = omniprog_transport::list_devices_with(backend)?;
