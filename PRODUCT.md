@@ -36,7 +36,7 @@ The "safe differential workbench" capabilities (arbitrary ranges, dual buffers, 
 - Documented hardware safety note: verify the programmer's socket VCC and logic level with a multimeter before connecting a chip; a 5 V programmer can damage 3.3 V or 1.8 V parts.
 - Workflows cover arbitrary `(offset, length)` operations; a read-only readback buffer beside an editable write buffer; HEX editing with diffs, selection, nibble editing, copy/paste and fill; images in raw binary, Intel HEX and NAND main/spare layouts; CRC32, image conversion, SFDP, security registers, bad-block scan, pattern check, benchmark and user-supplied XTW-5 firmware upload.
 - The UI is bilingual (Chinese default, live switch to English); engine messages are locale-free IDs, so logs, results and dialogs update immediately on switch.
-- The cross-platform workbench is being built on the `feat/cross-platform-native` branch after removing the legacy Windows-only WinUI/reactor app and packaging.
+- The cross-platform Winio workbench on `feat/cross-platform-native` replaces the removed legacy Windows-only WinUI/reactor app and packaging.
 
 ## Capabilities and Constraints
 
@@ -46,7 +46,7 @@ The "safe differential workbench" capabilities (arbitrary ranges, dual buffers, 
 - **Operations:** arbitrary-range read, erase, program and verify; differential write by default (read-modify-write preserving data outside the target range); separate skip-blank (`--skip-blank`) for all-0xFF pages; minimal erase units; optional verify-after-write with fast on-device verify when the programmer supports it; buffer copy/swap/clear, file load/save, fill, paste and nibble edits; the CLI reuses the same core engine and Mock workflows.
 - **Engine (factual current state):** a UI-independent `omniprog-engine` carries typed commands/events, explicit simulator-only connections (real-device failures never fall back to Mock), prepared single-use mutation tokens bound to session/chip/range/buffer state, re-detection before mutation, indeterminate-state blocking after interrupted mutations, and revisioned buffer patches. Platform crate provides hotplug notifications, sleep inhibition while a real mutation is armed, and typed USB diagnostics.
 - **Targets:** Windows, Linux and macOS are equal first-class platforms for the Winio workbench — WinUI on Windows, Qt on Linux, AppKit on macOS — sharing the same painted workbench and engine.
-- **Licensing and distribution:** GPL-3.0-or-later; no XTW-5 firmware, modified firmware, patch sources/recipes or proprietary vendor packages are distributed — the firmware-update action only uploads a file the user supplies. Prebuilt packages are portable and unsigned.
+- **Licensing and distribution:** GPL-3.0-or-later; no XTW-5 firmware, modified firmware, patch sources/recipes or proprietary vendor packages are distributed — the firmware-update action only uploads a file the user supplies. Prebuilt packages are portable; builds are unsigned apart from macOS ad-hoc signing.
 - **No external state:** the chip database is embedded in the binary, logs live in memory, and the user explicitly chooses file paths.
 - **Validation status:** automated tests use Mock and in-memory chip simulators; real USB paths, timing and chip-specific behavior remain incomplete for some transports, security-register operations and SPI NAND paths and must be confirmed on hardware (prefer read-only checks on sacrificial parts first).
 - **Explicitly undecided:** no fixed throughput target (1 MB/s is not a committed goal); no formal accessibility standard beyond keyboard-first operation and readable contrast.
@@ -60,7 +60,7 @@ The "safe differential workbench" capabilities (arbitrary ranges, dual buffers, 
 
 ## Evidence on Hand
 
-- `docs/app-screenshot.png` — screenshot of the incumbent Windows workbench UI (the visual state being carried into the Winio workbench).
+- `docs/app-screenshot.png` — screenshot of the current Linux/Qt 6 Winio workbench. The legacy Windows workbench it replaced was removed from the repository.
 - `data/IMSProg.Dat` (836 upstream records), `data/chips_imported.tsv` (4,148 public overlay records), `data/chip_corrections.tsv`, `tools/chip_db_sources.json`.
 - `README.md`, `README.zh-CN.md`, `docs/architecture.md`, `CHANGELOG.md`, `NOTICE.md`, `THIRD_PARTY_NOTICES.md`, `licenses/`.
 - `packaging/linux/udev/` — desktop ACL and headless group rules for XTW-5 and CH341A.
