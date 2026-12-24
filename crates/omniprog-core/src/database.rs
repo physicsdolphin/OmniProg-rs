@@ -12,6 +12,7 @@ use crate::model::{
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 pub const RECORD_SIZE: usize = 0x44;
 pub const BUNDLED_DB: &[u8] = include_bytes!("../../../data/IMSProg.Dat");
@@ -24,8 +25,29 @@ pub struct ChipDatabase {
     source: String,
 }
 
+static BUNDLED: OnceLock<ChipDatabase> = OnceLock::new();
+static BUNDLED_LOCK: Mutex<()> = Mutex::new(());
+
 impl ChipDatabase {
+    /// Returns the bundled database. Parsing/merging the legacy records and
+    /// public overlay is expensive (especially in debug builds), so the
+    /// immutable result is built once per process and cloned for each caller.
     pub fn bundled() -> Result<Self> {
+        if let Some(db) = BUNDLED.get() {
+            return Ok(db.clone());
+        }
+        let _guard = BUNDLED_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(db) = BUNDLED.get() {
+            return Ok(db.clone());
+        }
+        let db = Self::load_bundled()?;
+        let _ = BUNDLED.set(db.clone());
+        Ok(db)
+    }
+
+    fn load_bundled() -> Result<Self> {
         let mut legacy = Self::parse(BUNDLED_DB, "bundled IMSProg.Dat")?;
         let mut imported = parse_imported(IMPORTED_DB)?;
         apply_corrections(&mut legacy.chips, CORRECTIONS_DB)?;

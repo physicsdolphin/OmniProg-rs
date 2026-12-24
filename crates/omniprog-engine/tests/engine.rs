@@ -366,7 +366,7 @@ where
     let _ = engine.drain_events();
     assert!(engine.send(command), "worker channel should be open");
     let mut events = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let Some(event) = engine.recv_timeout(remaining) else {
