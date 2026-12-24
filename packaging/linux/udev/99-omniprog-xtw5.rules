@@ -1,0 +1,4 @@
+# OmniProg: XTW-5 / XTW-5F programmer (QinHeng 1a86:1001).
+# Grants the locally logged-in desktop user access through an ACL without
+# changing ownership or running OmniProg as root.
+SUBSYSTEM=="usb", ATTR{idVendor}=="1a86", ATTR{idProduct}=="1001", TAG+="uaccess"

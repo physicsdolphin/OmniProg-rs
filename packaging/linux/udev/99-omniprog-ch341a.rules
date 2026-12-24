@@ -1,0 +1,4 @@
+# OmniProg: CH341A / CH341B programmer (QinHeng 1a86:5512).
+# Grants the locally logged-in desktop user access through an ACL without
+# changing ownership or running OmniProg as root.
+SUBSYSTEM=="usb", ATTR{idVendor}=="1a86", ATTR{idProduct}=="5512", TAG+="uaccess"
