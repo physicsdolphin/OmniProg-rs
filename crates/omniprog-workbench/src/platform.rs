@@ -263,6 +263,11 @@ mod imp {
     pub fn focus_widget<W: AsWidget>(_widget: &W) -> bool {
         false
     }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    pub fn text_input_focused() -> bool {
+        false
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -466,9 +471,10 @@ mod mac_window {
     }
 }
 
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub use imp::text_input_focused;
 pub use imp::{
     apply_theme, detect_system_theme, set_min_window_size, style_button, style_checkbox,
-    text_input_focused,
 };
 #[cfg(target_os = "linux")]
 pub use imp::{apply_window_icon, set_always_on_top};
@@ -479,10 +485,14 @@ pub use imp::{cursor_position, focus_and_select, focus_widget, left_button_down}
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 pub use imp::{cursor_position, focus_and_select, focus_widget, left_button_down};
 #[cfg(target_os = "macos")]
+pub use mac_window::text_input_focused;
+#[cfg(target_os = "macos")]
 pub use mac_window::{
     apply_window_icon, cursor_position, focus_and_select, focus_widget, left_button_down,
     set_always_on_top,
 };
+#[cfg(target_os = "windows")]
+pub use win_window::text_input_focused;
 #[cfg(target_os = "windows")]
 pub use win_window::{
     apply_window_icon, cursor_position, focus_and_select, focus_widget, left_button_down,

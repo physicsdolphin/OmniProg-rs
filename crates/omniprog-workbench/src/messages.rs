@@ -619,10 +619,9 @@ fn localize_chip_prefixed_phrase_en(detail: &str) -> Option<String> {
         _ => {
             if let Some(voltage) = rest.strip_prefix("XTW-5 不支持电压 ") {
                 format!("XTW-5 does not support voltage {voltage}")
-            } else if let Some(family) = rest.strip_prefix("XTW-5 擦除暂不支持该芯片家族 ") {
-                format!("XTW-5 erase does not support chip family {family} yet")
             } else {
-                return None;
+                let family = rest.strip_prefix("XTW-5 擦除暂不支持该芯片家族 ")?;
+                format!("XTW-5 erase does not support chip family {family} yet")
             }
         }
     };

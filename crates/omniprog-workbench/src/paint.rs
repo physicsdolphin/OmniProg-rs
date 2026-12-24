@@ -3951,11 +3951,11 @@ fn paint_selection_info(
     };
     let lang = state.lang;
     let mut raw = String::new();
-    for i in 0..info.raw_count {
+    for (i, byte) in info.raw.iter().enumerate().take(info.raw_count) {
         if i > 0 {
             raw.push(' ');
         }
-        raw.push_str(&format!("{:02X}", info.raw[i]));
+        raw.push_str(&format!("{byte:02X}"));
     }
     if info.len > info.raw_count {
         raw.push_str(" …");

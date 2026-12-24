@@ -70,6 +70,27 @@ END
         .expect("compile Windows icon and version resource");
 }
 
+#[cfg(target_os = "linux")]
+fn build_qt_shim() {
+    let modules = vec!["Widgets".to_string(), "Gui".to_string(), "Core".to_string()];
+    let qbuild = match qt_build_utils::QtBuild::new(modules) {
+        Ok(q) => q,
+        Err(e) => panic!("omniprog-workbench requires Qt 6 Widgets on Linux: {e}"),
+    };
+
+    let mut build = cc::Build::new();
+    build
+        .cpp(true)
+        .std("c++17")
+        .file("src/qt_shim.cpp")
+        .includes(qbuild.include_paths());
+    qbuild.cargo_link_libraries(&mut build);
+    build.compile("omniprog_qt_shim");
+}
+
+#[cfg(not(target_os = "linux"))]
+fn build_qt_shim() {}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/qt_shim.cpp");
@@ -91,22 +112,7 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=AppKit");
         return;
     }
-    if target_os != "linux" {
-        return;
+    if target_os == "linux" {
+        build_qt_shim();
     }
-
-    let modules = vec!["Widgets".to_string(), "Gui".to_string(), "Core".to_string()];
-    let qbuild = match qt_build_utils::QtBuild::new(modules) {
-        Ok(q) => q,
-        Err(e) => panic!("omniprog-workbench requires Qt 6 Widgets on Linux: {e}"),
-    };
-
-    let mut build = cc::Build::new();
-    build
-        .cpp(true)
-        .std("c++17")
-        .file("src/qt_shim.cpp")
-        .includes(qbuild.include_paths());
-    qbuild.cargo_link_libraries(&mut build);
-    build.compile("omniprog_qt_shim");
 }

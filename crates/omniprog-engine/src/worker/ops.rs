@@ -56,8 +56,11 @@ impl Worker {
         }
         let has_backup = summary.backup_blocks > 0 || summary.backup_main_bytes > 0;
         let bytes = summary.bytes_read + summary.bytes_written + summary.bytes_erased;
-        let rate = (summary.elapsed_ms > 0 && bytes > 0)
-            .then(|| bytes as f64 * 1000.0 / summary.elapsed_ms as f64);
+        let rate = if summary.elapsed_ms > 0 && bytes > 0 {
+            Some(bytes as f64 * 1000.0 / summary.elapsed_ms as f64)
+        } else {
+            None
+        };
         let operation_result = OperationResult {
             operation,
             channel: self.event_channel(),
