@@ -550,7 +550,7 @@ catalog! {
     Eta => ("预计", "ETA"),
     InstantRate => ("瞬时速率", "Rate"),
     SelectionLabel => ("选区", "Sel"),
-    NoSelectionHint => ("点击选择字节，拖动或 Shift+方向键扩展", "Click to select; drag or Shift+Arrows to extend"),
+    TipHexSelect => ("点击选择字节，拖动或 Shift+方向键扩展", "Click to select; drag or Shift+Arrows to extend"),
     Dash => ("--", "--"),
 
     DenyReadOnly => ("当前固件尚未验证", "unverified firmware"),

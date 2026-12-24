@@ -1272,6 +1272,15 @@ fn hover_tooltip_text(
             None,
             Some(Key::TipNoticeClose),
         ),
+        HoverTarget::HexTitle(side) => (
+            match side {
+                HexSide::Write => tr(lang, Key::WriteBuffer),
+                HexSide::Read => tr(lang, Key::ChipReadout),
+            }
+            .to_string(),
+            None,
+            Some(Key::TipHexSelect),
+        ),
         HoverTarget::OverlayClose => (tr(lang, Key::CloseLabel).to_string(), None, None),
         HoverTarget::OverlayInfo => (
             if state.confirm_details {
@@ -3237,6 +3246,12 @@ fn compute_hover(
         return HoverTarget::JumpResults;
     }
     let active_side = state.active_hex().active;
+    if let Some((side, rect)) = layout.hex_panel_at(p, active_side)
+        && p.y >= rect.y()
+        && p.y < rect.y() + metrics.title_h
+    {
+        return HoverTarget::HexTitle(side);
+    }
     if state.active_has_data()
         && let Some((side, rect)) = layout.hex_panel_at(p, active_side)
         && let Some(hit) = state.active_hex().hit_test(

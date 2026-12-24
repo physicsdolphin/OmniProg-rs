@@ -35,6 +35,7 @@ pub enum HoverTarget {
     FooterCancel,
     NoticeClose,
     Hex(HexSide, usize),
+    HexTitle(HexSide),
     SecurityTab(usize),
     OverlayMore(Action),
     OverlayPrimary,
@@ -4001,19 +4002,6 @@ fn paint_footer(
             if compact { 11.2 } else { 11.5 },
             9.2,
             p.ink_soft,
-            0.0,
-            0.5,
-        )?;
-    } else {
-        put_fit(
-            ctx,
-            tr(lang, Key::NoSelectionHint),
-            row2_rect,
-            ui_font_family(),
-            false,
-            if compact { 11.0 } else { 11.3 },
-            9.0,
-            p.muted,
             0.0,
             0.5,
         )?;
