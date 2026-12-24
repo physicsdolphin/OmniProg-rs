@@ -377,6 +377,7 @@ pub fn paint(
     paint_range_bar(ctx, state, layout, p, ps)?;
     paint_tab_strip(ctx, state, layout, p, ps)?;
     paint_hex(ctx, state, layout, metrics, p, ps)?;
+    paint_selection_info(ctx, state, layout.right.selection, layout.compact, p)?;
     paint_log(ctx, state, layout, p, ps)?;
     paint_results(ctx, state, layout, p, ps)?;
     paint_footer(ctx, state, layout, p, ps)?;
@@ -3673,9 +3674,7 @@ fn paint_footer(
     let compact = layout.compact;
     panel(ctx, r, p)?;
 
-    let row1_cy = r.y() + if compact { 14.0 } else { 16.0 };
-    let row2_y = r.y() + if compact { 27.0 } else { 31.0 };
-    let row2_h = if compact { 16.0 } else { 17.0 };
+    let center_y = r.y() + r.height() / 2.0;
     let inner_left = r.x() + 12.0;
     let inner_right = r.x() + r.width() - 12.0;
     let inner_w = inner_right - inner_left;
@@ -3694,9 +3693,9 @@ fn paint_footer(
     } else {
         p.green
     };
-    ctx.fill_ellipse(brush(dot_color), rect(inner_left, row1_cy - 4.0, 8.0, 8.0))?;
+    ctx.fill_ellipse(brush(dot_color), rect(inner_left, center_y - 4.0, 8.0, 8.0))?;
     let status_w = (inner_w * 0.28).clamp(210.0, 470.0);
-    let status_rect = rect(inner_left + 15.0, row1_cy - 11.0, status_w - 15.0, 22.0);
+    let status_rect = rect(inner_left + 15.0, center_y - 11.0, status_w - 15.0, 22.0);
     let status_text = if state.connected {
         match state.connection_summary(lang) {
             Some(summary) => format!("{} | {summary}", tr(lang, Key::StatusOnline)),
@@ -3798,7 +3797,7 @@ fn paint_footer(
     let total_w = (prog_w * 0.54).floor();
     let chunk_x = prog_x + total_w + 14.0;
     let chunk_w = (prog_w - total_w - 14.0).max(80.0);
-    let label_y = r.y() + if compact { 2.0 } else { 3.0 };
+    let label_y = r.y() + if compact { 5.0 } else { 5.5 };
     let label_h = 12.0;
     put_fit(
         ctx,
@@ -3843,7 +3842,7 @@ fn paint_footer(
     )?;
 
     let bar_h = if compact { 6.0 } else { 7.0 };
-    let bar_y = r.y() + if compact { 12.0 } else { 14.0 };
+    let bar_y = r.y() + if compact { 19.0 } else { 19.5 };
     let track = rect(prog_x, bar_y, total_w, bar_h);
     draw_progress_bar(ctx, track, overall_fill, active_display, stopping, p)?;
     if chip_size > 0
@@ -3901,9 +3900,9 @@ fn paint_footer(
             &footer_activity,
             rect(
                 cancel_rect.x() - 8.0 - activity_w,
-                label_y,
+                center_y - 10.0,
                 activity_w,
-                row2_y - label_y - 2.0,
+                20.0,
             ),
             ui_font_family(),
             false,
@@ -3937,76 +3936,91 @@ fn paint_footer(
     );
     draw_button(ctx, cancel_rect, &cfit, cbg, cborder, cfg, cfont)?;
 
-    // ---- Row 2: selection range / raw bytes / CRC32 ---------------------
-    let row2_rect = rect(inner_left, row2_y, inner_w, row2_h);
-    if let Some(info) = state.selection_info() {
-        let mut raw = String::new();
-        for i in 0..info.raw_count {
-            if i > 0 {
-                raw.push(' ');
-            }
-            raw.push_str(&format!("{:02X}", info.raw[i]));
-        }
-        if info.len > info.raw_count {
-            raw.push_str(" …");
-        }
-        let pending_text = info
-            .pending_high
-            .map(|high| match lang {
-                Lang::Zh => format!(" | 高半字节 {high:X}_"),
-                Lang::En => format!(" | high nibble {high:X}_"),
-            })
-            .unwrap_or_default();
-        let scope = match state.tab {
-            crate::model::RegionTab::Spare => " | spare".to_string(),
-            crate::model::RegionTab::Security => state
-                .security_current()
-                .map(|reg| format!(" | {} {}", tr(lang, Key::SecurityTitle), reg.number))
-                .unwrap_or_default(),
-            crate::model::RegionTab::Main => String::new(),
-        };
-        let ascii: String = info.raw[..info.raw_count]
-            .iter()
-            .map(|b| {
-                if (0x20..=0x7E).contains(b) {
-                    *b as char
-                } else {
-                    '.'
-                }
-            })
-            .collect();
-        let crc_text = if info.len <= 4096 {
-            format!(" | CRC32 0x{:08X}", info.crc32)
-        } else {
-            String::new()
-        };
-        let text = format!(
-            "{} {} – {} | {} B{} | {} {} | ASCII {}{}{}",
-            tr(lang, Key::SelectionLabel),
-            fmt_addr(info.start as u64),
-            fmt_addr(info.end_inclusive as u64),
-            info.len,
-            scope,
-            tr(lang, Key::RawLabel),
-            raw,
-            ascii,
-            crc_text,
-            pending_text
-        );
-        put_fit(
-            ctx,
-            &text,
-            row2_rect,
-            ui_font_family(),
-            false,
-            if compact { 11.2 } else { 11.5 },
-            9.2,
-            p.ink_soft,
-            0.0,
-            0.5,
-        )?;
-    }
     Ok(())
+}
+
+fn paint_selection_info(
+    ctx: &mut DrawingContext,
+    state: &WorkbenchState,
+    area: Rect,
+    compact: bool,
+    p: &Palette,
+) -> winio::Result<()> {
+    let Some(info) = state.selection_info() else {
+        return Ok(());
+    };
+    let lang = state.lang;
+    let mut raw = String::new();
+    for i in 0..info.raw_count {
+        if i > 0 {
+            raw.push(' ');
+        }
+        raw.push_str(&format!("{:02X}", info.raw[i]));
+    }
+    if info.len > info.raw_count {
+        raw.push_str(" …");
+    }
+    let pending_text = info
+        .pending_high
+        .map(|high| match lang {
+            Lang::Zh => format!(" | 高半字节 {high:X}_"),
+            Lang::En => format!(" | high nibble {high:X}_"),
+        })
+        .unwrap_or_default();
+    let scope = match state.tab {
+        crate::model::RegionTab::Spare => " | spare".to_string(),
+        crate::model::RegionTab::Security => state
+            .security_current()
+            .map(|reg| format!(" | {} {}", tr(lang, Key::SecurityTitle), reg.number))
+            .unwrap_or_default(),
+        crate::model::RegionTab::Main => String::new(),
+    };
+    let ascii: String = info.raw[..info.raw_count]
+        .iter()
+        .map(|b| {
+            if (0x20..=0x7E).contains(b) {
+                *b as char
+            } else {
+                '.'
+            }
+        })
+        .collect();
+    let crc_text = if info.len <= 4096 {
+        format!(" | CRC32 0x{:08X}", info.crc32)
+    } else {
+        String::new()
+    };
+    let text = format!(
+        "{} {} – {} | {} B{} | {} {} | ASCII {}{}{}",
+        tr(lang, Key::SelectionLabel),
+        fmt_addr(info.start as u64),
+        fmt_addr(info.end_inclusive as u64),
+        info.len,
+        scope,
+        tr(lang, Key::RawLabel),
+        raw,
+        ascii,
+        crc_text,
+        pending_text
+    );
+    let text_rect = rect(
+        area.x() + 12.0,
+        area.y(),
+        (area.width() - 24.0).max(0.0),
+        area.height(),
+    );
+    put_fit(
+        ctx,
+        &text,
+        text_rect,
+        ui_font_family(),
+        false,
+        if compact { 11.2 } else { 11.5 },
+        9.2,
+        p.ink_soft,
+        0.0,
+        0.5,
+    )
 }
 
 fn draw_progress_bar(

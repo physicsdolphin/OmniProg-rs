@@ -245,6 +245,7 @@ pub struct RightLayout {
     pub tab_strip: TabStripLayout,
     pub hex: Rect,
     pub hex_layout: HexLayout,
+    pub selection: Rect,
     pub bottom: BottomLayout,
     pub single_view: bool,
 }
@@ -393,7 +394,7 @@ impl Layout {
         let band_h = 68.0;
         let notice_h = if compact { 24.0 } else { 26.0 };
         let toolbar_h = if compact { 34.0 } else { 36.0 };
-        let footer_h = if compact { 46.0 } else { 52.0 };
+        let footer_h = if compact { 30.0 } else { 32.0 };
 
         let mut y = OUTER;
         let connection_rect = mk_rect(OUTER, y, width - 2.0 * OUTER, band_h);
@@ -520,7 +521,7 @@ impl Layout {
         let r = self.footer;
         let w = 52.0;
         let h = 20.0;
-        let cy = r.y() + if self.compact { 14.0 } else { 16.0 };
+        let cy = r.y() + r.height() / 2.0;
         mk_rect(r.x() + r.width() - 12.0 - w, cy - h / 2.0, w, h)
     }
 
@@ -1296,7 +1297,10 @@ fn finish_right(
     };
     let bottom_h = if stacked { pane_h * 2.0 + 6.0 } else { pane_h };
     let bottom_y = rect.y() + rect.height() - bottom_h;
-    let hex_h = (bottom_y - 8.0 - hex_y).max(80.0);
+    let selection_h = if compact { 18.0 } else { 20.0 };
+    let selection_y = bottom_y - 8.0 - selection_h;
+    let selection = mk_rect(rect.x(), selection_y, rect.width(), selection_h);
+    let hex_h = (selection_y - 4.0 - hex_y).max(80.0);
     let hex_rect = mk_rect(rect.x(), hex_y, rect.width(), hex_h);
     let hex_layout = if single_view {
         HexLayout::Single { rect: hex_rect }
@@ -1328,6 +1332,7 @@ fn finish_right(
         tab_strip,
         hex: hex_rect,
         hex_layout,
+        selection,
         bottom,
         single_view,
     }
@@ -1965,6 +1970,7 @@ mod tests {
         assert!(layout.left.candidates_list.height() >= 60.0);
         assert_inside(layout.right.rect, layout.right.range.rect, "range");
         assert_inside(layout.right.rect, layout.right.hex, "hex");
+        assert_inside(layout.right.rect, layout.right.selection, "selection");
         assert_inside(layout.right.rect, layout.right.bottom.log, "log");
         assert_inside(layout.right.rect, layout.right.bottom.results, "results");
         assert_no_overlap(
@@ -1972,10 +1978,13 @@ mod tests {
             &[
                 ("range", layout.right.range.rect),
                 ("hex", layout.right.hex),
+                ("selection", layout.right.selection),
                 ("log", layout.right.bottom.log),
                 ("results", layout.right.bottom.results),
             ],
         );
+        assert!(layout.right.selection.y() > layout.right.hex.bottom());
+        assert!(layout.right.selection.bottom() < layout.right.bottom.log.y());
         if let HexLayout::Dual { write, read } = layout.right.hex_layout {
             assert_inside(layout.right.hex, write, "hex write");
             assert_inside(layout.right.hex, read, "hex read");
@@ -2047,10 +2056,13 @@ mod tests {
             &[
                 ("range", layout.right.range.rect),
                 ("hex", layout.right.hex),
+                ("selection", layout.right.selection),
                 ("log", layout.right.bottom.log),
                 ("results", layout.right.bottom.results),
             ],
         );
+        assert!(layout.right.selection.y() > layout.right.hex.bottom());
+        assert!(layout.right.selection.bottom() < layout.right.bottom.log.y());
         assert!(layout.right.hex.height() >= 180.0);
         assert!(layout.right.range.view_toggle.is_some());
         let natives = all_native_rects(&layout);
@@ -2189,6 +2201,18 @@ mod tests {
         assert!(without.notice.is_none());
         assert!(without.toolbar.y() < with_notice.toolbar.y());
         assert_eq!(without.footer, with_notice.footer);
+    }
+
+    #[test]
+    fn footer_is_single_row_with_cancel_centered() {
+        for layout in [wide(), narrow()] {
+            assert!(layout.footer.height() <= 32.0);
+            let cancel = layout.footer_cancel_rect();
+            assert_inside(layout.footer, cancel, "footer cancel");
+            let footer_cy = layout.footer.y() + layout.footer.height() / 2.0;
+            let cancel_cy = cancel.y() + cancel.height() / 2.0;
+            assert!((footer_cy - cancel_cy).abs() < 0.01);
+        }
     }
 
     #[test]
