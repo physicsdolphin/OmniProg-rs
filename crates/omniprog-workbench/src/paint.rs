@@ -691,7 +691,7 @@ fn paint_toolbar(
             ctx,
             ui_font_family(),
             true,
-            11.4,
+            12.4,
             9.2,
             label,
             label_rect.width(),

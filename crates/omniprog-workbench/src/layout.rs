@@ -1669,7 +1669,7 @@ pub fn estimate_tool_widths(lang: crate::i18n::Lang) -> [f64; 12] {
         let label = tr(lang, tool.label_key());
         let units: f64 = label
             .chars()
-            .map(|c| if c.is_ascii() { 7.2 } else { 13.2 })
+            .map(|c| if c.is_ascii() { 7.8 } else { 14.4 })
             .sum();
         out[tool.index()] = (units + 32.0).max(56.0);
     }

@@ -145,18 +145,18 @@ struct Widgets {
 }
 
 fn style_widgets(w: &Widgets) {
-    platform::style_button(&*w.btn_auto, ButtonStyle::Neutral);
+    platform::style_button(&*w.btn_auto, ButtonStyle::Primary);
     platform::style_button(&*w.btn_connect, ButtonStyle::Primary);
     platform::style_button(&*w.btn_disconnect, ButtonStyle::Neutral);
     platform::style_button(&*w.btn_lang, ButtonStyle::Subdued);
     platform::style_button(&*w.btn_find, ButtonStyle::Subdued);
-    platform::style_button(&*w.btn_detect, ButtonStyle::Neutral);
+    platform::style_button(&*w.btn_detect, ButtonStyle::Primary);
     platform::style_button(&*w.btn_detect_nor, ButtonStyle::Subdued);
     platform::style_button(&*w.btn_detect_nand, ButtonStyle::Subdued);
     platform::style_button(&*w.btn_detect_i2c, ButtonStyle::Subdued);
     platform::style_button(&*w.btn_refresh, ButtonStyle::Subdued);
     platform::style_button(&*w.btn_pin, ButtonStyle::Subdued);
-    platform::style_button(&*w.btn_train, ButtonStyle::Neutral);
+    platform::style_button(&*w.btn_train, ButtonStyle::Primary);
     platform::style_button(&*w.btn_firmware, ButtonStyle::Danger);
     platform::style_button(&*w.btn_chip_details, ButtonStyle::Subdued);
     platform::style_button(&*w.btn_benchmark, ButtonStyle::Subdued);
@@ -1079,7 +1079,7 @@ impl Component for MainModel {
         for tool in Tool::ALL {
             let font = Font::builder()
                 .family(crate::theme::ui_font_family())
-                .size(11.4)
+                .size(12.4)
                 .bold(true)
                 .build();
             let mut w = ctx
