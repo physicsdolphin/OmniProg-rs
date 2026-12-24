@@ -862,7 +862,11 @@ pub fn open(index: Option<usize>) -> Result<Box<dyn Programmer>> {
     programmer.read_boost_active = false;
     let serial = programmer.query_text(CMD_GET_SERIAL).unwrap_or_default();
     let model = programmer.query_text(CMD_GET_MODEL).unwrap_or_default();
-    let mut detail = format!("{} via WinUSB · 固件 {firmware}", programmer.info.name);
+    let mut detail = format!(
+        "{} via {} · 固件 {firmware}",
+        programmer.info.name,
+        crate::usb_stack_label()
+    );
     if !model.is_empty() {
         detail.push_str(&format!(" · 型号 {model}"));
     }
@@ -1532,7 +1536,7 @@ impl Xtw5Programmer {
             info: ProgrammerInfo {
                 id: "xtw5".into(),
                 name: "XTW-5".into(),
-                detail: format!("{display} via WinUSB"),
+                detail: format!("{display} via {}", crate::usb_stack_label()),
                 capabilities: ProgrammerCapabilities::XTW5,
             },
             interface,

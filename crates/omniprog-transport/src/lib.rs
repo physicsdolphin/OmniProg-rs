@@ -18,3 +18,16 @@ pub use profiles::{CH341A_PROFILES, XTW5_PROFILES, profile_by_id};
 pub use xtw5::{
     FirmwareFlashPhase, FirmwareFlashProgress, Xtw5Probe, flash_firmware_file, probe_readonly,
 };
+
+/// Name of the native USB stack used by the `nusb` backend on this platform.
+pub const fn usb_stack_label() -> &'static str {
+    if cfg!(windows) {
+        "WinUSB"
+    } else if cfg!(target_os = "linux") {
+        "usbfs"
+    } else if cfg!(target_os = "macos") {
+        "IOKit"
+    } else {
+        "USB"
+    }
+}

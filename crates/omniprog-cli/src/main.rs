@@ -60,7 +60,7 @@ struct Cli {
     /// Programmer board profile (for example ch341a_3v3 for CH341A).
     #[arg(long, global = true, default_value = "ch341a_3v3")]
     profile: String,
-    /// Programmer backend: winusb (CH341A/Zadig), libusb (CH341A libusb-win32), wch (CH341A WCH driver) or xtw5 (XTW-5 WinUSB).
+    /// Programmer backend: winusb (CH341A direct USB), libusb/wch (Windows CH341A drivers) or xtw5 (XTW-5 direct USB).
     #[arg(long, global = true, value_enum, default_value = "winusb")]
     driver: DriverArg,
     /// Zero-based USB device index for the selected backend.

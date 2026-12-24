@@ -131,9 +131,15 @@ catalog! {
     Interface => ("接口", "Interface"),
     InterfaceMock => ("Mock 模拟器", "Mock simulator"),
     InterfaceWinUsb => ("CH341A (WinUSB)", "CH341A (WinUSB)"),
+    InterfaceCh341aUsbfs => ("CH341A (usbfs)", "CH341A (usbfs)"),
+    InterfaceCh341aIokit => ("CH341A (IOKit)", "CH341A (IOKit)"),
+    InterfaceCh341aUsb => ("CH341A (USB)", "CH341A (USB)"),
     InterfaceLibusb => ("CH341A (libusb)", "CH341A (libusb)"),
     InterfaceWch => ("CH341A (WCH 驱动)", "CH341A (WCH)"),
     InterfaceXtw5 => ("XTW-5 (WinUSB)", "XTW-5 (WinUSB)"),
+    InterfaceXtw5Usbfs => ("XTW-5 (usbfs)", "XTW-5 (usbfs)"),
+    InterfaceXtw5Iokit => ("XTW-5 (IOKit)", "XTW-5 (IOKit)"),
+    InterfaceXtw5Usb => ("XTW-5 (USB)", "XTW-5 (USB)"),
     Profile => ("板型", "Board profile"),
     ProfileCh341a3v3 => ("CH341A 3.3V 配置", "CH341A 3.3V configuration"),
     ProfileCh341a5v => ("CH341A 5V 配置", "CH341A 5V configuration"),
@@ -1629,7 +1635,9 @@ pub enum LogMsg {
     DisconnectFirst,
     NoPhysicalDevice,
     NoHardwareSimulator,
-    AutoProbeStarted,
+    AutoProbeStarted {
+        backends: Vec<Key>,
+    },
     AutoProbeNoDevice {
         backend: Key,
     },
@@ -1992,10 +2000,17 @@ impl LogMsg {
                 Lang::Zh => "未发现物理编程器：已显式选择并连接模拟器配置（界面与结果均标记为模拟器）".into(),
                 Lang::En => "No physical programmer found: explicitly selected and connected a simulator profile (UI and results are marked simulated)".into(),
             },
-            Self::AutoProbeStarted => match lang {
-                Lang::Zh => "自动探测: 依次尝试 CH341A WinUSB / libusb / WCH 与 XTW-5 并连接一次".into(),
-                Lang::En => "Auto detect: try CH341A WinUSB / libusb / WCH and XTW-5 once".into(),
-            },
+            Self::AutoProbeStarted { backends } => {
+                let list = backends
+                    .iter()
+                    .map(|key| tr(lang, *key))
+                    .collect::<Vec<_>>()
+                    .join(" / ");
+                match lang {
+                    Lang::Zh => format!("自动探测: 依次尝试 {list} 并连接一次"),
+                    Lang::En => format!("Auto detect: try {list} once"),
+                }
+            }
             Self::AutoProbeNoDevice { backend } => {
                 let label = tr(lang, *backend);
                 match lang {

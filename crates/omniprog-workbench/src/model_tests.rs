@@ -361,7 +361,7 @@ impl ProgrammerProvider for ProbeProvider {
             ) => Ok(Self::device(backend)),
             (
                 ProbeScript::FirstFailsSecondSucceeds,
-                DriverBackend::WinUsb | DriverBackend::Libusb,
+                DriverBackend::WinUsb | DriverBackend::Libusb | DriverBackend::Xtw5,
             ) => Ok(Self::device(backend)),
             _ => Ok(Vec::new()),
         }
@@ -379,9 +379,10 @@ impl ProgrammerProvider for ProbeProvider {
                 ProbeScript::WinUsbSuccess | ProbeScript::ConnectedMockThenWinUsb,
                 DriverBackend::WinUsb,
             ) => Ok(Box::new(StubProgrammer::new(Some(backend)))),
-            (ProbeScript::FirstFailsSecondSucceeds, DriverBackend::Libusb) => {
-                Ok(Box::new(StubProgrammer::new(Some(backend))))
-            }
+            (
+                ProbeScript::FirstFailsSecondSucceeds,
+                DriverBackend::Libusb | DriverBackend::Xtw5,
+            ) => Ok(Box::new(StubProgrammer::new(Some(backend)))),
             (ProbeScript::FirstFailsSecondSucceeds, DriverBackend::WinUsb) => {
                 Err(Self::open_error(backend, ErrorCode::DeviceNotFound))
             }
@@ -662,18 +663,16 @@ fn auto_probe_walks_backends_sequentially_with_legacy_skip_lines() {
     });
     settle(&mut state);
 
-    assert_eq!(
-        *calls.lock().unwrap(),
-        vec![
-            "list:winusb".to_string(),
-            "list:libusb".to_string(),
-            "list:wch".to_string(),
-            "list:xtw5".to_string(),
-            "open:xtw5:None:ch341a_3v3".to_string(),
-            // Fallback connects the explicitly selected Mock profile.
-            "open:mock".to_string(),
-        ]
-    );
+    let mut expected_calls = vec!["list:winusb".to_string()];
+    if cfg!(windows) {
+        expected_calls.push("list:libusb".to_string());
+        expected_calls.push("list:wch".to_string());
+    }
+    expected_calls.push("list:xtw5".to_string());
+    expected_calls.push("open:xtw5:None:ch341a_3v3".to_string());
+    // Fallback connects the explicitly selected Mock profile.
+    expected_calls.push("open:mock".to_string());
+    assert_eq!(*calls.lock().unwrap(), expected_calls);
     let logs = log_texts(&state);
     let start = logs
         .iter()
@@ -683,17 +682,24 @@ fn auto_probe_walks_backends_sequentially_with_legacy_skip_lines() {
         .iter()
         .position(|line| line == "自动探测: 未找到可用实机设备，回退到 Mock 模拟器")
         .expect("fallback line");
-    assert_eq!(
-        &logs[start..=fallback],
-        &[
-            "自动探测: 依次尝试 CH341A WinUSB / libusb / WCH 与 XTW-5 并连接一次",
+    let expected_logs: Vec<&str> = if cfg!(windows) {
+        vec![
+            "自动探测: 依次尝试 CH341A (WinUSB) / CH341A (libusb) / CH341A (WCH 驱动) / XTW-5 (WinUSB) 并连接一次",
             "自动探测 CH341A (WinUSB): 跳过（驱动未就绪）",
             "自动探测 CH341A (libusb): 跳过（USB 访问受阻）",
             "自动探测 CH341A (WCH 驱动): 未找到设备",
             "自动探测 XTW-5 (WinUSB): 跳过（未找到设备）",
             "自动探测: 未找到可用实机设备，回退到 Mock 模拟器",
         ]
-    );
+    } else {
+        vec![
+            "自动探测: 依次尝试 CH341A (usbfs) / XTW-5 (usbfs) 并连接一次",
+            "自动探测 CH341A (usbfs): 跳过（驱动未就绪）",
+            "自动探测 XTW-5 (usbfs): 跳过（未找到设备）",
+            "自动探测: 未找到可用实机设备，回退到 Mock 模拟器",
+        ]
+    };
+    assert_eq!(&logs[start..=fallback], expected_logs.as_slice());
     // Engine error lines for the failed backends are suppressed during the
     // probe; only the legacy per-backend skip lines remain.
     assert!(!state.logs.iter().any(|entry| matches!(
@@ -728,16 +734,14 @@ fn auto_probe_all_empty_lists_report_no_device_and_fallback_english() {
             && mock_calls.load(Ordering::SeqCst) > 0
     });
     settle(&mut state);
-    assert_eq!(
-        *calls.lock().unwrap(),
-        vec![
-            "list:winusb".to_string(),
-            "list:libusb".to_string(),
-            "list:wch".to_string(),
-            "list:xtw5".to_string(),
-            "open:mock".to_string(),
-        ]
-    );
+    let mut expected_calls = vec!["list:winusb".to_string()];
+    if cfg!(windows) {
+        expected_calls.push("list:libusb".to_string());
+        expected_calls.push("list:wch".to_string());
+    }
+    expected_calls.push("list:xtw5".to_string());
+    expected_calls.push("open:mock".to_string());
+    assert_eq!(*calls.lock().unwrap(), expected_calls);
     let logs = log_texts(&state);
     let start = logs
         .iter()
@@ -749,17 +753,24 @@ fn auto_probe_all_empty_lists_report_no_device_and_fallback_english() {
             line == "Auto detect: no physical device found; falling back to Mock simulator"
         })
         .expect("fallback line");
-    assert_eq!(
-        &logs[start..=fallback],
-        &[
-            "Auto detect: try CH341A WinUSB / libusb / WCH and XTW-5 once",
+    let expected_logs: Vec<&str> = if cfg!(windows) {
+        vec![
+            "Auto detect: try CH341A (WinUSB) / CH341A (libusb) / CH341A (WCH) / XTW-5 (WinUSB) once",
             "Auto Detect CH341A (WinUSB): no device found",
             "Auto Detect CH341A (libusb): no device found",
             "Auto Detect CH341A (WCH): no device found",
             "Auto Detect XTW-5 (WinUSB): no device found",
             "Auto detect: no physical device found; falling back to Mock simulator",
         ]
-    );
+    } else {
+        vec![
+            "Auto detect: try CH341A (usbfs) / XTW-5 (usbfs) once",
+            "Auto Detect CH341A (usbfs): no device found",
+            "Auto Detect XTW-5 (usbfs): no device found",
+            "Auto detect: no physical device found; falling back to Mock simulator",
+        ]
+    };
+    assert_eq!(&logs[start..=fallback], expected_logs.as_slice());
 }
 
 #[test]
@@ -864,16 +875,18 @@ fn auto_probe_failed_open_skips_reason_and_connects_next_backend() {
     };
     let mut state = WorkbenchState::with_engine(cfg, engine);
     assert!(state.auto_probe());
+    let second_backend = if cfg!(windows) {
+        DriverBackend::Libusb
+    } else {
+        DriverBackend::Xtw5
+    };
     pump(&mut state, |s| {
         s.connected
             && !s.connecting
-            && s.interface_index == TransportChoice::Libusb.index()
+            && s.interface_index == TransportChoice::from_backend(second_backend).index()
             && matches!(
                 s.device().target,
-                DeviceTarget::Real {
-                    backend: DriverBackend::Libusb,
-                    ..
-                }
+                DeviceTarget::Real { backend, .. } if backend == second_backend
             )
     });
     settle(&mut state);
@@ -883,8 +896,8 @@ fn auto_probe_failed_open_skips_reason_and_connects_next_backend() {
         vec![
             "list:winusb".to_string(),
             "open:winusb:None:ch341a_3v3".to_string(),
-            "list:libusb".to_string(),
-            "open:libusb:None:ch341a_3v3".to_string(),
+            format!("list:{}", second_backend.id()),
+            format!("open:{}:None:ch341a_3v3", second_backend.id()),
         ]
     );
     let logs = log_texts(&state);
@@ -892,14 +905,20 @@ fn auto_probe_failed_open_skips_reason_and_connects_next_backend() {
         .iter()
         .position(|line| line.starts_with("自动探测: 依次尝试"))
         .unwrap();
-    assert_eq!(
-        &logs[start..start + 3],
-        &[
-            "自动探测: 依次尝试 CH341A WinUSB / libusb / WCH 与 XTW-5 并连接一次",
+    let expected = if cfg!(windows) {
+        vec![
+            "自动探测: 依次尝试 CH341A (WinUSB) / CH341A (libusb) / CH341A (WCH 驱动) / XTW-5 (WinUSB) 并连接一次",
             "自动探测 CH341A (WinUSB): 跳过（未找到设备）",
             "自动探测 CH341A (libusb): 连接成功",
         ]
-    );
+    } else {
+        vec![
+            "自动探测: 依次尝试 CH341A (usbfs) / XTW-5 (usbfs) 并连接一次",
+            "自动探测 CH341A (usbfs): 跳过（未找到设备）",
+            "自动探测 XTW-5 (usbfs): 连接成功",
+        ]
+    };
+    assert_eq!(&logs[start..start + 3], expected.as_slice());
     assert!(!state.results.iter().any(|entry| matches!(
         &entry.msg,
         ResultMsg::EngineError { .. } | ResultMsg::Diagnostic { .. }
@@ -3389,6 +3408,96 @@ fn default_startup_selects_mock_disconnected_without_enumeration() {
 }
 
 #[test]
+fn platform_interface_menu_hides_unsupported_backends_and_labels_usb_stack() {
+    let mut state = WorkbenchState::with_engine(Config::default(), Engine::spawn());
+    let labels = state.interface_labels();
+    let stack = omniprog_transport::usb_stack_label();
+    if cfg!(windows) {
+        assert_eq!(
+            labels,
+            vec![
+                "Mock 模拟器".to_string(),
+                "CH341A (WinUSB)".to_string(),
+                "CH341A (libusb)".to_string(),
+                "CH341A (WCH 驱动)".to_string(),
+                "XTW-5 (WinUSB)".to_string(),
+            ]
+        );
+    } else {
+        assert_eq!(
+            labels,
+            vec![
+                "Mock 模拟器".to_string(),
+                format!("CH341A ({stack})"),
+                format!("XTW-5 ({stack})"),
+            ]
+        );
+        assert!(!labels.iter().any(|label| label.contains("WinUSB")));
+        assert_eq!(
+            TransportChoice::available(),
+            &[
+                TransportChoice::Mock,
+                TransportChoice::WinUsb,
+                TransportChoice::Xtw5
+            ]
+        );
+        assert_eq!(
+            TransportChoice::from_combo_index(2),
+            Some(TransportChoice::Xtw5)
+        );
+        assert_eq!(TransportChoice::from_combo_index(3), None);
+        assert!(!state.set_interface_index(TransportChoice::Libusb.index()));
+        assert!(!state.set_interface_index(TransportChoice::Wch.index()));
+        assert_eq!(state.interface_index, TransportChoice::Mock.index());
+    }
+    assert_eq!(state.interface_selection(), 0);
+
+    // Selecting the XTW-5 entry maps back to its internal slot and menu row.
+    assert!(state.set_interface_index(TransportChoice::Xtw5.index()));
+    assert_eq!(
+        state.interface_selection(),
+        TransportChoice::Xtw5.combo_index()
+    );
+
+    let detail = mock_device_info(MockProfile::Xtw5f).detail;
+    assert!(detail.contains(&format!("XTW-5 via {stack}")), "{detail}");
+    if !cfg!(windows) {
+        assert!(!detail.contains("WinUSB"), "{detail}");
+    }
+    assert_eq!(
+        state.lang,
+        Lang::Zh,
+        "default configuration stays in Chinese"
+    );
+}
+
+#[test]
+fn startup_enumeration_skips_backends_unavailable_on_this_platform() {
+    let provider = ProbeProvider::new(ProbeScript::NoDevices);
+    let calls = Arc::clone(&provider.calls);
+    let engine = Engine::spawn_with(provider, EngineConfig::default());
+    let cfg = Config {
+        lang: Lang::Zh,
+        device: Some(DeviceChoice::RealXtw5),
+        empty: true,
+        offline: true,
+        hotplug: false,
+        ..Config::default()
+    };
+    let mut state = WorkbenchState::with_engine(cfg, engine);
+    pump(&mut state, |s| s.lists_ready());
+    settle(&mut state);
+    let mut expected = vec!["list:winusb".to_string()];
+    if cfg!(windows) {
+        expected.push("list:libusb".to_string());
+        expected.push("list:wch".to_string());
+    }
+    expected.push("list:xtw5".to_string());
+    assert_eq!(*calls.lock().unwrap(), expected);
+    assert_eq!(state.interface_index, TransportChoice::Xtw5.index());
+}
+
+#[test]
 fn hotplug_filters_unrelated_devices_and_defers_matching_refresh() {
     let provider = FailingRealProvider {
         mock_calls: Arc::new(AtomicUsize::new(0)),
@@ -3789,7 +3898,7 @@ fn manual_connect_with_empty_device_list_attempts_backend_and_reports_error() {
         ..Config::default()
     };
     let mut state = WorkbenchState::with_engine(cfg, engine);
-    pump(&mut state, |s| s.listed[1..].iter().all(|listed| *listed));
+    pump(&mut state, |s| s.lists_ready());
     settle(&mut state);
     assert!(!state.connected);
     assert!(state.devices.is_empty());

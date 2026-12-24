@@ -90,7 +90,12 @@ pub(super) fn open_link(index: Option<usize>, profile: &ProgrammerProfile) -> Re
         info: ProgrammerInfo {
             id: "ch341a".into(),
             name: "CH341A".into(),
-            detail: format!("{} via WinUSB (profile: {})", display, profile.name),
+            detail: format!(
+                "{} via {} (profile: {})",
+                display,
+                crate::usb_stack_label(),
+                profile.name
+            ),
             capabilities: profile.capabilities,
         },
         _interface: interface,

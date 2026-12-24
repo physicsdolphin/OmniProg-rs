@@ -43,19 +43,38 @@ impl DriverBackend {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::WinUsb => "WinUSB",
+            Self::WinUsb | Self::Xtw5 => crate::usb_stack_label(),
             Self::Libusb => "libusb",
             Self::Wch => "WCH 驱动",
-            Self::Xtw5 => "WinUSB",
         }
     }
 
     pub const fn combo_label(self) -> &'static str {
         match self {
-            Self::WinUsb => "CH341A (WinUSB)",
+            Self::WinUsb => {
+                if cfg!(windows) {
+                    "CH341A (WinUSB)"
+                } else if cfg!(target_os = "linux") {
+                    "CH341A (usbfs)"
+                } else if cfg!(target_os = "macos") {
+                    "CH341A (IOKit)"
+                } else {
+                    "CH341A (USB)"
+                }
+            }
             Self::Libusb => "CH341A (libusb)",
             Self::Wch => "CH341A (WCH 驱动)",
-            Self::Xtw5 => "XTW-5 (WinUSB)",
+            Self::Xtw5 => {
+                if cfg!(windows) {
+                    "XTW-5 (WinUSB)"
+                } else if cfg!(target_os = "linux") {
+                    "XTW-5 (usbfs)"
+                } else if cfg!(target_os = "macos") {
+                    "XTW-5 (IOKit)"
+                } else {
+                    "XTW-5 (USB)"
+                }
+            }
         }
     }
 

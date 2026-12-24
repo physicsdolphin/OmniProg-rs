@@ -2619,10 +2619,12 @@ impl WorkbenchState {
             return true;
         }
         let was_connected = self.connected;
-        self.probe_slots = DriverBackend::ALL
+        let choices: Vec<TransportChoice> = TransportChoice::available()
             .iter()
-            .map(|backend| TransportChoice::from_backend(*backend).index())
+            .copied()
+            .filter(|choice| choice.backend().is_some())
             .collect();
+        self.probe_slots = choices.iter().map(|choice| choice.index()).collect();
         self.probe_waiting_list = None;
         self.probe_active = true;
         self.probe_fallback_mock = true;
@@ -2630,7 +2632,12 @@ impl WorkbenchState {
         self.probe_current = None;
         self.connection_error = None;
         self.diagnostic = None;
-        self.push_log(Severity::Info, LogMsg::AutoProbeStarted);
+        self.push_log(
+            Severity::Info,
+            LogMsg::AutoProbeStarted {
+                backends: choices.iter().map(|choice| choice.label_key()).collect(),
+            },
+        );
         self.footer_text = FooterText::Busy(FooterBusy::AutoProbe);
         // Legacy `start_busy("自动探测")` keeps the workbench busy until the
         // probe either connects or falls back to Mock.
@@ -2804,7 +2811,10 @@ impl WorkbenchState {
     }
 
     pub fn set_interface_index(&mut self, index: usize) -> bool {
-        if index >= TransportChoice::ALL.len() || index == self.interface_index {
+        if index >= TransportChoice::ALL.len()
+            || !TransportChoice::from_index(index).is_available()
+            || index == self.interface_index
+        {
             return false;
         }
         if !self.can_edit_interface() {
@@ -3468,7 +3478,7 @@ impl WorkbenchState {
     }
 
     pub(crate) fn maybe_start_pending_connect(&mut self) {
-        if !self.listed[1..].iter().all(|listed| *listed) {
+        if !self.lists_ready() {
             return;
         }
         let Some(pending) = self.pending_connect.take() else {
@@ -3502,7 +3512,7 @@ impl WorkbenchState {
                     self.device_rev = self.device_rev.wrapping_add(1);
                 }
                 DeviceChoice::RealCh341a | DeviceChoice::RealAny => {
-                    let slot = (1..4)
+                    let slot = TransportChoice::real_slots()
                         .find(|slot| !self.real_devices[*slot].is_empty())
                         .unwrap_or(TransportChoice::Xtw5.index());
                     self.interface_index = slot;
@@ -3518,7 +3528,7 @@ impl WorkbenchState {
                 self.start_connect(DeviceChoice::Mock(profile), pending.auto_default, false);
             }
             DeviceChoice::RealAny if pending.auto_default => {
-                if self.real_devices[1..].iter().any(|list| !list.is_empty()) {
+                if TransportChoice::real_slots().any(|slot| !self.real_devices[slot].is_empty()) {
                     self.auto_probe();
                 } else {
                     self.push_log(Severity::Warn, LogMsg::NoPhysicalDevice);

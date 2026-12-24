@@ -43,8 +43,8 @@ const XTW5_VOLTAGES: &[Voltage] = &[Voltage::V3_3, Voltage::V5_0, Voltage::V1_8]
 /// identifies the board in the UI and carries its capability declaration.
 pub const XTW5_PROFILES: &[ProgrammerProfile] = &[ProgrammerProfile {
     id: "xtw5",
-    name: "XTW-5 (WinUSB high-level)",
-    detail: "Yaojie XTW-5 ARM programmer over WinUSB with firmware-side chip timing and read/write/erase.",
+    name: "XTW-5 (direct USB)",
+    detail: "Yaojie XTW-5 ARM programmer over native USB with firmware-side chip timing and read/write/erase.",
     capabilities: ProgrammerCapabilities::XTW5,
     voltages: XTW5_VOLTAGES,
     note: "The XTW-5 configures timing and voltage code from the selected chip metadata; 1.8 V parts still require a 1.8 V adapter/socket.",

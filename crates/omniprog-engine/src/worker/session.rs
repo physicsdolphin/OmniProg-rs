@@ -1632,8 +1632,10 @@ pub(crate) fn mock_profile_info(
             ProgrammerInfo {
                 id: "xtw5".into(),
                 name: "XTW-5".into(),
-                detail: "XTW-5 via WinUSB · 固件 XTW5F-1.2.3 · 型号 XTW-5F · 序列号 SIM-XTW5F-0001"
-                    .into(),
+                detail: format!(
+                    "XTW-5 via {} · 固件 XTW5F-1.2.3 · 型号 XTW-5F · 序列号 SIM-XTW5F-0001",
+                    omniprog_transport::usb_stack_label()
+                ),
                 capabilities: actual.capabilities,
             },
             "xtw5_sim".into(),

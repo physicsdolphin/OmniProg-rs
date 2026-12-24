@@ -14,7 +14,7 @@ use crate::layout::{self, Layout, LayoutFlags, OverlayKind, RectExt};
 use crate::menu::{AppMenu, MenuEvent};
 use crate::model::{
     Action, AutoStepChoice, Config, FillField, OpKind, Overlay, RangeMode, RegionTab, TICK_MS,
-    Tool, UiAction, WorkbenchState,
+    Tool, TransportChoice, UiAction, WorkbenchState,
 };
 use crate::paint::{self, HoverTarget, PaintState};
 use crate::platform::{self, ButtonStyle};
@@ -406,7 +406,7 @@ impl Component for MainModel {
 
         // Populate combos/lists.
         combo_interface.set_items(state.interface_labels())?;
-        combo_interface.set_selection(state.interface_index)?;
+        combo_interface.set_selection(state.interface_selection())?;
         combo_profile.set_items(state.profile_labels())?;
         combo_profile.set_selection(
             state
@@ -758,10 +758,18 @@ impl Component for MainModel {
             }
             MainMessage::InterfaceCombo => {
                 let live = self.w.combo_interface.selection()?;
-                if let Some(i) = live
-                    && i != self.state.interface_index
+                if let Some(row) = live
+                    && let Some(choice) = TransportChoice::from_combo_index(row)
+                    && choice.index() != self.state.interface_index
                 {
-                    return Ok(self.state.set_interface_index(i));
+                    let switched = self.state.set_interface_index(choice.index());
+                    if !switched {
+                        sync_combo_selection(
+                            &mut self.w.combo_interface,
+                            Some(self.state.interface_selection()),
+                        )?;
+                    }
+                    return Ok(switched);
                 }
                 Ok(false)
             }
@@ -1683,7 +1691,7 @@ fn sync_widgets(
         w.combo_interface.set_items(state.interface_labels())?;
         cache.interface_lang = Some(lang.code());
     }
-    sync_combo_selection(&mut w.combo_interface, Some(state.interface_index))?;
+    sync_combo_selection(&mut w.combo_interface, Some(state.interface_selection()))?;
     let profile_key = (state.interface_index, lang.code());
     if cache.profile_key != Some(profile_key) || lang_changed {
         w.combo_profile.set_items(state.profile_labels())?;

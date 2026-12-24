@@ -91,6 +91,51 @@ impl TransportChoice {
         Self::Xtw5,
     ];
 
+    /// Every transport, in the order shown on Windows.
+    pub const WINDOWS_CHOICES: [Self; 5] = [
+        Self::Mock,
+        Self::WinUsb,
+        Self::Libusb,
+        Self::Wch,
+        Self::Xtw5,
+    ];
+
+    /// Transports backed by the cross-platform `nusb` stack.
+    pub const DIRECT_USB_CHOICES: [Self; 3] = [Self::Mock, Self::WinUsb, Self::Xtw5];
+
+    /// Transports selectable on this platform, in menu order.
+    pub fn available() -> &'static [Self] {
+        if cfg!(windows) {
+            &Self::WINDOWS_CHOICES
+        } else {
+            &Self::DIRECT_USB_CHOICES
+        }
+    }
+
+    pub fn is_available(self) -> bool {
+        Self::available().contains(&self)
+    }
+
+    /// Menu row index for an available transport.
+    pub fn combo_index(self) -> usize {
+        Self::available()
+            .iter()
+            .position(|choice| *choice == self)
+            .unwrap_or(0)
+    }
+
+    /// Transport shown at a menu row, or `None` for stale rows.
+    pub fn from_combo_index(index: usize) -> Option<Self> {
+        Self::available().get(index).copied()
+    }
+
+    /// Internal device-list slots for the real transports available here.
+    pub fn real_slots() -> impl Iterator<Item = usize> {
+        Self::available()
+            .iter()
+            .filter_map(|choice| choice.backend().map(|_| choice.index()))
+    }
+
     pub fn index(self) -> usize {
         match self {
             Self::Mock => 0,
@@ -132,12 +177,33 @@ impl TransportChoice {
     }
 
     pub fn label_key(self) -> Key {
+        fn platform(windows: Key, linux: Key, macos: Key, other: Key) -> Key {
+            if cfg!(windows) {
+                windows
+            } else if cfg!(target_os = "linux") {
+                linux
+            } else if cfg!(target_os = "macos") {
+                macos
+            } else {
+                other
+            }
+        }
         match self {
             Self::Mock => Key::InterfaceMock,
-            Self::WinUsb => Key::InterfaceWinUsb,
+            Self::WinUsb => platform(
+                Key::InterfaceWinUsb,
+                Key::InterfaceCh341aUsbfs,
+                Key::InterfaceCh341aIokit,
+                Key::InterfaceCh341aUsb,
+            ),
             Self::Libusb => Key::InterfaceLibusb,
             Self::Wch => Key::InterfaceWch,
-            Self::Xtw5 => Key::InterfaceXtw5,
+            Self::Xtw5 => platform(
+                Key::InterfaceXtw5,
+                Key::InterfaceXtw5Usbfs,
+                Key::InterfaceXtw5Iokit,
+                Key::InterfaceXtw5Usb,
+            ),
         }
     }
 
@@ -233,15 +299,18 @@ pub fn mock_device_info(profile: MockProfile) -> DeviceInfo {
             "mock-xtw5f",
             "XTW-5F",
             "XTW5F-1.2.3",
-            "XTW-5 via WinUSB · 固件 XTW5F-1.2.3 · 型号 XTW-5F · 序列号 SIM-XTW5F-0001",
+            format!(
+                "XTW-5 via {} · 固件 XTW5F-1.2.3 · 型号 XTW-5F · 序列号 SIM-XTW5F-0001",
+                omniprog_transport::usb_stack_label()
+            ),
         ),
         MockProfile::Ch341a => (
             "mock-ch341a",
             "CH341A 3.3V",
             "",
-            "CH341A 3.3V · simulated profile ch341a_3v3",
+            "CH341A 3.3V · simulated profile ch341a_3v3".to_string(),
         ),
-        MockProfile::Generic => ("mock", "Mock", "", "in-memory simulator"),
+        MockProfile::Generic => ("mock", "Mock", "", "in-memory simulator".to_string()),
     };
     DeviceInfo {
         target: DeviceTarget::Mock(profile),
@@ -249,7 +318,7 @@ pub fn mock_device_info(profile: MockProfile) -> DeviceInfo {
         model: model.into(),
         firmware: firmware.into(),
         simulated: true,
-        detail: detail.into(),
+        detail,
         channels: vec![ChannelOption::Spi1],
         speeds: vec![SpeedOption::Mhz18],
         default_speed: 0,
@@ -2983,13 +3052,10 @@ impl WorkbenchState {
             limit: CHIP_PAGE_LIMIT,
         });
         if cfg.device.is_some() || cfg.offline {
-            for backend in [
-                DriverBackend::WinUsb,
-                DriverBackend::Libusb,
-                DriverBackend::Wch,
-                DriverBackend::Xtw5,
-            ] {
-                state.send(omniprog_engine::Command::ListDevices { backend });
+            for choice in TransportChoice::available() {
+                if let Some(backend) = choice.backend() {
+                    state.send(omniprog_engine::Command::ListDevices { backend });
+                }
             }
         }
 
@@ -3419,10 +3485,20 @@ impl WorkbenchState {
     }
 
     pub fn interface_labels(&self) -> Vec<String> {
-        TransportChoice::ALL
+        TransportChoice::available()
             .iter()
             .map(|c| i18n::tr(self.lang, c.label_key()).to_string())
             .collect()
+    }
+
+    /// Menu row corresponding to the active interface.
+    pub fn interface_selection(&self) -> usize {
+        TransportChoice::from_index(self.interface_index).combo_index()
+    }
+
+    /// True once every selectable real transport has answered enumeration.
+    pub fn lists_ready(&self) -> bool {
+        TransportChoice::real_slots().all(|slot| self.listed[slot])
     }
 
     pub fn profile_labels(&self) -> Vec<String> {
