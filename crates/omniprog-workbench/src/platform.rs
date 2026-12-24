@@ -1,0 +1,427 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Platform hooks. Only the Linux/Qt backend needs help to adopt the
+//! workbench charcoal palette; other backends keep their native appearance.
+
+use crate::theme::Theme;
+use winio::primitive::Size;
+
+/// Semantic accent kinds applied to native push buttons.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonStyle {
+    Default,
+    Accent,
+    Danger,
+    Subtle,
+    Green,
+    Amber,
+}
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use super::{ButtonStyle, Size, Theme};
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use winio::handle::{AsWidget, AsWindow};
+
+    unsafe extern "C" {
+        fn omniprog_qt_apply_theme(dark: bool);
+        fn omniprog_qt_system_dark() -> bool;
+        fn omniprog_qt_set_min_size(window: *mut c_void, width: i32, height: i32);
+        fn omniprog_qt_style_button(widget: *mut c_void, kind: i32);
+        fn omniprog_qt_set_always_on_top(window: *mut c_void, on: bool);
+        fn omniprog_qt_cursor_pos(x: *mut f64, y: *mut f64) -> bool;
+        fn omniprog_qt_left_button_down() -> bool;
+        fn omniprog_qt_focus_widget(widget: *mut c_void);
+        fn omniprog_qt_watch_enter(widget: *mut c_void, callback: extern "C" fn());
+    }
+
+    static SEARCH_ENTER: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn on_search_enter() {
+        SEARCH_ENTER.store(true, Ordering::Release);
+    }
+
+    /// Observe Enter/Return on the search field while keeping native text
+    /// editing and IME behaviour. Winio's Edit wrapper only surfaces text
+    /// changes, so the platform shim forwards the key here.
+    pub fn install_search_enter<W: AsWidget>(widget: &W) {
+        let ptr = widget.as_widget().as_qt::<c_void>();
+        if !ptr.is_null() {
+            // Safety: pointer comes from a live native edit owned by winio.
+            unsafe { omniprog_qt_watch_enter(ptr, on_search_enter) }
+        }
+    }
+
+    pub fn take_search_enter() -> bool {
+        SEARCH_ENTER.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn detect_system_theme() -> Theme {
+        // Safety: called after the Qt application object exists.
+        if unsafe { omniprog_qt_system_dark() } {
+            Theme::Dark
+        } else {
+            Theme::Light
+        }
+    }
+
+    pub fn apply_theme(theme: Theme) {
+        // Safety: called after the Qt application object exists.
+        unsafe { omniprog_qt_apply_theme(theme == Theme::Dark) }
+    }
+
+    pub fn style_button<W: AsWidget>(widget: &W, style: ButtonStyle) {
+        let kind = match style {
+            ButtonStyle::Default => return,
+            ButtonStyle::Accent => 1,
+            ButtonStyle::Danger => 2,
+            ButtonStyle::Subtle => 3,
+            ButtonStyle::Green => 4,
+            ButtonStyle::Amber => 5,
+        };
+        let ptr = widget.as_widget().as_qt::<c_void>();
+        if !ptr.is_null() {
+            // Safety: pointer comes from a live native button owned by winio.
+            unsafe { omniprog_qt_style_button(ptr, kind) }
+        }
+    }
+
+    /// Set the top-level window's minimum outer size through Qt so the window
+    /// manager prevents shrinking below the workbench's supported layout.
+    pub fn set_min_window_size<W: AsWindow>(window: &W, min_size: Size) {
+        let ptr = window.as_window().as_qt::<c_void>();
+        if !ptr.is_null() {
+            // Safety: pointer comes from a live native window owned by winio.
+            unsafe {
+                omniprog_qt_set_min_size(
+                    ptr,
+                    min_size.width.round() as i32,
+                    min_size.height.round() as i32,
+                );
+            }
+        }
+    }
+
+    pub fn set_always_on_top<W: AsWindow>(window: &W, on: bool) {
+        let ptr = window.as_window().as_qt::<c_void>();
+        if !ptr.is_null() {
+            // Safety: pointer comes from a live native window owned by winio.
+            unsafe { omniprog_qt_set_always_on_top(ptr, on) }
+        }
+    }
+
+    /// Global cursor position in window DIPs for polling drag selection while
+    /// the pointer is outside the canvas (legacy `cursor_window_dip`).
+    pub fn cursor_position<W: AsWindow>(_window: &W) -> Option<(f64, f64)> {
+        let mut x = 0.0;
+        let mut y = 0.0;
+        // Safety: called after the Qt application object exists.
+        if unsafe { omniprog_qt_cursor_pos(&mut x, &mut y) } {
+            Some((x, y))
+        } else {
+            None
+        }
+    }
+
+    pub fn left_button_down() -> Option<bool> {
+        // Safety: called after the Qt application object exists.
+        Some(unsafe { omniprog_qt_left_button_down() })
+    }
+
+    pub fn focus_widget<W: AsWidget>(widget: &W) -> bool {
+        let ptr = widget.as_widget().as_qt::<c_void>();
+        if ptr.is_null() {
+            return false;
+        }
+        // Safety: pointer comes from a live native widget owned by winio.
+        unsafe { omniprog_qt_focus_widget(ptr) }
+        true
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod imp {
+    use super::{ButtonStyle, Size, Theme};
+    use winio::handle::{AsWidget, AsWindow};
+
+    pub fn detect_system_theme() -> Theme {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            use winio::primitive::ColorTheme;
+            use winio::ui::ColorThemeExt;
+            match ColorTheme::current() {
+                Ok(ColorTheme::Light) => Theme::Light,
+                _ => Theme::Dark,
+            }
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            Theme::Dark
+        }
+    }
+
+    pub fn apply_theme(_theme: Theme) {}
+
+    pub fn style_button<W: AsWidget>(_widget: &W, _style: ButtonStyle) {}
+
+    pub fn set_min_window_size<W: AsWindow>(_window: &W, _min_size: Size) {}
+
+    pub fn set_always_on_top<W: AsWindow>(_window: &W, _on: bool) {}
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    pub fn cursor_position<W: AsWindow>(_window: &W) -> Option<(f64, f64)> {
+        None
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    pub fn left_button_down() -> Option<bool> {
+        None
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    pub fn focus_widget<W: AsWidget>(_widget: &W) -> bool {
+        false
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_window {
+    use windows_core::Interface;
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SetWindowPos,
+    };
+    use winio::handle::{AsWidget, AsWindow};
+    use winui3::Microsoft::UI::Xaml::{FocusState, IWindowNative, UIElement};
+
+    pub fn set_always_on_top<W: AsWindow>(window: &W, on: bool) {
+        let handle = window.as_window();
+        let win = handle.as_winui();
+        let Ok(native) = win.cast::<IWindowNative>() else {
+            return;
+        };
+        let Ok(hwnd) = (unsafe { native.WindowHandle() }) else {
+            return;
+        };
+        let insert_after = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        // Safety: hwnd comes from the live WinUI window owned by winio.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                insert_after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    pub fn cursor_position<W: AsWindow>(window: &W) -> Option<(f64, f64)> {
+        let handle = window.as_window();
+        let win = handle.as_winui();
+        let native = win.cast::<IWindowNative>().ok()?;
+        let hwnd = unsafe { native.WindowHandle().ok()? };
+        let mut point = POINT { x: 0, y: 0 };
+        // Safety: point is a valid output buffer for GetCursorPos.
+        if unsafe { GetCursorPos(&mut point) } == 0 {
+            return None;
+        }
+        // Safety: hwnd comes from the live WinUI window owned by winio.
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        let scale = if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 };
+        Some((f64::from(point.x) / scale, f64::from(point.y) / scale))
+    }
+
+    pub fn left_button_down() -> Option<bool> {
+        // Safety: GetAsyncKeyState has no pointer preconditions.
+        Some((unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) } as u16 & 0x8000) != 0)
+    }
+
+    pub fn focus_widget<W: AsWidget>(widget: &W) -> bool {
+        let element = widget.as_widget();
+        let Ok(ui) = element.as_winui().cast::<UIElement>() else {
+            return false;
+        };
+        ui.Focus(FocusState::Programmatic).unwrap_or(false)
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac_window {
+    use super::AsWindow;
+    use std::ffi::c_void;
+    use winio::handle::AsWidget;
+
+    unsafe extern "C" {
+        fn omniprog_appkit_set_always_on_top(window: *mut c_void, on: bool);
+        fn omniprog_appkit_cursor_pos(x: *mut f64, y: *mut f64) -> bool;
+        fn omniprog_appkit_left_button_down() -> bool;
+        fn omniprog_appkit_focus_view(view: *mut c_void) -> bool;
+    }
+
+    pub fn set_always_on_top<W: AsWindow>(window: &W, on: bool) {
+        let handle = window.as_window();
+        let ns_window = handle.as_app_kit();
+        let ptr = objc2::rc::Retained::as_ptr(ns_window) as *mut c_void;
+        if !ptr.is_null() {
+            // Safety: pointer comes from a live native NSWindow owned by winio.
+            unsafe { omniprog_appkit_set_always_on_top(ptr, on) }
+        }
+    }
+
+    pub fn cursor_position<W: AsWindow>(_window: &W) -> Option<(f64, f64)> {
+        let mut x = 0.0;
+        let mut y = 0.0;
+        // Safety: AppKit coordinates have no extra preconditions here.
+        if unsafe { omniprog_appkit_cursor_pos(&mut x, &mut y) } {
+            // AppKit's screen y axis points up; normalize to y-down like the
+            // canvas pointer coordinates used by the drag mapping.
+            Some((x, -y))
+        } else {
+            None
+        }
+    }
+
+    pub fn left_button_down() -> Option<bool> {
+        // Safety: NSEvent class method has no extra preconditions.
+        Some(unsafe { omniprog_appkit_left_button_down() })
+    }
+
+    pub fn focus_widget<W: AsWidget>(widget: &W) -> bool {
+        let handle = widget.as_widget();
+        let view = handle.as_app_kit();
+        let ptr = objc2::rc::Retained::as_ptr(view) as *mut c_void;
+        if ptr.is_null() {
+            return false;
+        }
+        // Safety: pointer comes from a live native NSView owned by winio.
+        unsafe { omniprog_appkit_focus_view(ptr) }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use imp::set_always_on_top;
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+pub use imp::set_always_on_top;
+pub use imp::{apply_theme, detect_system_theme, set_min_window_size, style_button};
+#[cfg(target_os = "linux")]
+pub use imp::{cursor_position, focus_widget, left_button_down};
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+pub use imp::{cursor_position, focus_widget, left_button_down};
+#[cfg(target_os = "macos")]
+pub use mac_window::{cursor_position, focus_widget, left_button_down, set_always_on_top};
+#[cfg(target_os = "windows")]
+pub use win_window::{cursor_position, focus_widget, left_button_down, set_always_on_top};
+
+/// Detect the operating system's appearance and apply the matching native
+/// Qt palette on Linux, returning the theme for the painted workbench surface.
+pub fn init_theme() -> Theme {
+    let theme = detect_system_theme();
+    apply_theme(theme);
+    theme
+}
+
+/// Re-read the OS appearance after a native theme-change notification.
+pub fn refresh_theme() -> Theme {
+    let theme = detect_system_theme();
+    apply_theme(theme);
+    theme
+}
+
+#[cfg(target_os = "linux")]
+pub use imp::{install_search_enter, take_search_enter};
+
+#[cfg(target_os = "windows")]
+mod win_search {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows_core::Interface;
+    use winio::handle::AsWidget;
+    use winui3::Microsoft::UI::Xaml::Controls as MUXC;
+
+    static SEARCH_ENTER: AtomicBool = AtomicBool::new(false);
+
+    /// Observe Enter/Return on the search field through the native WinUI
+    /// TextBox key event; Winio's Edit wrapper only surfaces text changes.
+    pub fn install_search_enter<W: AsWidget>(widget: &W) {
+        let element = widget.as_widget();
+        let Ok(text_box) = element.as_winui().cast::<MUXC::TextBox>() else {
+            return;
+        };
+        if let Ok(revoker) = text_box.KeyDown(|_, args| {
+            let args = args.ok()?;
+            // VirtualKey::Enter == 13. Mark handled so no default action fires.
+            if args.Key()?.0 == 13 {
+                SEARCH_ENTER.store(true, Ordering::Release);
+                args.SetHandled(true)?;
+            }
+            Ok(())
+        }) {
+            // Keep the handler registered for the lifetime of the edit box;
+            // Winio uses the same forget pattern for widget events.
+            revoker.forget();
+        }
+    }
+
+    pub fn take_search_enter() -> bool {
+        SEARCH_ENTER.swap(false, Ordering::AcqRel)
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub use win_search::{install_search_enter, take_search_enter};
+
+#[cfg(target_os = "macos")]
+mod mac_search {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use winio::handle::AsWidget;
+
+    unsafe extern "C" {
+        fn omniprog_appkit_watch_enter(view: *mut c_void, callback: extern "C" fn());
+    }
+
+    static SEARCH_ENTER: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn on_search_enter() {
+        SEARCH_ENTER.store(true, Ordering::Release);
+    }
+
+    /// Observe Enter/Return in the NSTextField field editor (skipping IME
+    /// composition) through the AppKit local event monitor.
+    pub fn install_search_enter<W: AsWidget>(widget: &W) {
+        let handle = widget.as_widget();
+        let view = handle.as_app_kit();
+        let ptr = objc2::rc::Retained::as_ptr(view) as *mut c_void;
+        if !ptr.is_null() {
+            // Safety: pointer comes from a live native view owned by winio.
+            unsafe { omniprog_appkit_watch_enter(ptr, on_search_enter) }
+        }
+    }
+
+    pub fn take_search_enter() -> bool {
+        SEARCH_ENTER.swap(false, Ordering::AcqRel)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use mac_search::{install_search_enter, take_search_enter};
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+mod no_search {
+    use winio::handle::AsWidget;
+
+    pub fn install_search_enter<W: AsWidget>(_widget: &W) {}
+
+    pub fn take_search_enter() -> bool {
+        false
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+pub use no_search::{install_search_enter, take_search_enter};

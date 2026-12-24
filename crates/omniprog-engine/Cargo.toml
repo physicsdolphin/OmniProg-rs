@@ -1,0 +1,15 @@
+[package]
+name = "omniprog-engine"
+description = "UI-independent programmer session engine with typed messages and safety gates"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+omniprog-core = { path = "../omniprog-core" }
+omniprog-platform = { path = "../omniprog-platform" }
+omniprog-transport = { path = "../omniprog-transport" }
+omniprog-testkit = { path = "../omniprog-testkit" }
+thiserror.workspace = true

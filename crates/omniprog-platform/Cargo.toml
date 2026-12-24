@@ -1,0 +1,17 @@
+[package]
+name = "omniprog-platform"
+description = "Cross-platform desktop integration (hotplug, sleep inhibition, permission diagnostics)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+omniprog-core = { path = "../omniprog-core" }
+omniprog-transport = { path = "../omniprog-transport" }
+nusb.workspace = true
+futures-core = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

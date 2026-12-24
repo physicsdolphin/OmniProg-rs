@@ -302,6 +302,20 @@ impl DualBuffer {
         self.write.spare_edited = false;
     }
 
+    /// Exchange the read and write buffers. The former read image becomes the
+    /// editable write buffer and the former write image becomes the read buffer;
+    /// coverage/edit ranges are swapped with the images.
+    pub fn swap_read_write(&mut self) {
+        let old_write_written = std::mem::take(&mut self.write.written);
+        std::mem::swap(&mut self.read.image, &mut self.write.image);
+        self.read.image.clear_segments();
+        for range in old_write_written {
+            self.read.image.mark_segment(range);
+        }
+        self.write.written = self.write.image.segments().to_vec();
+        self.write.spare_edited = false;
+    }
+
     /// Copy the read buffer's main range and spare area into the write buffer.
     /// Used after a successful chip read so the editable buffer stays usable
     /// while the read snapshot remains untouched. This overwrites any explicit

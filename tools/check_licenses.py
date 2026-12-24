@@ -8,6 +8,7 @@ import json
 import re
 import subprocess
 import sys
+from pathlib import Path
 
 ALLOWED = {
     "MIT",
@@ -29,6 +30,29 @@ ALLOWED = {
 }
 
 
+def license_from_file(package: dict) -> str | None:
+    """Derive an SPDX expression from a license-file manifest entry."""
+    license_file = (package.get("license_file") or "").strip()
+    manifest = package.get("manifest_path") or ""
+    if not license_file or not manifest:
+        return None
+    path = Path(manifest).parent / license_file
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    lowered = text.lower()
+    if "apache license" in lowered and "version 2.0" in lowered:
+        return "Apache-2.0"
+    if "permission is hereby granted, free of charge" in lowered:
+        return "MIT"
+    if "redistribution and use in source and binary forms" in lowered:
+        if "neither the name" in lowered:
+            return "BSD-3-Clause"
+        return "BSD-2-Clause"
+    return None
+
+
 def main() -> int:
     raw = subprocess.check_output(
         ["cargo", "metadata", "--format-version", "1", "--locked"], text=True
@@ -39,6 +63,8 @@ def main() -> int:
     for package in packages:
         checked += 1
         license_expr = (package.get("license") or "").strip()
+        if not license_expr:
+            license_expr = license_from_file(package) or ""
         if not license_expr:
             failures.append(f"{package['name']} {package['version']}: missing license")
             continue
