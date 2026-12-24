@@ -21,6 +21,7 @@ mod model;
 mod model_tests;
 mod paint;
 mod platform;
+mod shortcuts;
 mod theme;
 
 use winio::prelude::*;

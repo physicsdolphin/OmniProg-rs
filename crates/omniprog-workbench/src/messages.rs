@@ -1029,7 +1029,7 @@ pub fn connection_detail_text(lang: Lang, detail: &str) -> String {
             }
         })
         .collect();
-    parts.join(" · ")
+    parts.join(if lang == Lang::Zh { "，" } else { ", " })
 }
 
 /// Human-readable model/firmware suffix used in read-only explanations.
@@ -1081,7 +1081,7 @@ fn detection_chip_summary(lang: Lang, params: &Params) -> String {
     } else {
         format!("{name} +{} model(s)", aliases)
     };
-    format!("{head} · {family} · {size} · {voltage}")
+    format!("{head}, {family}, {size}, {voltage}")
 }
 
 /// Title used by legacy plan preview/confirmation failures.
@@ -1191,9 +1191,9 @@ pub fn engine_message_text(lang: Lang, id: MessageId, params: &Params) -> String
             let profile = text(params, "profile").unwrap_or("");
             if !profile.is_empty() {
                 if zh {
-                    format!("Mock 模拟器已连接 · 板型 {profile}")
+                    format!("Mock 模拟器已连接，板型 {profile}")
                 } else {
-                    format!("Mock simulator connected · profile {profile}")
+                    format!("Mock simulator connected, profile {profile}")
                 }
             } else if zh {
                 if chip.is_empty() {
@@ -1257,13 +1257,13 @@ pub fn engine_message_text(lang: Lang, id: MessageId, params: &Params) -> String
             if !detail.is_empty() {
                 let detail = connection_detail_text(lang, detail);
                 if zh {
-                    format!("已连接 {name} · {detail}")
+                    format!("已连接 {name}，{detail}")
                 } else {
-                    format!("Connected: {name} · {detail}")
+                    format!("Connected: {name}, {detail}")
                 }
             } else {
                 let label = match (model, firmware) {
-                    (Some(m), Some(f)) => format!("{m} · FW {f}"),
+                    (Some(m), Some(f)) => format!("{m}, FW {f}"),
                     (Some(m), None) => m.to_string(),
                     _ => name.to_string(),
                 };
@@ -1271,9 +1271,9 @@ pub fn engine_message_text(lang: Lang, id: MessageId, params: &Params) -> String
                     .filter(|s| !s.is_empty())
                     .map(|s| {
                         if zh {
-                            format!(" · 序列号 {s}")
+                            format!("，序列号 {s}")
                         } else {
-                            format!(" · serial {s}")
+                            format!(", serial {s}")
                         }
                     })
                     .unwrap_or_default();
@@ -1607,26 +1607,25 @@ pub fn engine_message_text(lang: Lang, id: MessageId, params: &Params) -> String
             if zh {
                 match (size, buffer_size) {
                     (Some(size), Some(buffer_size)) => format!(
-                        "已选择 {chip} · 容量 {} · 双缓冲区 {}",
+                        "已选择 {chip}，容量 {}，双缓冲区 {}",
                         crate::i18n::fmt_bytes(size),
                         crate::i18n::fmt_bytes(buffer_size)
                     ),
                     (Some(size), None) => {
-                        format!("已选择 {chip} · 容量 {}", crate::i18n::fmt_bytes(size))
+                        format!("已选择 {chip}，容量 {}", crate::i18n::fmt_bytes(size))
                     }
                     _ => format!("已选择 {chip}"),
                 }
             } else {
                 match (size, buffer_size) {
                     (Some(size), Some(buffer_size)) => format!(
-                        "Selected {chip} · capacity {} · dual buffers {}",
+                        "Selected {chip}, capacity {}, dual buffers {}",
                         crate::i18n::fmt_bytes(size),
                         crate::i18n::fmt_bytes(buffer_size)
                     ),
-                    (Some(size), None) => format!(
-                        "Selected {chip} · capacity {}",
-                        crate::i18n::fmt_bytes(size)
-                    ),
+                    (Some(size), None) => {
+                        format!("Selected {chip}, capacity {}", crate::i18n::fmt_bytes(size))
+                    }
                     _ => format!("Selected {chip}"),
                 }
             }
@@ -3214,17 +3213,17 @@ pub fn security_hex_info_line(
     let end_row = start_row + visible_rows;
     match lang {
         Lang::Zh => format!(
-            "安全寄存器 {number} · 地址 0x{address:04X} · {size} B · CRC32=0x{crc:08X} · 耗时 {elapsed_ms} ms{} · 窗口行 0x{start_row:X}..0x{end_row:X} / 0x{total_rows:X}",
+            "安全寄存器 {number}，地址 0x{address:04X}，{size} B，CRC32=0x{crc:08X}，耗时 {elapsed_ms} ms{}，窗口行 0x{start_row:X}..0x{end_row:X} / 0x{total_rows:X}",
             if modified {
-                " · 已修改（未写入）"
+                "，已修改（未写入）"
             } else {
                 ""
             }
         ),
         Lang::En => format!(
-            "Security Register {number} · Address 0x{address:04X} · {size} B · CRC32=0x{crc:08X} · {elapsed_ms} ms{} · Rows 0x{start_row:X}..0x{end_row:X} / 0x{total_rows:X}",
+            "Security Register {number}, Address 0x{address:04X}, {size} B, CRC32=0x{crc:08X}, {elapsed_ms} ms{}, Rows 0x{start_row:X}..0x{end_row:X} / 0x{total_rows:X}",
             if modified {
-                " · Modified (not written)"
+                ", Modified (not written)"
             } else {
                 ""
             }
@@ -3234,10 +3233,10 @@ pub fn security_hex_info_line(
 
 pub fn security_hex_not_read_line(lang: Lang, number: u8, address: u16, size: usize) -> String {
     match lang {
-        Lang::Zh => format!("安全寄存器 {number} · 地址 0x{address:04X} · {size} B · 尚未读取"),
-        Lang::En => format!(
-            "Security Register {number} · Address 0x{address:04X} · {size} B · Not read yet"
-        ),
+        Lang::Zh => format!("安全寄存器 {number}，地址 0x{address:04X}，{size} B，尚未读取"),
+        Lang::En => {
+            format!("Security Register {number}, Address 0x{address:04X}, {size} B, Not read yet")
+        }
     }
 }
 
@@ -3314,10 +3313,10 @@ pub fn hex_info_line(
     let end_row = start_row + visible_rows;
     match lang {
         Lang::Zh => format!(
-            "{source} · {chip_size_text} · {buffer_label} · {view_label} · CRC32=0x{crc:08X} · 段 {segments} · 差异 {diff_bytes} B/{diff_runs} 段 · spare {spare_size_text} B · 行 0x{start_row:X}..0x{end_row:X}/0x{total_rows:X}"
+            "{source} | {chip_size_text} | {buffer_label} | {view_label} | CRC32=0x{crc:08X} | 段 {segments} | 差异 {diff_bytes} B/{diff_runs} 段 | spare {spare_size_text} B | 行 0x{start_row:X}..0x{end_row:X}/0x{total_rows:X}"
         ),
         Lang::En => format!(
-            "{source} · {chip_size_text} · {buffer_label} · {view_label} · CRC32=0x{crc:08X} · Runs {segments} · Diff {diff_bytes} B/{diff_runs} runs · Spare {spare_size_text} B · Row 0x{start_row:X}..0x{end_row:X}/0x{total_rows:X}"
+            "{source} | {chip_size_text} | {buffer_label} | {view_label} | CRC32=0x{crc:08X} | Runs {segments} | Diff {diff_bytes} B/{diff_runs} runs | Spare {spare_size_text} B | Row 0x{start_row:X}..0x{end_row:X}/0x{total_rows:X}"
         ),
     }
 }
@@ -3339,10 +3338,10 @@ pub fn dual_hex_info_line(
     let end_row = start_row + visible_rows;
     match lang {
         Lang::Zh => format!(
-            "双列同步 · 左=读出缓冲(只读) / 右=写入缓冲(可编辑) · {chip_size_text} · {view_label} · 读 CRC32=0x{read_crc:08X} · 写 CRC32=0x{write_crc:08X} · 主区差异 {diff_bytes} B/{diff_runs} 段(橙读/绿写) · 行 0x{start_row:X}..0x{end_row:X}/0x{total_rows:X}"
+            "双列同步 | 左=读出缓冲(只读)，右=写入缓冲(可编辑) | {chip_size_text} | {view_label} | 读 CRC32=0x{read_crc:08X}，写 CRC32=0x{write_crc:08X} | 主区差异 {diff_bytes} B/{diff_runs} 段(橙读/绿写) | 行 0x{start_row:X}..0x{end_row:X}/0x{total_rows:X}"
         ),
         Lang::En => format!(
-            "Dual sync · Left=Read(RO) / Right=Write(RW) · {chip_size_text} · {view_label} · Read CRC32=0x{read_crc:08X} · Write CRC32=0x{write_crc:08X} · Main diff {diff_bytes} B/{diff_runs} runs(orange read/green write) · Row 0x{start_row:X}..0x{end_row:X}/0x{total_rows:X}"
+            "Dual sync | Left=Read(RO), Right=Write(RW) | {chip_size_text} | {view_label} | Read CRC32=0x{read_crc:08X}, Write CRC32=0x{write_crc:08X} | Main diff {diff_bytes} B/{diff_runs} runs(orange read/green write) | Row 0x{start_row:X}..0x{end_row:X}/0x{total_rows:X}"
         ),
     }
 }

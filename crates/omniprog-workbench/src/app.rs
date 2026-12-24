@@ -18,6 +18,7 @@ use crate::model::{
 };
 use crate::paint::{self, HoverTarget, PaintState};
 use crate::platform::{self, ButtonStyle};
+use crate::shortcuts::{self, KeyId, Mods, Platform};
 use crate::theme::Theme;
 
 // ---------------------------------------------------------------------------
@@ -57,7 +58,6 @@ pub enum MainMessage {
     WriteBoostChanged,
     BenchmarkClick,
     ChipDetailsClick,
-    SourceDetailsClick,
     AutoIdChanged,
     AutoEraseChanged,
     AutoBlankChanged,
@@ -115,7 +115,6 @@ struct Widgets {
     combo_detection_candidates: Child<ComboBox>,
     list_candidates: Child<ListBox>,
     btn_chip_details: Child<Button>,
-    btn_source_toggle: Child<Button>,
     check_verify: Child<CheckBox>,
     check_diff: Child<CheckBox>,
     check_skip: Child<CheckBox>,
@@ -146,25 +145,24 @@ struct Widgets {
 }
 
 fn style_widgets(w: &Widgets) {
-    platform::style_button(&*w.btn_auto, ButtonStyle::Green);
-    platform::style_button(&*w.btn_connect, ButtonStyle::Accent);
-    platform::style_button(&*w.btn_disconnect, ButtonStyle::Danger);
-    platform::style_button(&*w.btn_lang, ButtonStyle::Subtle);
-    platform::style_button(&*w.btn_find, ButtonStyle::Subtle);
-    platform::style_button(&*w.btn_detect, ButtonStyle::Amber);
-    platform::style_button(&*w.btn_detect_nor, ButtonStyle::Amber);
-    platform::style_button(&*w.btn_detect_nand, ButtonStyle::Amber);
-    platform::style_button(&*w.btn_detect_i2c, ButtonStyle::Subtle);
-    platform::style_button(&*w.btn_refresh, ButtonStyle::Subtle);
-    platform::style_button(&*w.btn_pin, ButtonStyle::Subtle);
-    platform::style_button(&*w.btn_train, ButtonStyle::Accent);
+    platform::style_button(&*w.btn_auto, ButtonStyle::Neutral);
+    platform::style_button(&*w.btn_connect, ButtonStyle::Primary);
+    platform::style_button(&*w.btn_disconnect, ButtonStyle::Neutral);
+    platform::style_button(&*w.btn_lang, ButtonStyle::Subdued);
+    platform::style_button(&*w.btn_find, ButtonStyle::Subdued);
+    platform::style_button(&*w.btn_detect, ButtonStyle::Neutral);
+    platform::style_button(&*w.btn_detect_nor, ButtonStyle::Subdued);
+    platform::style_button(&*w.btn_detect_nand, ButtonStyle::Subdued);
+    platform::style_button(&*w.btn_detect_i2c, ButtonStyle::Subdued);
+    platform::style_button(&*w.btn_refresh, ButtonStyle::Subdued);
+    platform::style_button(&*w.btn_pin, ButtonStyle::Subdued);
+    platform::style_button(&*w.btn_train, ButtonStyle::Neutral);
     platform::style_button(&*w.btn_firmware, ButtonStyle::Danger);
-    platform::style_button(&*w.btn_chip_details, ButtonStyle::Subtle);
-    platform::style_button(&*w.btn_source_toggle, ButtonStyle::Subtle);
-    platform::style_button(&*w.btn_benchmark, ButtonStyle::Subtle);
-    platform::style_button(&*w.btn_start_auto, ButtonStyle::Green);
-    platform::style_button(&*w.btn_sec_read, ButtonStyle::Accent);
-    platform::style_button(&*w.btn_sec_write, ButtonStyle::Amber);
+    platform::style_button(&*w.btn_chip_details, ButtonStyle::Subdued);
+    platform::style_button(&*w.btn_benchmark, ButtonStyle::Subdued);
+    platform::style_button(&*w.btn_start_auto, ButtonStyle::Primary);
+    platform::style_button(&*w.btn_sec_read, ButtonStyle::Neutral);
+    platform::style_button(&*w.btn_sec_write, ButtonStyle::Neutral);
     platform::style_button(&*w.btn_sec_erase, ButtonStyle::Danger);
 }
 
@@ -174,7 +172,6 @@ struct VisibilityState {
     xtw: bool,
     auto_panel: bool,
     detection_candidates: bool,
-    source_toggle: bool,
     security: bool,
     fill: bool,
     fill_offset_length: bool,
@@ -209,7 +206,6 @@ struct EnabledState {
     find: bool,
     list: bool,
     chip_details: bool,
-    source_toggle: bool,
     opt_verify: bool,
     opt_diff: bool,
     opt_skip: bool,
@@ -313,12 +309,14 @@ pub struct MainModel {
     last_mouse: Point,
     shift_down: bool,
     ctrl_down: bool,
+    alt_down: bool,
     super_down: bool,
     /// Set when a Cmd/Ctrl shortcut was handled on key-down so the matching
     /// character event (Qt emits control chars, AppKit suppresses them) is
     /// not applied a second time.
     shortcut_char_consumed: bool,
     hover: HoverTarget,
+    last_tooltip: Option<String>,
     pressed_tool: Option<Tool>,
     scroll_drag: Option<PaneScroll>,
     hex_scroll_drag: Option<HexScrollDrag>,
@@ -371,13 +369,12 @@ impl Component for MainModel {
             combo_type: ComboBox = (&window),
             edit_search: Edit = (&window) => { hint: tr(lang, Key::SearchHint) },
             btn_find: Button = (&window) => { text: tr(lang, Key::Find) },
-            btn_detect_nor: Button = (&window) => { text: tr(lang, Key::DetectNor) },
-            btn_detect_nand: Button = (&window) => { text: tr(lang, Key::DetectNand) },
-            btn_detect_i2c: Button = (&window) => { text: tr(lang, Key::ProbeI2c) },
+            btn_detect_nor: Button = (&window) => { text: tr(lang, Key::DetectNorButton) },
+            btn_detect_nand: Button = (&window) => { text: tr(lang, Key::DetectNandButton) },
+            btn_detect_i2c: Button = (&window) => { text: tr(lang, Key::ProbeI2cButton) },
             combo_detection_candidates: ComboBox = (&window),
             list_candidates: ListBox = (&window),
             btn_chip_details: Button = (&window) => { text: tr(lang, Key::InfoLabel) },
-            btn_source_toggle: Button = (&window) => { text: tr(lang, Key::SourceDetailsExpand) },
             check_verify: CheckBox = (&window) => { text: tr(lang, Key::OptVerify), checked: state.options.verify_after_write },
             check_diff: CheckBox = (&window) => { text: tr(lang, Key::OptDiff), checked: state.options.differential_write },
             check_skip: CheckBox = (&window) => { text: tr(lang, Key::OptSkip), checked: state.options.skip_blank },
@@ -449,8 +446,41 @@ impl Component for MainModel {
         btn_firmware.set_tooltip(tr(lang, Key::FirmwareTip))?;
         btn_pin.set_tooltip(tr(lang, Key::MiAlwaysOnTop))?;
         btn_chip_details.set_tooltip(tr(lang, Key::ChipDetailsTitle))?;
-        btn_source_toggle.set_tooltip(tr(lang, Key::MiSourceDetails))?;
         btn_benchmark.set_tooltip(tr(lang, Key::BenchmarkTip))?;
+        btn_detect.set_tooltip(shortcuts::tooltip_with_shortcut(
+            tr(lang, Key::DetectChip),
+            Action::DetectChip,
+            Platform::current(),
+        ))?;
+        btn_detect_nor.set_tooltip(tr(lang, Key::DetectNor))?;
+        btn_detect_nand.set_tooltip(tr(lang, Key::DetectNand))?;
+        btn_detect_i2c.set_tooltip(tr(lang, Key::ProbeI2c))?;
+        btn_connect.set_tooltip(shortcuts::tooltip_with_shortcut(
+            tr(lang, Key::Connect),
+            Action::Connect,
+            Platform::current(),
+        ))?;
+        btn_disconnect.set_tooltip(shortcuts::tooltip_with_shortcut(
+            tr(lang, Key::Disconnect),
+            Action::Disconnect,
+            Platform::current(),
+        ))?;
+        btn_refresh.set_tooltip(shortcuts::tooltip_with_shortcut(
+            tr(lang, Key::Refresh),
+            Action::RefreshDevices,
+            Platform::current(),
+        ))?;
+        edit_search.set_tooltip(shortcuts::tooltip_with_shortcut(
+            tr(lang, Key::SearchHint),
+            Action::FocusSearch,
+            Platform::current(),
+        ))?;
+        edit_offset.set_tooltip(shortcuts::tooltip_with_shortcut(
+            tr(lang, Key::OffsetLabel),
+            Action::DefineBlock,
+            Platform::current(),
+        ))?;
+        edit_length.set_tooltip(tr(lang, Key::LengthLabel))?;
         btn_lang.set_tooltip(tr(
             lang,
             if lang == crate::i18n::Lang::Zh {
@@ -493,7 +523,6 @@ impl Component for MainModel {
             combo_detection_candidates,
             list_candidates,
             btn_chip_details,
-            btn_source_toggle,
             check_verify,
             check_diff,
             check_skip,
@@ -534,9 +563,11 @@ impl Component for MainModel {
             last_mouse: Point::new(0.0, 0.0),
             shift_down: false,
             ctrl_down: false,
+            alt_down: false,
             super_down: false,
             shortcut_char_consumed: false,
             hover: HoverTarget::None,
+            last_tooltip: None,
             pressed_tool: None,
             scroll_drag: None,
             hex_scroll_drag: None,
@@ -592,7 +623,6 @@ impl Component for MainModel {
             self.w.combo_detection_candidates => { ComboBoxEvent::Select => MainMessage::DetectionCandidatePicked },
             self.w.list_candidates => { ListBoxEvent::Select => MainMessage::CandidatePicked },
             self.w.btn_chip_details => { ButtonEvent::Click => MainMessage::ChipDetailsClick },
-            self.w.btn_source_toggle => { ButtonEvent::Click => MainMessage::SourceDetailsClick },
             self.w.check_verify => { CheckBoxEvent::Click => MainMessage::OptionChanged },
             self.w.check_diff => { CheckBoxEvent::Click => MainMessage::OptionChanged },
             self.w.check_skip => { CheckBoxEvent::Click => MainMessage::OptionChanged },
@@ -659,7 +689,6 @@ impl Component for MainModel {
         changed |= r?;
         let r: winio::Result<bool> = update_children!(
             self.w.btn_chip_details,
-            self.w.btn_source_toggle,
             self.w.check_verify,
             self.w.check_diff,
             self.w.check_skip,
@@ -876,10 +905,6 @@ impl Component for MainModel {
             MainMessage::ChipDetailsClick => {
                 self.handle_action(Action::OpenChipDetails, sender).await
             }
-            MainMessage::SourceDetailsClick => {
-                self.handle_action(Action::ToggleSourceDetails, sender)
-                    .await
-            }
             MainMessage::AutoIdChanged => {
                 let checked = self.w.check_auto_id.is_checked()?;
                 let _ = self
@@ -1012,6 +1037,7 @@ impl Component for MainModel {
                         self.ctrl_down = false;
                         self.shortcut_char_consumed = false;
                     }
+                    KeyCode::Alt => self.alt_down = false,
                     KeyCode::Super => {
                         self.super_down = false;
                         self.shortcut_char_consumed = false;
@@ -1045,7 +1071,7 @@ impl Component for MainModel {
         for tool in Tool::ALL {
             let font = Font::builder()
                 .family(crate::theme::ui_font_family())
-                .size(12.2)
+                .size(11.4)
                 .bold(true)
                 .build();
             let mut w = ctx
@@ -1055,7 +1081,7 @@ impl Component for MainModel {
                 let w2 = ctx.measure_str(font, tr(lang, Key::ToolStopping))?.width;
                 w = w.max(w2);
             }
-            tool_widths[tool.index()] = (w + 32.0).max(56.0);
+            tool_widths[tool.index()] = (w + 28.0).max(50.0);
         }
 
         let security_view = self.state.tab == RegionTab::Security;
@@ -1113,6 +1139,7 @@ impl Component for MainModel {
         } else {
             self.hover = HoverTarget::None;
         }
+        let tooltip = hover_tooltip_text(&self.state, &layout, self.hover);
         self.last_layout = Some(layout.clone());
         self.last_metrics = Some(metrics);
 
@@ -1122,8 +1149,145 @@ impl Component for MainModel {
             pressed_tool: self.pressed_tool,
         };
         paint::paint(&mut ctx, size, &self.state, &layout, &metrics, &ps)?;
+        drop(ctx);
+        if self.last_tooltip != tooltip {
+            self.canvas.set_tooltip(tooltip.as_deref().unwrap_or(""))?;
+            self.last_tooltip = tooltip;
+        }
         Ok(())
     }
+}
+
+fn tool_tip_key(tool: Tool) -> Option<Key> {
+    Some(match tool {
+        Tool::Open => Key::TipToolOpen,
+        Tool::Save => Key::TipToolSave,
+        Tool::Auto => Key::TipToolAuto,
+        Tool::Read => Key::TipToolRead,
+        Tool::Blank => Key::TipToolBlank,
+        Tool::Verify => Key::TipToolVerify,
+        Tool::Program => Key::TipToolProgram,
+        Tool::Erase => Key::TipToolErase,
+        Tool::Stop => Key::TipToolStop,
+        Tool::Sfdp => Key::TipToolSfdp,
+        Tool::BadBlock => Key::TipToolBadBlock,
+        Tool::More => Key::TipToolMore,
+    })
+}
+
+fn hover_tooltip_text(
+    state: &WorkbenchState,
+    _layout: &Layout,
+    target: HoverTarget,
+) -> Option<String> {
+    let lang = state.lang;
+    let platform = Platform::current();
+    let (title, shortcut, detail): (String, Option<String>, Option<Key>) = match target {
+        HoverTarget::Tool(tool) => {
+            let title = if tool == Tool::Stop && state.op.stopping {
+                tr(lang, Key::ToolStopping).to_string()
+            } else {
+                tr(lang, tool.label_key()).to_string()
+            };
+            let shortcut = if tool == Tool::Stop {
+                Some("Esc".to_string())
+            } else if tool == Tool::Save {
+                shortcuts::chord_for(Action::SaveBuffer, platform)
+            } else {
+                shortcuts::chord_for(tool.action(), platform)
+            };
+            (title, shortcut, tool_tip_key(tool))
+        }
+        HoverTarget::Tab(tab) => {
+            let label = match tab {
+                RegionTab::Main => tr(lang, Key::TabMain).to_string(),
+                RegionTab::Spare => tr(lang, Key::TabSpare).to_string(),
+                RegionTab::Security => {
+                    let number = state.security_current().map(|reg| reg.number).unwrap_or(1);
+                    format!("{} {}", tr(lang, Key::SecurityTitle), number)
+                }
+            };
+            (label, None, Some(Key::TipTab))
+        }
+        HoverTarget::SecurityTab(index) => {
+            let number = state
+                .security_regs
+                .get(index)
+                .map(|reg| reg.number)
+                .unwrap_or((index + 1) as u8);
+            (
+                format!("{} {}", tr(lang, Key::SecurityTitle), number),
+                None,
+                Some(Key::TipTab),
+            )
+        }
+        HoverTarget::RangeMode => (
+            match state.range_mode {
+                RangeMode::OffsetLength => tr(lang, Key::RangeModeOffset).to_string(),
+                RangeMode::StartEnd => tr(lang, Key::RangeModeStartEnd).to_string(),
+            },
+            None,
+            Some(Key::TipRangeMode),
+        ),
+        HoverTarget::RangeFill => (
+            tr(lang, Key::FillAll).to_string(),
+            None,
+            Some(Key::TipRangeFill),
+        ),
+        HoverTarget::RangeJump => (
+            tr(lang, Key::Jump).to_string(),
+            shortcuts::chord_for(Action::JumpTo, platform),
+            Some(Key::TipRangeJump),
+        ),
+        HoverTarget::RangeCopyReadToWrite => (
+            tr(lang, Key::CopyReadToWriteShort).to_string(),
+            shortcuts::chord_for(Action::CopyReadToWrite, platform),
+            Some(Key::TipRangeCopyToWrite),
+        ),
+        HoverTarget::LogLatest => (
+            tr(lang, Key::UiLatest).to_string(),
+            None,
+            Some(Key::LogLatestTip),
+        ),
+        HoverTarget::ResultsLatest => (
+            tr(lang, Key::UiLatest).to_string(),
+            None,
+            Some(Key::ResultsLatestTip),
+        ),
+        HoverTarget::FooterCancel => (
+            tr(lang, Key::CancelLabel).to_string(),
+            Some("Esc".to_string()),
+            Some(Key::TipFooterCancel),
+        ),
+        HoverTarget::NoticeClose => (
+            tr(lang, Key::CloseLabel).to_string(),
+            None,
+            Some(Key::TipNoticeClose),
+        ),
+        HoverTarget::OverlayClose => (tr(lang, Key::CloseLabel).to_string(), None, None),
+        HoverTarget::OverlayInfo => (
+            if state.confirm_details {
+                tr(lang, Key::ConfirmDetailsHide).to_string()
+            } else {
+                tr(lang, Key::ConfirmDetailsShow).to_string()
+            },
+            None,
+            None,
+        ),
+        _ => return None,
+    };
+    let mut lines = Vec::new();
+    match shortcut {
+        Some(chord) => lines.push(format!("{title}  [{chord}]")),
+        None => lines.push(title),
+    }
+    if let Some(key) = detail {
+        let text = tr(lang, key);
+        if !text.is_empty() {
+            lines.push(text.to_string());
+        }
+    }
+    Some(lines.join("\n"))
 }
 
 fn overlay_kind(overlay: &Overlay) -> OverlayKind {
@@ -1258,7 +1422,6 @@ fn sync_widgets(
     }
     w.list_candidates.set_rect(l.candidates_list)?;
     w.btn_chip_details.set_rect(l.chip_details)?;
-    w.btn_source_toggle.set_rect(l.source_toggle)?;
     w.check_verify.set_rect(l.opt_verify)?;
     w.check_diff.set_rect(l.opt_diff)?;
     w.check_skip.set_rect(l.opt_skip)?;
@@ -1308,7 +1471,6 @@ fn sync_widgets(
         xtw: !overlay_open && state.is_xtw5_interface(),
         auto_panel: !overlay_open && state.auto_panel_open,
         detection_candidates: !overlay_open && state.detection_candidate_labels().len() > 1,
-        source_toggle: !overlay_open && state.source_details_available(),
         security: !overlay_open
             && state.tab == RegionTab::Security
             && state.security_register_count() > 0,
@@ -1371,7 +1533,6 @@ fn sync_widgets(
             w.btn_start_auto,
         );
         set_visibility!(vis.detection_candidates, w.combo_detection_candidates);
-        set_visibility!(vis.source_toggle, w.btn_source_toggle);
         set_visibility!(
             vis.security,
             w.btn_sec_read,
@@ -1400,9 +1561,13 @@ fn sync_widgets(
         w.btn_detect.set_text(tr(lang, Key::DetectChip))?;
         w.edit_search.set_hint(tr(lang, Key::SearchHint))?;
         w.btn_find.set_text(tr(lang, Key::Find))?;
-        w.btn_detect_nor.set_text(tr(lang, Key::DetectNor))?;
-        w.btn_detect_nand.set_text(tr(lang, Key::DetectNand))?;
-        w.btn_detect_i2c.set_text(tr(lang, Key::ProbeI2c))?;
+        w.btn_detect_nor.set_text(tr(lang, Key::DetectNorButton))?;
+        w.btn_detect_nand
+            .set_text(tr(lang, Key::DetectNandButton))?;
+        w.btn_detect_i2c.set_text(tr(lang, Key::ProbeI2cButton))?;
+        w.btn_detect_nor.set_tooltip(tr(lang, Key::DetectNor))?;
+        w.btn_detect_nand.set_tooltip(tr(lang, Key::DetectNand))?;
+        w.btn_detect_i2c.set_tooltip(tr(lang, Key::ProbeI2c))?;
         w.btn_chip_details.set_text(tr(lang, Key::InfoLabel))?;
         w.check_verify.set_tooltip(tr(lang, Key::OptVerifyHint))?;
         w.check_diff.set_tooltip(tr(lang, Key::OptDiffHint))?;
@@ -1429,9 +1594,39 @@ fn sync_widgets(
         w.btn_pin.set_tooltip(tr(lang, Key::MiAlwaysOnTop))?;
         w.btn_chip_details
             .set_tooltip(tr(lang, Key::ChipDetailsTitle))?;
-        w.btn_source_toggle
-            .set_tooltip(tr(lang, Key::MiSourceDetails))?;
         w.btn_benchmark.set_tooltip(tr(lang, Key::BenchmarkTip))?;
+        w.btn_detect.set_tooltip(shortcuts::tooltip_with_shortcut(
+            tr(lang, Key::DetectChip),
+            Action::DetectChip,
+            Platform::current(),
+        ))?;
+        w.btn_connect.set_tooltip(shortcuts::tooltip_with_shortcut(
+            tr(lang, Key::Connect),
+            Action::Connect,
+            Platform::current(),
+        ))?;
+        w.btn_disconnect
+            .set_tooltip(shortcuts::tooltip_with_shortcut(
+                tr(lang, Key::Disconnect),
+                Action::Disconnect,
+                Platform::current(),
+            ))?;
+        w.btn_refresh.set_tooltip(shortcuts::tooltip_with_shortcut(
+            tr(lang, Key::Refresh),
+            Action::RefreshDevices,
+            Platform::current(),
+        ))?;
+        w.edit_search.set_tooltip(shortcuts::tooltip_with_shortcut(
+            tr(lang, Key::SearchHint),
+            Action::FocusSearch,
+            Platform::current(),
+        ))?;
+        w.edit_offset.set_tooltip(shortcuts::tooltip_with_shortcut(
+            tr(lang, Key::OffsetLabel),
+            Action::DefineBlock,
+            Platform::current(),
+        ))?;
+        w.edit_length.set_tooltip(tr(lang, Key::LengthLabel))?;
         w.btn_lang.set_tooltip(tr(
             lang,
             if lang == crate::i18n::Lang::Zh {
@@ -1443,22 +1638,13 @@ fn sync_widgets(
         cache.lang = Some(lang);
         cache.boost_tips = None;
     }
-    // Compact left-panel option checkboxes share one row, so they use shorter
-    // labels and a smaller native font there; full hints stay in tooltips.
-    let compact_options = l.compact;
+    // Every mode keeps the three operation options on one row; the full
+    // explanations stay in the checkbox tooltips.
+    let compact_options = true;
     if lang_changed || cache.options_compact != Some(compact_options) {
-        let (verify_key, diff_key, skip_key) = if compact_options {
-            (
-                Key::OptVerifyCompact,
-                Key::OptDiffCompact,
-                Key::OptSkipCompact,
-            )
-        } else {
-            (Key::OptVerify, Key::OptDiff, Key::OptSkip)
-        };
-        w.check_verify.set_text(tr(lang, verify_key))?;
-        w.check_diff.set_text(tr(lang, diff_key))?;
-        w.check_skip.set_text(tr(lang, skip_key))?;
+        w.check_verify.set_text(tr(lang, Key::OptVerifyCompact))?;
+        w.check_diff.set_text(tr(lang, Key::OptDiffCompact))?;
+        w.check_skip.set_text(tr(lang, Key::OptSkipCompact))?;
         platform::style_checkbox(&*w.check_verify, compact_options);
         platform::style_checkbox(&*w.check_diff, compact_options);
         platform::style_checkbox(&*w.check_skip, compact_options);
@@ -1470,12 +1656,6 @@ fn sync_widgets(
         tr(lang, Key::PinOff)
     };
     set_button_text(&mut w.btn_pin, pin_text)?;
-    let source_text = if state.source_details_open {
-        tr(lang, Key::SourceDetailsCollapse)
-    } else {
-        tr(lang, Key::SourceDetailsExpand)
-    };
-    set_button_text(&mut w.btn_source_toggle, source_text)?;
     let boost_tips = (lang.code(), state.xtw_channel_allows_boost());
     if cache.boost_tips != Some(boost_tips) {
         let allows = boost_tips.1;
@@ -1686,7 +1866,6 @@ fn sync_widgets(
         find: idle,
         list: idle,
         chip_details: state.action_enabled(Action::OpenChipDetails),
-        source_toggle: state.action_enabled(Action::ToggleSourceDetails),
         opt_verify: idle,
         opt_diff: idle,
         opt_skip: idle,
@@ -1735,7 +1914,6 @@ fn sync_widgets(
             .set_enabled(en.detection_candidates)?;
         w.list_candidates.set_enabled(en.list)?;
         w.btn_chip_details.set_enabled(en.chip_details)?;
-        w.btn_source_toggle.set_enabled(en.source_toggle)?;
         w.check_verify.set_enabled(en.opt_verify)?;
         w.check_diff.set_enabled(en.opt_diff)?;
         w.check_skip.set_enabled(en.opt_skip)?;
@@ -1826,7 +2004,6 @@ fn compute_menu_sig(state: &WorkbenchState, single_view: bool) -> u64 {
     mix(state.tab as u64);
     mix(state.always_on_top as u64);
     mix(state.auto_panel_open as u64);
-    mix(state.source_details_open as u64);
     mix(state.auto_steps.id_check as u64);
     mix(state.auto_steps.erase as u64);
     mix(state.auto_steps.blank as u64);
@@ -1920,6 +2097,16 @@ impl MainModel {
                 }
                 Ok(changed)
             }
+            Action::FocusSearch => {
+                platform::focus_and_select(&*self.w.edit_search);
+                Ok(true)
+            }
+            Action::DefineBlock => {
+                let changed = self.state.sync_range_from_selection();
+                platform::focus_and_select(&*self.w.edit_offset);
+                Ok(changed)
+            }
+            Action::RepeatWrite => Ok(self.state.repeat_write()),
             _ => Ok(self.state.apply_action(action)),
         }
     }
@@ -2499,9 +2686,6 @@ impl MainModel {
             }
             return false;
         }
-        if self.state.source_details_open && layout::point_in(layout.source_popup_rect(), p) {
-            return self.state.scroll_source_lines(top_delta);
-        }
         if layout::point_in(layout.right.bottom.log, p) {
             return self.state.scroll_log_lines(-top_delta);
         }
@@ -2533,6 +2717,10 @@ impl MainModel {
                 self.ctrl_down = true;
                 return Ok(false);
             }
+            KeyCode::Alt => {
+                self.alt_down = true;
+                return Ok(false);
+            }
             KeyCode::Super => {
                 self.super_down = true;
                 return Ok(false);
@@ -2541,37 +2729,43 @@ impl MainModel {
                 if self.state.overlay.is_open() {
                     return Ok(self.state.close_overlay());
                 }
+                if self.state.action_enabled(Action::Stop) {
+                    return self.handle_action(Action::Stop, sender).await;
+                }
                 self.state.cancel_pending_nibble();
                 return Ok(true);
             }
-            KeyCode::Enter => {
-                // Native dialogs default to their Close/Cancel action.
-                if self.state.overlay.is_open() {
-                    return Ok(self.state.close_overlay());
-                }
-                return Ok(false);
+            // Native dialogs default to their Close/Cancel action.
+            KeyCode::Enter if self.state.overlay.is_open() => {
+                return Ok(self.state.close_overlay());
             }
+            KeyCode::Enter => {}
             _ => {}
         }
         if self.state.overlay.is_open() {
             return Ok(false);
         }
-        // Clipboard/select-all shortcuts: Windows WinUI may only deliver the
-        // key-down for Ctrl combinations, while AppKit delivers Cmd as
-        // `Super` and suppresses `key_char`. Handle them here and ignore the
-        // paired character event so Qt does not paste twice.
-        let shortcut_modifier = self.ctrl_down || (cfg!(target_os = "macos") && self.super_down);
-        if shortcut_modifier {
-            let action = match key {
-                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'a') => Some(Action::SelectAll),
-                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'c') => Some(Action::Copy),
-                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'v') => Some(Action::Paste),
-                _ => None,
-            };
-            if let Some(action) = action {
+        // Native text controls keep their standard editing keys; global
+        // shortcuts only fire from the workbench/HEX canvas.
+        if platform::text_input_focused() {
+            return Ok(false);
+        }
+        let mods = Mods {
+            ctrl: self.ctrl_down,
+            shift: self.shift_down,
+            alt: self.alt_down,
+            super_: self.super_down,
+        };
+        if let Some(key_id) = shortcuts::classify_key(key)
+            && let Some(action) = shortcuts::resolve(Platform::current(), key_id, mods)
+        {
+            if matches!(key_id, KeyId::Char(_)) {
                 self.shortcut_char_consumed = true;
-                return self.handle_action(action, sender).await;
             }
+            if !self.state.action_enabled(action) {
+                return Ok(true);
+            }
+            return self.handle_action(action, sender).await;
         }
         let nav = match key {
             KeyCode::Left => Some(NavKey::Left),
@@ -2611,6 +2805,9 @@ impl MainModel {
         if self.shortcut_char_consumed {
             self.shortcut_char_consumed = false;
             return Ok(true);
+        }
+        if platform::text_input_focused() {
+            return Ok(false);
         }
         // AppKit suppresses key_char while Command is held; never let a
         // Command-letter fall through as a HEX digit.
@@ -2738,6 +2935,10 @@ impl MainModel {
             }
             if layout.fill_mode_at(p) {
                 self.state.fill_dialog_toggle_mode();
+                return Ok(true);
+            }
+            if layout.overlay_info_at(p) {
+                self.state.toggle_confirm_details();
                 return Ok(true);
             }
             if layout.overlay_primary_at(p) {
@@ -2945,6 +3146,9 @@ fn compute_hover(
             _ => {
                 if layout.fill_mode_at(p) {
                     return HoverTarget::FillMode;
+                }
+                if layout.overlay_info_at(p) {
+                    return HoverTarget::OverlayInfo;
                 }
                 if layout.overlay_primary_at(p) {
                     return HoverTarget::OverlayPrimary;

@@ -15,6 +15,8 @@
 #include <QPixmap>
 #include <QIcon>
 #include <QPushButton>
+#include <QPlainTextEdit>
+#include <QTextEdit>
 #include <QStyleFactory>
 #include <QStyleHints>
 #include <QGuiApplication>
@@ -47,8 +49,8 @@ extern "C" void omniprog_qt_apply_theme(bool dark) {
         return;
     g_dark = dark;
 
-    // Keep a single native Qt style (Fusion) so control shapes are identical
-    // across desktops; colours come from the palette below.
+    // Keep a single native Qt style (Fusion) so control shapes stay square and
+    // identical across desktops; colours mirror theme.rs for the active mode.
     if (auto *fusion = QStyleFactory::create("Fusion"))
         QApplication::setStyle(fusion);
 
@@ -58,68 +60,78 @@ extern "C" void omniprog_qt_apply_theme(bool dark) {
 
     QPalette p;
     if (dark) {
-        // Base tokens mirror theme.rs (dark palette).
-        p.setColor(QPalette::Window, rgb(32, 32, 32));
-        p.setColor(QPalette::WindowText, rgb(235, 235, 235));
-        p.setColor(QPalette::Base, rgb(27, 29, 33));
-        p.setColor(QPalette::AlternateBase, rgb(43, 43, 43));
-        p.setColor(QPalette::ToolTipBase, rgb(43, 46, 53));
-        p.setColor(QPalette::ToolTipText, rgb(235, 235, 235));
-        p.setColor(QPalette::Text, rgb(235, 235, 235));
-        p.setColor(QPalette::Button, rgb(56, 56, 56));
-        p.setColor(QPalette::ButtonText, rgb(235, 235, 235));
+        p.setColor(QPalette::Window, rgb(27, 29, 32));
+        p.setColor(QPalette::WindowText, rgb(230, 233, 236));
+        p.setColor(QPalette::Base, rgb(21, 23, 26));
+        p.setColor(QPalette::AlternateBase, rgb(35, 38, 42));
+        p.setColor(QPalette::ToolTipBase, rgb(44, 48, 53));
+        p.setColor(QPalette::ToolTipText, rgb(230, 233, 236));
+        p.setColor(QPalette::Text, rgb(230, 233, 236));
+        p.setColor(QPalette::Button, rgb(44, 48, 53));
+        p.setColor(QPalette::ButtonText, rgb(230, 233, 236));
         p.setColor(QPalette::BrightText, rgb(255, 255, 255));
-        p.setColor(QPalette::Link, rgb(122, 167, 255));
-        p.setColor(QPalette::LinkVisited, rgb(160, 150, 255));
-        p.setColor(QPalette::Highlight, rgb(53, 95, 141));
+        p.setColor(QPalette::Link, rgb(95, 168, 232));
+        p.setColor(QPalette::LinkVisited, rgb(134, 193, 242));
+        p.setColor(QPalette::Highlight, rgb(36, 64, 96));
         p.setColor(QPalette::HighlightedText, rgb(255, 255, 255));
-        p.setColor(QPalette::PlaceholderText, rgb(122, 128, 138));
-        p.setColor(QPalette::Light, rgb(78, 82, 92));
-        p.setColor(QPalette::Midlight, rgb(62, 66, 74));
-        p.setColor(QPalette::Mid, rgb(58, 61, 68));
-        p.setColor(QPalette::Dark, rgb(43, 46, 53));
-        p.setColor(QPalette::Shadow, rgb(18, 19, 22));
+        p.setColor(QPalette::PlaceholderText, rgb(102, 112, 123));
+        p.setColor(QPalette::Light, rgb(76, 83, 92));
+        p.setColor(QPalette::Midlight, rgb(58, 63, 69));
+        p.setColor(QPalette::Mid, rgb(44, 48, 53));
+        p.setColor(QPalette::Dark, rgb(35, 38, 42));
+        p.setColor(QPalette::Shadow, rgb(15, 16, 18));
 
-        p.setColor(QPalette::Disabled, QPalette::WindowText, rgb(118, 122, 132));
-        p.setColor(QPalette::Disabled, QPalette::Text, rgb(118, 122, 132));
-        p.setColor(QPalette::Disabled, QPalette::ButtonText, rgb(118, 122, 132));
-        p.setColor(QPalette::Disabled, QPalette::Base, rgb(32, 34, 38));
-        p.setColor(QPalette::Disabled, QPalette::Button, rgb(43, 45, 50));
-        p.setColor(QPalette::Disabled, QPalette::Highlight, rgb(70, 76, 86));
-        p.setColor(QPalette::Disabled, QPalette::HighlightedText, rgb(150, 154, 162));
+        p.setColor(QPalette::Disabled, QPalette::WindowText, rgb(102, 112, 123));
+        p.setColor(QPalette::Disabled, QPalette::Text, rgb(102, 112, 123));
+        p.setColor(QPalette::Disabled, QPalette::ButtonText, rgb(102, 112, 123));
+        p.setColor(QPalette::Disabled, QPalette::Base, rgb(27, 30, 34));
+        p.setColor(QPalette::Disabled, QPalette::Button, rgb(35, 38, 42));
+        p.setColor(QPalette::Disabled, QPalette::Highlight, rgb(58, 63, 69));
+        p.setColor(QPalette::Disabled, QPalette::HighlightedText, rgb(138, 146, 156));
     } else {
-        // Base tokens mirror theme.rs (light palette).
-        p.setColor(QPalette::Window, rgb(243, 244, 246));
-        p.setColor(QPalette::WindowText, rgb(20, 20, 20));
+        p.setColor(QPalette::Window, rgb(241, 242, 244));
+        p.setColor(QPalette::WindowText, rgb(27, 29, 32));
         p.setColor(QPalette::Base, rgb(255, 255, 255));
-        p.setColor(QPalette::AlternateBase, rgb(237, 241, 247));
+        p.setColor(QPalette::AlternateBase, rgb(232, 234, 238));
         p.setColor(QPalette::ToolTipBase, rgb(255, 255, 255));
-        p.setColor(QPalette::ToolTipText, rgb(20, 20, 20));
-        p.setColor(QPalette::Text, rgb(20, 20, 20));
-        p.setColor(QPalette::Button, rgb(237, 241, 247));
-        p.setColor(QPalette::ButtonText, rgb(20, 20, 20));
+        p.setColor(QPalette::ToolTipText, rgb(27, 29, 32));
+        p.setColor(QPalette::Text, rgb(27, 29, 32));
+        p.setColor(QPalette::Button, rgb(232, 234, 238));
+        p.setColor(QPalette::ButtonText, rgb(27, 29, 32));
         p.setColor(QPalette::BrightText, rgb(255, 255, 255));
-        p.setColor(QPalette::Link, rgb(0, 51, 170));
-        p.setColor(QPalette::LinkVisited, rgb(80, 40, 130));
-        p.setColor(QPalette::Highlight, rgb(0, 103, 192));
-        p.setColor(QPalette::HighlightedText, rgb(255, 255, 255));
-        p.setColor(QPalette::PlaceholderText, rgb(130, 134, 142));
+        p.setColor(QPalette::Link, rgb(31, 111, 178));
+        p.setColor(QPalette::LinkVisited, rgb(68, 75, 84));
+        p.setColor(QPalette::Highlight, rgb(207, 226, 245));
+        p.setColor(QPalette::HighlightedText, rgb(21, 26, 32));
+        p.setColor(QPalette::PlaceholderText, rgb(139, 147, 157));
         p.setColor(QPalette::Light, rgb(255, 255, 255));
-        p.setColor(QPalette::Midlight, rgb(245, 247, 250));
-        p.setColor(QPalette::Mid, rgb(222, 226, 232));
-        p.setColor(QPalette::Dark, rgb(170, 174, 182));
-        p.setColor(QPalette::Shadow, rgb(120, 124, 132));
+        p.setColor(QPalette::Midlight, rgb(246, 247, 249));
+        p.setColor(QPalette::Mid, rgb(207, 211, 217));
+        p.setColor(QPalette::Dark, rgb(174, 181, 191));
+        p.setColor(QPalette::Shadow, rgb(120, 126, 134));
 
-        p.setColor(QPalette::Disabled, QPalette::WindowText, rgb(130, 134, 142));
-        p.setColor(QPalette::Disabled, QPalette::Text, rgb(130, 134, 142));
-        p.setColor(QPalette::Disabled, QPalette::ButtonText, rgb(130, 134, 142));
-        p.setColor(QPalette::Disabled, QPalette::Base, rgb(243, 244, 246));
-        p.setColor(QPalette::Disabled, QPalette::Button, rgb(230, 233, 238));
-        p.setColor(QPalette::Disabled, QPalette::Highlight, rgb(190, 194, 202));
-        p.setColor(QPalette::Disabled, QPalette::HighlightedText, rgb(255, 255, 255));
+        p.setColor(QPalette::Disabled, QPalette::WindowText, rgb(139, 147, 157));
+        p.setColor(QPalette::Disabled, QPalette::Text, rgb(139, 147, 157));
+        p.setColor(QPalette::Disabled, QPalette::ButtonText, rgb(139, 147, 157));
+        p.setColor(QPalette::Disabled, QPalette::Base, rgb(246, 247, 249));
+        p.setColor(QPalette::Disabled, QPalette::Button, rgb(236, 238, 241));
+        p.setColor(QPalette::Disabled, QPalette::Highlight, rgb(210, 214, 220));
+        p.setColor(QPalette::Disabled, QPalette::HighlightedText, rgb(120, 127, 136));
     }
 
     QApplication::setPalette(p);
+    // QToolTip does not always inherit the Fusion palette (especially on X11
+    // desktops that force a system tooltip style), so keep it in the same
+    // square, theme-matched surface as the workbench.
+    if (dark) {
+        qApp->setStyleSheet(
+            "QToolTip { background-color: #2c3035; color: #e6e9ec;"
+            " border: 1px solid #4c535c; border-radius: 2px; padding: 4px 6px; }");
+    } else {
+        qApp->setStyleSheet(
+            "QToolTip { background-color: #ffffff; color: #1b1d20;"
+            " border: 1px solid #aeb5bf; border-radius: 2px; padding: 4px 6px; }");
+    }
 }
 
 extern "C" void omniprog_qt_set_min_size(void *window, int width, int height) {
@@ -190,131 +202,112 @@ extern "C" void omniprog_qt_style_checkbox(void *widget, bool compact) {
 
 extern "C" void omniprog_qt_style_button(void *widget, int kind) {
     auto *button = static_cast<QPushButton *>(widget);
-    if (!button)
+    if (!button || kind <= 0)
         return;
 
+    // 1 primary (accent), 2 neutral, 3 subdued, 4 danger outline.
+    // All kinds share the same square geometry and compact padding.
+    const char *style = nullptr;
     if (g_dark) {
         switch (kind) {
-        case 1: // accent (Connect)
-            button->setStyleSheet(
-                "QPushButton {"
-                " background-color: #8fc1e8; color: #0d1b26;"
-                " border: 1px solid #6fa9d6; border-radius: 5px;"
-                " padding: 2px 10px; font-weight: 600; }"
-                "QPushButton:hover { background-color: #a5d0f0; }"
-                "QPushButton:pressed { background-color: #78acd6; }"
-                "QPushButton:disabled { background-color: #34414d; color: #7f8b98;"
-                " border-color: #3e4a56; }");
+        case 1:
+            style = "QPushButton { background-color: #5fa8e8; color: #0d1822;"
+                    " border: 1px solid #4b93d0; border-radius: 2px;"
+                    " padding: 1px 9px; font-weight: 600; }"
+                    "QPushButton:hover { background-color: #78b6ee; }"
+                    "QPushButton:pressed { background-color: #4a95d8; }"
+                    "QPushButton:disabled { background-color: #2c3035; color: #66707b;"
+                    " border-color: #3a3f45; }";
             break;
-        case 2: // danger outline (Disconnect)
-            button->setStyleSheet(
-                "QPushButton {"
-                " background-color: #2b2b2b; color: #ff8a7a;"
-                " border: 1px solid #7a4038; border-radius: 5px;"
-                " padding: 2px 10px; }"
-                "QPushButton:hover { background-color: #3a2422; border-color: #c42b1c; }"
-                "QPushButton:pressed { background-color: #4a2824; }"
-                "QPushButton:disabled { background-color: #2b2b2b; color: #7a5a55;"
-                " border-color: #4a3a37; }");
+        case 2:
+            style = "QPushButton { background-color: #2c3035; color: #e6e9ec;"
+                    " border: 1px solid #4c535c; border-radius: 2px; padding: 1px 9px; }"
+                    "QPushButton:hover { background-color: #3a4047; border-color: #5b636d; }"
+                    "QPushButton:pressed { background-color: #23262a; }"
+                    "QPushButton:disabled { background-color: #202327; color: #66707b;"
+                    " border-color: #30353b; }";
             break;
-        case 3: // subtle neutral (Auto Connect / Advanced / language)
-            button->setStyleSheet(
-                "QPushButton {"
-                " background-color: #383838; color: #ebebeb;"
-                " border: 1px solid #4a4e57; border-radius: 5px;"
-                " padding: 2px 10px; }"
-                "QPushButton:hover { background-color: #44464b; border-color: #5a5f6a; }"
-                "QPushButton:pressed { background-color: #2f3136; }"
-                "QPushButton:disabled { background-color: #2f3136; color: #767a84;"
-                " border-color: #3a3d44; }");
+        case 3:
+            style = "QPushButton { background-color: #23262a; color: #b9c0c8;"
+                    " border: 1px solid #3a3f45; border-radius: 2px; padding: 1px 9px; }"
+                    "QPushButton:hover { background-color: #2c3035; border-color: #4c535c;"
+                    " color: #e6e9ec; }"
+                    "QPushButton:pressed { background-color: #1b1d20; }"
+                    "QPushButton:disabled { background-color: #23262a; color: #66707b;"
+                    " border-color: #30353b; }";
             break;
-        case 4: // green (Auto Connect)
-            button->setStyleSheet(
-                "QPushButton {"
-                " background-color: #188438; color: #ffffff;"
-                " border: 1px solid #1b9040; border-radius: 5px;"
-                " padding: 2px 10px; font-weight: 600; }"
-                "QPushButton:hover { background-color: #209642; }"
-                "QPushButton:pressed { background-color: #106e2c; }"
-                "QPushButton:disabled { background-color: #344c3a; color: #aac4b0;"
-                " border-color: #3f5a46; }");
-            break;
-        case 5: // amber outline (Detect Chip)
-            button->setStyleSheet(
-                "QPushButton {"
-                " background-color: #332f23; color: #ffbe66;"
-                " border: 1px solid #8a6a2c; border-radius: 5px;"
-                " padding: 2px 10px; font-weight: 600; }"
-                "QPushButton:hover { background-color: #403a27; border-color: #ffbe66; }"
-                "QPushButton:pressed { background-color: #2a271d; }"
-                "QPushButton:disabled { background-color: #2f2c25; color: #8a7a5c;"
-                " border-color: #4a4130; }");
+        case 4:
+            style = "QPushButton { background-color: #2c3035; color: #ff8276;"
+                    " border: 1px solid #6e4a44; border-radius: 2px; padding: 1px 9px; }"
+                    "QPushButton:hover { background-color: #3c2a28; border-color: #ff8276; }"
+                    "QPushButton:pressed { background-color: #4a2824; }"
+                    "QPushButton:disabled { background-color: #23262a; color: #8e6864;"
+                    " border-color: #3a3332; }";
             break;
         default:
             break;
         }
-        return;
+    } else {
+        switch (kind) {
+        case 1:
+            style = "QPushButton { background-color: #1f6fb2; color: #ffffff;"
+                    " border: 1px solid #195d96; border-radius: 2px;"
+                    " padding: 1px 9px; font-weight: 600; }"
+                    "QPushButton:hover { background-color: #2a7ec4; }"
+                    "QPushButton:pressed { background-color: #185b93; }"
+                    "QPushButton:disabled { background-color: #e8eaee; color: #8b939d;"
+                    " border-color: #cfd3d9; }";
+            break;
+        case 2:
+            style = "QPushButton { background-color: #e8eaee; color: #1b1d20;"
+                    " border: 1px solid #aeb5bf; border-radius: 2px; padding: 1px 9px; }"
+                    "QPushButton:hover { background-color: #dde1e7; border-color: #98a1ad; }"
+                    "QPushButton:pressed { background-color: #d2d7de; }"
+                    "QPushButton:disabled { background-color: #f2f3f5; color: #8b939d;"
+                    " border-color: #d8dce2; }";
+            break;
+        case 3:
+            style = "QPushButton { background-color: #ffffff; color: #444b54;"
+                    " border: 1px solid #cfd3d9; border-radius: 2px; padding: 1px 9px; }"
+                    "QPushButton:hover { background-color: #e8eaee; border-color: #aeb5bf;"
+                    " color: #1b1d20; }"
+                    "QPushButton:pressed { background-color: #dde1e7; }"
+                    "QPushButton:disabled { background-color: #f5f6f7; color: #8b939d;"
+                    " border-color: #dfe2e7; }";
+            break;
+        case 4:
+            style = "QPushButton { background-color: #ffffff; color: #aa241c;"
+                    " border: 1px solid #be827c; border-radius: 2px; padding: 1px 9px; }"
+                    "QPushButton:hover { background-color: #f0dedc; border-color: #b3261e; }"
+                    "QPushButton:pressed { background-color: #e8c8c4; }"
+                    "QPushButton:disabled { background-color: #f5f6f7; color: #966e6a;"
+                    " border-color: #dfd0ce; }";
+            break;
+        default:
+            break;
+        }
     }
+    if (style)
+        button->setStyleSheet(style);
+}
 
-    switch (kind) {
-    case 1: // accent (Connect)
-        button->setStyleSheet(
-            "QPushButton {"
-            " background-color: #0067c0; color: #ffffff;"
-            " border: 1px solid #005aa8; border-radius: 5px;"
-            " padding: 2px 10px; font-weight: 600; }"
-            "QPushButton:hover { background-color: #1578d3; }"
-            "QPushButton:pressed { background-color: #005499; }"
-            "QPushButton:disabled { background-color: #cbd6e2; color: #6d7b8c;"
-            " border-color: #b8c4d2; }");
-        break;
-    case 2: // danger outline (Disconnect)
-        button->setStyleSheet(
-            "QPushButton {"
-            " background-color: #faf2f1; color: #a02216;"
-            " border: 1px solid #ce9a94; border-radius: 5px;"
-            " padding: 2px 10px; }"
-            "QPushButton:hover { background-color: #f5d8d4; border-color: #c42b1c; }"
-            "QPushButton:pressed { background-color: #efc4bf; }"
-            "QPushButton:disabled { background-color: #f0f0f0; color: #96807c;"
-            " border-color: #d8c8c5; }");
-        break;
-    case 3: // subtle neutral (Auto Connect / Advanced / language)
-        button->setStyleSheet(
-            "QPushButton {"
-            " background-color: #edf1f7; color: #141414;"
-            " border: 1px solid #b6bac3; border-radius: 5px;"
-            " padding: 2px 10px; }"
-            "QPushButton:hover { background-color: #e2e8f1; border-color: #9da3ae; }"
-            "QPushButton:pressed { background-color: #d5dce7; }"
-            "QPushButton:disabled { background-color: #edf0f4; color: #82868e;"
-            " border-color: #d0d4db; }");
-        break;
-    case 4: // green (Auto Connect)
-        button->setStyleSheet(
-            "QPushButton {"
-            " background-color: #107c10; color: #ffffff;"
-            " border: 1px solid #0c6c0c; border-radius: 5px;"
-            " padding: 2px 10px; font-weight: 600; }"
-            "QPushButton:hover { background-color: #188c18; }"
-            "QPushButton:pressed { background-color: #0c680c; }"
-            "QPushButton:disabled { background-color: #cce4cc; color: #446e44;"
-            " border-color: #b4d4b4; }");
-        break;
-    case 5: // amber outline (Detect Chip)
-        button->setStyleSheet(
-            "QPushButton {"
-            " background-color: #fff4de; color: #9c4e00;"
-            " border: 1px solid #deb878; border-radius: 5px;"
-            " padding: 2px 10px; font-weight: 600; }"
-            "QPushButton:hover { background-color: #ffe9c4; border-color: #9c4e00; }"
-            "QPushButton:pressed { background-color: #f7ddb0; }"
-            "QPushButton:disabled { background-color: #f5f1e8; color: #a08a68;"
-            " border-color: #e0d3bd; }");
-        break;
-    default:
-        break;
-    }
+extern "C" void omniprog_qt_focus_and_select(void *widget) {
+    auto *w = static_cast<QWidget *>(widget);
+    if (!w)
+        return;
+    w->setFocus(Qt::ShortcutFocusReason);
+    if (auto *edit = qobject_cast<QLineEdit *>(w))
+        edit->selectAll();
+}
+
+extern "C" bool omniprog_qt_text_input_focused() {
+    if (!QApplication::instance())
+        return false;
+    QWidget *w = QApplication::focusWidget();
+    if (!w)
+        return false;
+    return qobject_cast<QLineEdit *>(w) || qobject_cast<QTextEdit *>(w) ||
+           qobject_cast<QPlainTextEdit *>(w) || w->inherits("QAbstractSpinBox");
 }
 
 namespace {

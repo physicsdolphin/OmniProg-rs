@@ -1249,7 +1249,6 @@ impl WorkbenchState {
             }
             self.tab = RegionTab::Main;
             self.has_backup = false;
-            self.source_details_open = false;
             self.jump_target = None;
             self.init_security_registers();
             let chip_size = self.selected_chip_info().map(|chip| chip.size_bytes);
@@ -1491,6 +1490,7 @@ impl WorkbenchState {
         intent.view.skip_blank = preview.skip_blank;
         if intent.open_confirm {
             self.overlay_scroll = 0;
+            self.confirm_details = false;
             self.overlay = Overlay::Confirm(intent.view);
         } else {
             let line_count = intent.view.lines(self.lang).len();

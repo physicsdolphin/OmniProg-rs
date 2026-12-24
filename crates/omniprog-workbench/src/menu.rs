@@ -12,6 +12,7 @@ use winio::prelude::*;
 
 use crate::i18n::{Key, Lang, tr};
 use crate::model::{Action, WorkbenchState};
+use crate::shortcuts::{self, Platform};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuEvent {
@@ -28,6 +29,10 @@ pub enum MenuMsg {
 struct Spec {
     top: Key,
     entries: &'static [SpecEntry],
+}
+
+fn menu_text(lang: Lang, key: Key, action: Action) -> String {
+    shortcuts::menu_label(tr(lang, key), action, Platform::current())
 }
 
 #[derive(Clone, Copy)]
@@ -67,6 +72,7 @@ const MENU_SPECS: &[Spec] = &[
             SpecEntry::Sep,
             SpecEntry::Item(Key::MiSelectAll, Action::SelectAll),
             SpecEntry::Item(Key::MiJumpTo, Action::JumpTo),
+            SpecEntry::Item(Key::MiDefineBlock, Action::DefineBlock),
         ],
     },
     Spec {
@@ -104,6 +110,7 @@ const MENU_SPECS: &[Spec] = &[
             SpecEntry::Item(Key::MiAutoProgram, Action::AutoProgram),
             SpecEntry::Item(Key::MiStartAuto, Action::StartAuto),
             SpecEntry::Item(Key::MiProgram, Action::Program),
+            SpecEntry::Item(Key::MiRepeatWrite, Action::RepeatWrite),
             SpecEntry::Item(Key::MiErase, Action::Erase),
             SpecEntry::Sep,
             SpecEntry::Item(Key::MiPreviewPlan, Action::PreviewPlan),
@@ -135,7 +142,6 @@ const MENU_SPECS: &[Spec] = &[
             SpecEntry::Check(Key::MiSyncScroll, Action::ToggleSyncScroll),
             SpecEntry::Check(Key::MiAlwaysOnTop, Action::ToggleAlwaysOnTop),
             SpecEntry::Check(Key::MiAutoPanel, Action::ToggleAutoPanel),
-            SpecEntry::Check(Key::MiSourceDetails, Action::ToggleSourceDetails),
             SpecEntry::Sep,
             SpecEntry::Item(Key::MiChipDetails, Action::OpenChipDetails),
         ],
@@ -187,13 +193,13 @@ impl AppMenu {
                 match entry {
                     EntryKind::Item { key, action, child } => {
                         if lang_changed {
-                            child.set_text(tr(lang, *key))?;
+                            child.set_text(menu_text(lang, *key, *action))?;
                         }
                         child.set_enabled(state.action_enabled(*action))?;
                     }
                     EntryKind::Check { key, action, child } => {
                         if lang_changed {
-                            child.set_text(tr(lang, *key))?;
+                            child.set_text(menu_text(lang, *key, *action))?;
                         }
                         child.set_enabled(state.action_enabled(*action))?;
                         let checked = match action {
@@ -201,7 +207,6 @@ impl AppMenu {
                             Action::ToggleSyncScroll => state.hex.sync_scroll,
                             Action::ToggleAlwaysOnTop => state.always_on_top,
                             Action::ToggleAutoPanel => state.auto_panel_open,
-                            Action::ToggleSourceDetails => state.source_details_open,
                             _ => false,
                         };
                         child.set_checked(checked)?;
@@ -238,7 +243,7 @@ impl Component for AppMenu {
                     }
                     SpecEntry::Item(key, action) => {
                         let mut child = Child::<MenuItem>::init(&top).await?;
-                        child.set_text(tr(lang, *key))?;
+                        child.set_text(menu_text(lang, *key, *action))?;
                         entries.push(EntryKind::Item {
                             key: *key,
                             action: *action,
@@ -247,7 +252,7 @@ impl Component for AppMenu {
                     }
                     SpecEntry::Check(key, action) => {
                         let mut child = Child::<CheckMenuItem>::init(&top).await?;
-                        child.set_text(tr(lang, *key))?;
+                        child.set_text(menu_text(lang, *key, *action))?;
                         entries.push(EntryKind::Check {
                             key: *key,
                             action: *action,
@@ -386,7 +391,8 @@ mod tests {
             Action::ToggleSingleView,
             Action::ToggleAlwaysOnTop,
             Action::ToggleAutoPanel,
-            Action::ToggleSourceDetails,
+            Action::DefineBlock,
+            Action::RepeatWrite,
             Action::OpenChipDetails,
         ] {
             assert!(all.contains(&need), "menu missing {need:?}");

@@ -39,6 +39,7 @@ pub enum HoverTarget {
     OverlayMore(Action),
     OverlayPrimary,
     OverlayCancel,
+    OverlayInfo,
     OverlayClose,
     FillMode,
 }
@@ -276,8 +277,8 @@ fn wrap_text(ctx: &DrawingContext, font: &Font, text: &str, max_w: f64) -> Vec<S
 }
 
 fn panel(ctx: &mut DrawingContext, r: Rect, p: &Palette) -> winio::Result<()> {
-    ctx.fill_round_rect(brush(p.panel), r, Size::new(8.0, 8.0))?;
-    ctx.draw_round_rect(pen(p.border, 1.0), shrink(r, 0.5, 0.5), Size::new(8.0, 8.0))
+    ctx.fill_rect(brush(p.panel), r)?;
+    ctx.draw_rect(pen(p.border, 1.0), shrink(r, 0.5, 0.5))
 }
 
 fn draw_button(
@@ -289,7 +290,7 @@ fn draw_button(
     fg: Rgba,
     font: Font,
 ) -> winio::Result<()> {
-    let radius = 6.0;
+    let radius = 2.0;
     ctx.fill_round_rect(brush(bg), r, Size::new(radius, radius))?;
     ctx.draw_round_rect(
         pen(border, 1.0),
@@ -308,7 +309,7 @@ fn draw_pill(
     fg: Rgba,
     font: Font,
 ) -> winio::Result<()> {
-    let radius = r.height() / 2.0;
+    let radius = 2.0_f64.min(r.height() / 2.0).min(r.width() / 2.0);
     ctx.fill_round_rect(brush(bg), r, Size::new(radius, radius))?;
     ctx.draw_round_rect(
         pen(border, 0.8),
@@ -378,9 +379,6 @@ pub fn paint(
     paint_log(ctx, state, layout, p, ps)?;
     paint_results(ctx, state, layout, p, ps)?;
     paint_footer(ctx, state, layout, p, ps)?;
-    if state.source_details_open && state.source_details_available() && !layout.overlay_open() {
-        paint_source_popup(ctx, state, layout, p)?;
-    }
     if layout.overlay_open() {
         paint_overlay(ctx, size, state, layout, p, ps)?;
     }
@@ -540,8 +538,8 @@ fn paint_notice(
     } else {
         (p.amber_soft_bg, p.amber_border, p.amber_text)
     };
-    ctx.fill_round_rect(brush(bg), r, Size::new(6.0, 6.0))?;
-    ctx.draw_round_rect(pen(border, 1.0), shrink(r, 0.5, 0.5), Size::new(6.0, 6.0))?;
+    ctx.fill_rect(brush(bg), r)?;
+    ctx.draw_rect(pen(border, 1.0), shrink(r, 0.5, 0.5))?;
 
     // Banner icon: filled circle with "!".
     let icon = rect(r.x() + 10.0, r.y() + (r.height() - 16.0) / 2.0, 16.0, 16.0);
@@ -569,7 +567,7 @@ fn paint_notice(
         0.5,
     )?;
     if ps.hover == HoverTarget::NoticeClose {
-        ctx.fill_round_rect(brush(border), close, Size::new(5.0, 5.0))?;
+        ctx.fill_rect(brush(border), close)?;
     }
     let (xfont, xfit) = fit_text(
         ctx,
@@ -607,36 +605,27 @@ fn tool_colors(
     stopping: bool,
     p: &Palette,
 ) -> (Rgba, Rgba, Rgba) {
-    let white = Rgba::rgb(255, 255, 255);
     match tool {
         Tool::Auto => {
             if !enabled {
-                (
-                    p.green_disabled_bg,
-                    p.green_disabled_bg,
-                    p.green_disabled_fg,
-                )
+                (blend(p.panel, p.panel_alt, 0.35), p.border, p.dim)
             } else if pressed {
-                (p.green_pressed, p.green_pressed, white)
+                (darken(p.accent, 0.14), p.accent, p.accent_fg)
             } else if hovered {
-                (p.green_hover, p.green_hover, white)
+                (lighten(p.accent, 0.12), p.accent, p.accent_fg)
             } else {
-                (p.green, p.green, white)
+                (p.accent, p.accent, p.accent_fg)
             }
         }
         Tool::Erase => {
             if !enabled {
-                (
-                    blend(p.panel, p.erase_bg, 0.55),
-                    blend(p.border, p.erase_border, 0.45),
-                    p.red_disabled_fg,
-                )
+                (blend(p.panel, p.panel_alt, 0.35), p.border, p.dim)
             } else if pressed {
-                (darken(p.erase_hover, 0.18), p.erase_border, p.red_text)
+                (darken(p.erase_hover, 0.12), p.erase_border, p.red_text)
             } else if hovered {
                 (p.erase_hover, p.erase_border, p.red_text)
             } else {
-                (p.erase_bg, p.erase_border, p.red_text)
+                (p.panel_alt, p.border_strong, p.ink)
             }
         }
         Tool::Stop => {
@@ -650,17 +639,7 @@ fn tool_colors(
                 (p.stop_bg, p.stop_border, p.stop_fg)
             }
         }
-        _ => {
-            if !enabled {
-                (blend(p.panel, p.panel_alt, 0.35), p.border, p.dim)
-            } else if pressed {
-                (p.hex_header_bg, p.border_strong, p.ink)
-            } else if hovered {
-                (p.border_strong, p.border_strong, p.ink)
-            } else {
-                (p.panel_alt, p.border_strong, p.ink)
-            }
-        }
+        _ => neutral_button_colors(hovered, pressed, enabled, p),
     }
 }
 
@@ -686,7 +665,7 @@ fn paint_toolbar(
             Tool::Stop if stopping => tr(lang, Key::ToolStopping),
             t => tr(lang, t.label_key()),
         };
-        let radius = 6.0;
+        let radius = 2.0;
         ctx.fill_round_rect(brush(bg), *r, Size::new(radius, radius))?;
         ctx.draw_round_rect(
             pen(border, 1.0),
@@ -694,24 +673,24 @@ fn paint_toolbar(
             Size::new(radius, radius),
         )?;
 
-        // Icon on the left (14 px), label after a 5 px gap, 6-7 px padding.
-        let icon_cx = r.x() + 6.0 + 7.0;
+        // Icon on the left (14 px), label after a 5 px gap, compact padding.
+        let icon_cx = r.x() + 5.0 + 7.0;
         let icon_cy = r.y() + r.height() / 2.0;
         let icon_color = fg;
         draw_tool_icon(ctx, *tool, icon_cx, icon_cy, icon_color)?;
 
         let label_rect = rect(
-            r.x() + 6.0 + 14.0 + 5.0,
+            r.x() + 5.0 + 14.0 + 4.0,
             r.y(),
-            r.width() - 25.0,
+            r.width() - 23.0,
             r.height(),
         );
         let (font, fitted) = fit_text(
             ctx,
             ui_font_family(),
             true,
-            12.2,
-            9.8,
+            11.4,
+            9.2,
             label,
             label_rect.width(),
         );
@@ -962,8 +941,8 @@ fn paint_left(
     put_in(
         ctx,
         tr(lang, Key::ChipModel),
-        rect(cp.x() + 10.0, cp.y() + 5.0, cp.width() - 20.0, 18.0),
-        ui(13.0, true),
+        rect(cp.x() + 8.0, cp.y() + 4.0, cp.width() - 16.0, 18.0),
+        ui(12.5, true),
         p.ink,
         0.0,
         0.5,
@@ -1016,12 +995,8 @@ fn paint_left(
     if let Some(dr) = l.detection_summary
         && let Some(det) = &state.detection
     {
-        ctx.fill_round_rect(brush(p.panel_alt), dr, Size::new(5.0, 5.0))?;
-        ctx.draw_round_rect(
-            pen(p.border_strong, 1.0),
-            shrink(dr, 0.5, 0.5),
-            Size::new(5.0, 5.0),
-        )?;
+        ctx.fill_rect(brush(p.panel_alt), dr)?;
+        ctx.draw_rect(pen(p.border_strong, 1.0), shrink(dr, 0.5, 0.5))?;
         let dot = match det.outcome {
             crate::i18n::DetectionOutcomeKind::Unique => p.green,
             crate::i18n::DetectionOutcomeKind::Multiple => p.amber,
@@ -1049,9 +1024,9 @@ fn paint_left(
     panel(ctx, l.options_panel, p)?;
     let op = l.options_panel;
     let (title_pad, title_y, title_h, title_size) = if l.compact {
-        (8.0, op.y() + 4.0, 14.0, 11.0)
+        (8.0, op.y() + 3.0, 16.0, 11.5)
     } else {
-        (10.0, op.y() + 6.0, 18.0, 13.0)
+        (8.0, op.y() + 4.0, 18.0, 12.0)
     };
     let title_right = (l.benchmark.x() - 6.0).max(op.x() + title_pad + 40.0);
     put_fit(
@@ -1071,33 +1046,6 @@ fn paint_left(
         0.0,
         0.5,
     )?;
-    if !l.compact {
-        let hints = [
-            (l.opt_verify, Key::OptVerifyHint),
-            (l.opt_diff, Key::OptDiffHint),
-            (l.opt_skip, Key::OptSkipHint),
-        ];
-        for (cb, key) in hints {
-            let hr = rect(
-                op.x() + 10.0,
-                cb.y() + cb.height() + 1.0,
-                op.width() - 20.0,
-                15.0,
-            );
-            put_fit(
-                ctx,
-                tr(lang, key),
-                hr,
-                ui_font_family(),
-                false,
-                10.8,
-                9.2,
-                p.muted,
-                0.0,
-                0.5,
-            )?;
-        }
-    }
     Ok(())
 }
 
@@ -1111,11 +1059,11 @@ fn paint_info_panel(
     let compact = left.compact;
     let r = left.info_panel;
     panel(ctx, r, p)?;
-    let pad = 10.0;
+    let pad = if compact { 8.0 } else { 10.0 };
     let inner_x = r.x() + pad;
     let inner_w = r.width() - 2.0 * pad;
-    let title_y = if compact { r.y() + 2.0 } else { r.y() + 7.0 };
-    let title_h = if compact { 14.0 } else { 18.0 };
+    let title_y = if compact { r.y() + 2.0 } else { r.y() + 4.0 };
+    let title_h = if compact { 15.0 } else { 18.0 };
     let right_limit = (left.chip_details.x() - 6.0).max(inner_x + 40.0);
     put_fit(
         ctx,
@@ -1123,21 +1071,21 @@ fn paint_info_panel(
         rect(inner_x, title_y, (right_limit - inner_x).max(24.0), title_h),
         ui_font_family(),
         true,
-        if compact { 11.0 } else { 13.0 },
+        if compact { 11.0 } else { 12.0 },
         9.0,
         if compact { p.muted } else { p.ink },
         0.0,
         0.5,
     )?;
 
-    // Source + mismatch pills, right-aligned on the title row.
-    let pill_h = if compact { 14.0 } else { 16.0 };
-    let pill_font = ui(if compact { 9.2 } else { 9.8 }, true);
+    // Source + mismatch badges, right-aligned on the title row.
+    let pill_h = if compact { 13.0 } else { 15.0 };
+    let pill_font = ui(if compact { 8.8 } else { 9.2 }, true);
     let pill_y = title_y + (title_h - pill_h) / 2.0;
     let mut right = right_limit;
     if state.chip_mismatch() {
         let text = tr(lang, Key::ChipMismatchBadge);
-        let w = measure_w(ctx, &pill_font, text) + 12.0;
+        let w = measure_w(ctx, &pill_font, text) + 10.0;
         let pr = rect(right - w, pill_y, w, pill_h);
         draw_pill(
             ctx,
@@ -1152,7 +1100,7 @@ fn paint_info_panel(
     }
     if let Some(src) = state.chip_source {
         let text = tr(lang, src.key());
-        let w = measure_w(ctx, &pill_font, text) + 12.0;
+        let w = measure_w(ctx, &pill_font, text) + 10.0;
         if right - w > inner_x + 50.0 {
             let pr = rect(right - w, pill_y, w, pill_h);
             draw_pill(
@@ -1171,9 +1119,9 @@ fn paint_info_panel(
         Some(chip) => {
             let name = chip.display_name();
             let (name_y, name_h, name_size) = if compact {
-                (r.y() + 20.0, 17.0, 13.0)
+                (r.y() + 18.0, 16.0, 12.5)
             } else {
-                (r.y() + 29.0, 20.0, 14.5)
+                (r.y() + 24.0, 18.0, 13.5)
             };
             put_fit(
                 ctx,
@@ -1189,9 +1137,9 @@ fn paint_info_panel(
             )?;
             let info_line = chip.info_line(lang);
             let (info_y, info_h, info_size) = if compact {
-                (r.y() + 36.0, 13.0, 10.6)
+                (r.y() + 33.0, 12.0, 10.2)
             } else {
-                (r.y() + 49.0, 16.0, 12.0)
+                (r.y() + 43.0, 14.0, 11.2)
             };
             put_fit(
                 ctx,
@@ -1200,16 +1148,16 @@ fn paint_info_panel(
                 ui_font_family(),
                 false,
                 info_size,
-                9.5,
+                9.2,
                 p.ink_soft,
                 0.0,
                 0.5,
             )?;
             let geom_line = chip.geometry_line(lang);
             let (geom_y, geom_h, geom_size) = if compact {
-                (r.y() + 49.0, 12.0, 10.0)
+                (r.y() + 45.0, 12.0, 9.8)
             } else {
-                (r.y() + 65.0, 15.0, 11.2)
+                (r.y() + 58.0, 14.0, 10.4)
             };
             put_fit(
                 ctx,
@@ -1226,9 +1174,9 @@ fn paint_info_panel(
         }
         None => {
             let (name_y, name_h) = if compact {
-                (r.y() + 20.0, 17.0)
+                (r.y() + 18.0, 16.0)
             } else {
-                (r.y() + 31.0, 20.0)
+                (r.y() + 26.0, 18.0)
             };
             put_fit(
                 ctx,
@@ -1236,21 +1184,21 @@ fn paint_info_panel(
                 rect(inner_x, name_y, inner_w, name_h),
                 ui_font_family(),
                 true,
-                if compact { 13.0 } else { 14.0 },
-                10.5,
+                if compact { 12.0 } else { 13.0 },
+                10.0,
                 p.muted,
                 0.0,
                 0.5,
             )?;
-            let hint_y = if compact { r.y() + 36.0 } else { r.y() + 53.0 };
-            let hint_h = if compact { 20.0 } else { 22.0 };
+            let hint_y = if compact { r.y() + 34.0 } else { r.y() + 46.0 };
+            let hint_h = if compact { 18.0 } else { 20.0 };
             put_fit(
                 ctx,
                 tr(lang, Key::NoChipHint),
                 rect(inner_x, hint_y, inner_w, hint_h),
                 ui_font_family(),
                 false,
-                if compact { 10.6 } else { 11.2 },
+                if compact { 10.0 } else { 10.6 },
                 9.0,
                 p.muted,
                 0.0,
@@ -1353,7 +1301,7 @@ fn paint_range_bar(
                 target.width() + 4.0,
                 target.height() + 4.0,
             );
-            ctx.draw_round_rect(pen(p.red, 1.5), halo, Size::new(5.0, 5.0))?;
+            ctx.draw_rect(pen(p.red, 1.5), halo)?;
         }
     }
 
@@ -1411,8 +1359,8 @@ fn paint_range_bar(
                 (w2, t2, p.diff_read_bg, p.diff_read_text),
             ] {
                 let sw = rect(lx, cy - 5.0, 10.0, 10.0);
-                ctx.fill_round_rect(brush(bg), sw, Size::new(2.5, 2.5))?;
-                ctx.draw_round_rect(pen(fg, 1.0), shrink(sw, 0.5, 0.5), Size::new(2.5, 2.5))?;
+                ctx.fill_rect(brush(bg), sw)?;
+                ctx.draw_rect(pen(fg, 1.0), shrink(sw, 0.5, 0.5))?;
                 put_in(
                     ctx,
                     text,
@@ -1466,9 +1414,13 @@ fn neutral_button_colors(
         return (blend(p.panel, p.panel_alt, 0.35), p.border, p.dim);
     }
     if pressed {
-        (p.hex_header_bg, p.border_strong, p.ink)
+        (p.panel, p.border_strong, p.ink)
     } else if hovered {
-        (p.border_strong, p.border_strong, p.ink)
+        (
+            blend(p.panel_alt, p.border_strong, 0.45),
+            p.border_strong,
+            p.ink,
+        )
     } else {
         (p.panel_alt, p.border_strong, p.ink)
     }
@@ -1516,8 +1468,19 @@ fn paint_tab_strip(
         } else {
             (p.panel, p.muted)
         };
-        if active || hovered {
-            ctx.fill_round_rect(brush(bg), *tr_rect, Size::new(6.0, 6.0))?;
+        if active {
+            ctx.fill_rect(brush(bg), *tr_rect)?;
+            ctx.fill_rect(
+                brush(p.accent),
+                rect(
+                    tr_rect.x(),
+                    tr_rect.y() + tr_rect.height() - 2.0,
+                    tr_rect.width(),
+                    2.0,
+                ),
+            )?;
+        } else if hovered {
+            ctx.fill_rect(brush(bg), *tr_rect)?;
         }
         let label = match target {
             TabTarget::Main => tr(lang, Key::TabMain).to_string(),
@@ -1559,90 +1522,6 @@ fn paint_tab_strip(
         );
         draw_button(ctx, cr, &fitted, bg, border, fg, font)?;
     }
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Source-details popup
-// ---------------------------------------------------------------------------
-
-fn paint_source_popup(
-    ctx: &mut DrawingContext,
-    state: &WorkbenchState,
-    layout: &Layout,
-    p: &Palette,
-) -> winio::Result<()> {
-    let Some(chip) = state.selected_chip_info() else {
-        return Ok(());
-    };
-    let lang = state.lang;
-    let r = layout.source_popup_rect();
-    let shadow = Rgba {
-        r: 0,
-        g: 0,
-        b: 0,
-        a: 120,
-    };
-    ctx.fill_round_rect(
-        brush(shadow),
-        rect(r.x() + 3.0, r.y() + 4.0, r.width(), r.height()),
-        Size::new(8.0, 8.0),
-    )?;
-    ctx.fill_round_rect(brush(p.panel), r, Size::new(8.0, 8.0))?;
-    ctx.draw_round_rect(pen(p.accent, 1.0), shrink(r, 0.5, 0.5), Size::new(8.0, 8.0))?;
-    let header_h = 28.0;
-    put_fit(
-        ctx,
-        tr(lang, Key::MiSourceDetails),
-        rect(r.x() + 12.0, r.y(), r.width() - 24.0, header_h),
-        ui_font_family(),
-        true,
-        12.0,
-        9.5,
-        p.accent_soft,
-        0.0,
-        0.5,
-    )?;
-    ctx.fill_rect(
-        brush(p.border),
-        rect(r.x() + 10.0, r.y() + header_h, r.width() - 20.0, 1.0),
-    )?;
-    let body = rect(
-        r.x() + 12.0,
-        r.y() + header_h + 6.0,
-        r.width() - 24.0,
-        r.height() - header_h - 12.0,
-    );
-    let font = ui(11.2, false);
-    let line_h = 16.0;
-    let mut y = body.y();
-    let mut lines = Vec::new();
-    for line in &chip.source_details {
-        let localized = crate::messages::chip_metadata_text(lang, line);
-        lines.extend(wrap_text(
-            ctx,
-            &font,
-            &localized,
-            (body.width() - 12.0).max(40.0),
-        ));
-    }
-    let max_lines = ((body.height() / line_h).floor().max(1.0)) as usize;
-    let max_scroll = lines.len().saturating_sub(max_lines);
-    state.source_scroll_max.set(max_scroll);
-    let scroll = state.source_scroll.min(max_scroll);
-    for line in lines.iter().skip(scroll).take(max_lines) {
-        put(ctx, line, body.x(), y, font.clone(), p.ink_soft)?;
-        y += line_h;
-    }
-    paint_scrollbar(
-        ctx,
-        rect(body.right() - 8.0, body.y(), 6.0, body.height()),
-        max_scroll - scroll,
-        max_scroll,
-        max_lines,
-        lines.len(),
-        p,
-    )?;
     Ok(())
 }
 
@@ -1723,7 +1602,7 @@ fn paint_hex_panel(
 ) -> winio::Result<()> {
     let lang = state.lang;
     // Body surface.
-    ctx.fill_round_rect(brush(p.hex_bg), r, Size::new(8.0, 8.0))?;
+    ctx.fill_rect(brush(p.hex_bg), r)?;
 
     let has_data = match tab {
         RegionTab::Main => state.hex_has_data(side),
@@ -1741,7 +1620,7 @@ fn paint_hex_panel(
                 HexSide::Write => tr(lang, Key::WriteBuffer),
                 HexSide::Read => tr(lang, Key::ChipReadout),
             };
-            format!("{base} · {}", tr(lang, Key::TabSpare))
+            format!("{base} / {}", tr(lang, Key::TabSpare))
         }
         RegionTab::Security => match reg {
             Some(reg) => format!("{} {}", tr(lang, Key::SecurityTitle), reg.number),
@@ -1914,12 +1793,20 @@ fn paint_hex_panel(
             },
             RegionTab::Security => {
                 if let Some(reg) = reg {
-                    let meta = format!(
-                        "{} 0x{:04X} · {} B",
-                        tr(lang, Key::SecAddress),
-                        reg.address,
-                        reg.size
-                    );
+                    let meta = match lang {
+                        Lang::Zh => format!(
+                            "{} 0x{:04X}（{} B）",
+                            tr(lang, Key::SecAddress),
+                            reg.address,
+                            reg.size
+                        ),
+                        Lang::En => format!(
+                            "{} 0x{:04X} ({} B)",
+                            tr(lang, Key::SecAddress),
+                            reg.address,
+                            reg.size
+                        ),
+                    };
                     put_fit(
                         ctx,
                         &meta,
@@ -2079,13 +1966,13 @@ fn paint_hex_panel(
                         } else {
                             p.selection_bg
                         };
-                    ctx.fill_round_rect(brush(bgc), cell_rect, Size::new(3.0, 3.0))?;
+                    ctx.fill_rect(brush(bgc), cell_rect)?;
                 } else if diff {
                     let bgc = match side {
                         HexSide::Write => p.diff_write_bg,
                         HexSide::Read => p.diff_read_bg,
                     };
-                    ctx.fill_round_rect(brush(bgc), cell_rect, Size::new(3.0, 3.0))?;
+                    ctx.fill_rect(brush(bgc), cell_rect)?;
                 }
                 let fg = if selected {
                     p.selection_text
@@ -2107,7 +1994,7 @@ fn paint_hex_panel(
                     0.5,
                 )?;
                 if is_cursor {
-                    ctx.draw_round_rect(pen(p.accent_soft, 1.4), cell_rect, Size::new(3.0, 3.0))?;
+                    ctx.draw_rect(pen(p.accent_soft, 1.4), cell_rect)?;
                     let nibble = if pending.is_some_and(|(off, _)| off == idx) {
                         crate::hex::Nibble::Low
                     } else {
@@ -2124,7 +2011,7 @@ fn paint_hex_panel(
                         rect(nx, y + m.row_h - 4.5, m.char_w, 2.0),
                     )?;
                 } else if ps.hover == HoverTarget::Hex(side, idx) {
-                    ctx.draw_round_rect(pen(p.border_strong, 1.0), cell_rect, Size::new(3.0, 3.0))?;
+                    ctx.draw_rect(pen(p.border_strong, 1.0), cell_rect)?;
                 }
             }
 
@@ -2199,7 +2086,7 @@ fn paint_hex_panel(
         let max_scroll = row_count.saturating_sub(view_rows);
         if max_scroll > 0 && rows_h > 20.0 {
             let track = rect(r.x() + r.width() - 13.0, rows_y + 4.0, 6.0, rows_h - 8.0);
-            ctx.fill_round_rect(brush(p.panel_alt), track, Size::new(3.0, 3.0))?;
+            ctx.fill_rect(brush(p.panel_alt), track)?;
             let thumb_h = ((track.height() * view_rows as f64 / row_count as f64).max(24.0))
                 .min(track.height());
             let t = if max_scroll > 0 {
@@ -2208,18 +2095,14 @@ fn paint_hex_panel(
                 0.0
             };
             let ty = track.y() + (track.height() - thumb_h) * t;
-            ctx.fill_round_rect(
-                brush(p.scrollbar),
-                rect(track.x(), ty, 6.0, thumb_h),
-                Size::new(3.0, 3.0),
-            )?;
+            ctx.fill_rect(brush(p.scrollbar), rect(track.x(), ty, 6.0, thumb_h))?;
         }
     }
 
     // ---- info bar --------------------------------------------------------
     let info_y = r.y() + r.height() - m.info_h;
     let info_r = rect(r.x() + 1.0, info_y, r.width() - 2.0, m.info_h - 1.0);
-    ctx.fill_round_rect(brush(p.hex_info_bar), info_r, Size::new(8.0, 8.0))?;
+    ctx.fill_rect(brush(p.hex_info_bar), info_r)?;
     ctx.fill_rect(
         brush(p.hex_info_bar),
         rect(info_r.x(), info_r.y(), info_r.width(), 8.0),
@@ -2388,9 +2271,9 @@ fn paint_hex_panel(
     // ---- border ----------------------------------------------------------
     let border_r = shrink(r, 0.5, 0.5);
     if active {
-        ctx.draw_round_rect(pen(p.accent, 1.5), border_r, Size::new(8.0, 8.0))?;
+        ctx.draw_rect(pen(p.accent, 1.5), border_r)?;
     } else {
-        ctx.draw_round_rect(pen(p.border_strong, 1.0), border_r, Size::new(8.0, 8.0))?;
+        ctx.draw_rect(pen(p.border_strong, 1.0), border_r)?;
     }
     Ok(())
 }
@@ -2486,23 +2369,8 @@ fn paint_overlay(
     }
 
     fn frame(ctx: &mut DrawingContext, r: Rect, p: &Palette) -> winio::Result<()> {
-        let shadow = Rgba {
-            r: 0,
-            g: 0,
-            b: 0,
-            a: 130,
-        };
-        ctx.fill_round_rect(
-            brush(shadow),
-            rect(r.x() + 4.0, r.y() + 5.0, r.width(), r.height()),
-            Size::new(10.0, 10.0),
-        )?;
-        ctx.fill_round_rect(brush(p.panel), r, Size::new(10.0, 10.0))?;
-        ctx.draw_round_rect(
-            pen(p.accent, 1.2),
-            shrink(r, 0.6, 0.6),
-            Size::new(10.0, 10.0),
-        )
+        ctx.fill_rect(brush(p.panel), r)?;
+        ctx.draw_rect(pen(p.border_strong, 1.0), shrink(r, 0.5, 0.5))
     }
 
     fn title(ctx: &mut DrawingContext, r: Rect, text: &str, p: &Palette) -> winio::Result<()> {
@@ -2550,9 +2418,9 @@ fn paint_overlay(
                 (p.erase_bg, p.erase_border, p.red_text)
             }
         } else if hovered {
-            (p.green_hover, p.green_hover, Rgba::rgb(255, 255, 255))
+            (lighten(p.accent, 0.12), p.accent, p.accent_fg)
         } else {
-            (p.green, p.green, Rgba::rgb(255, 255, 255))
+            (p.accent, p.accent, p.accent_fg)
         }
     }
 
@@ -2666,33 +2534,13 @@ fn paint_overlay(
                     blend(p.panel, p.panel_alt, 0.55)
                 };
                 let row_border = if checked { p.accent } else { p.border_strong };
-                ctx.fill_round_rect(brush(row_bg), *r, Size::new(6.0, 6.0))?;
-                ctx.draw_round_rect(
-                    pen(row_border, 1.0),
-                    shrink(*r, 0.5, 0.5),
-                    Size::new(6.0, 6.0),
-                )?;
+                ctx.fill_rect(brush(row_bg), *r)?;
+                ctx.draw_rect(pen(row_border, 1.0), shrink(*r, 0.5, 0.5))?;
                 let box_r = rect(r.x() + 12.0, r.y() + 11.0, 18.0, 18.0);
-                ctx.fill_round_rect(
-                    brush(if checked { p.accent } else { p.input_bg }),
-                    box_r,
-                    Size::new(4.0, 4.0),
-                )?;
-                ctx.draw_round_rect(
-                    pen(row_border, 1.0),
-                    shrink(box_r, 0.5, 0.5),
-                    Size::new(4.0, 4.0),
-                )?;
+                ctx.fill_rect(brush(if checked { p.accent } else { p.input_bg }), box_r)?;
+                ctx.draw_rect(pen(row_border, 1.0), shrink(box_r, 0.5, 0.5))?;
                 if checked {
-                    put_in(
-                        ctx,
-                        "✓",
-                        box_r,
-                        ui(12.0, true),
-                        Rgba::rgb(255, 255, 255),
-                        0.5,
-                        0.5,
-                    )?;
+                    put_in(ctx, "✓", box_r, ui(12.0, true), p.accent_fg, 0.5, 0.5)?;
                 }
                 put_fit(
                     ctx,
@@ -2725,6 +2573,7 @@ fn paint_overlay(
             panel: pr,
             title: title_r,
             body,
+            info,
             accept,
             cancel,
         } => {
@@ -2733,11 +2582,25 @@ fn paint_overlay(
             };
             frame(ctx, *pr, p)?;
             title(ctx, *title_r, &view.confirm_title(lang), p)?;
+            let info_hover = ps.hover == HoverTarget::OverlayInfo;
+            let (ibg, iborder, ifg) = if state.confirm_details {
+                (p.accent, p.accent, p.accent_fg)
+            } else if info_hover {
+                (p.panel_alt, p.accent, p.ink)
+            } else {
+                (p.panel_alt, p.border_strong, p.ink_soft)
+            };
+            draw_button(ctx, *info, "i", ibg, iborder, ifg, ui(12.5, true))?;
             let font = ui(11.8, false);
             let line_h = 18.0;
             let max_w = body.width();
+            let raw_lines = if state.confirm_details {
+                view.detail_lines(lang)
+            } else {
+                view.lines(lang)
+            };
             let mut lines = Vec::new();
-            for raw in view.lines(lang) {
+            for raw in raw_lines {
                 lines.extend(wrap_text(ctx, &font, &raw, max_w - 28.0));
             }
             let visible = ((body.height() / line_h).floor().max(1.0)) as usize;
@@ -3245,24 +3108,76 @@ fn paint_overlay(
                 return Ok(());
             };
             let rows = chip.detail_rows(lang);
-            let value_font = ui(11.4, false);
-            let line_h = 22.0;
+            let value_font = ui(11.2, false);
+            let line_h = 20.0;
             let label_w = 132.0_f64.min(body.width() * 0.34);
             let value_x = body.x() + label_w + 10.0;
             let value_w = (body.x() + body.width() - 12.0 - value_x).max(60.0);
-            let mut visual: Vec<(Option<&str>, String, bool)> = Vec::new();
+            let source_w = (body.width() - 14.0).max(60.0);
+            #[derive(Clone)]
+            struct DetailLine {
+                label: Option<String>,
+                text: String,
+                stripe: bool,
+                source: bool,
+                header: bool,
+            }
+            let mut visual: Vec<DetailLine> = Vec::new();
             for (i, (label, value)) in rows.iter().enumerate() {
                 let value_lines = wrap_text(ctx, &value_font, value, value_w);
                 let stripe = i % 2 == 0;
                 if value_lines.is_empty() {
-                    visual.push((Some(label.as_str()), String::new(), stripe));
+                    visual.push(DetailLine {
+                        label: Some(label.clone()),
+                        text: String::new(),
+                        stripe,
+                        source: false,
+                        header: false,
+                    });
                 } else {
                     for (li, line) in value_lines.into_iter().enumerate() {
-                        visual.push((
-                            if li == 0 { Some(label.as_str()) } else { None },
-                            line,
+                        visual.push(DetailLine {
+                            label: (li == 0).then(|| label.clone()),
+                            text: line,
                             stripe,
-                        ));
+                            source: false,
+                            header: false,
+                        });
+                    }
+                }
+            }
+            if !chip.source_details.is_empty() {
+                visual.push(DetailLine {
+                    label: None,
+                    text: tr(lang, Key::MiSourceDetails).to_string(),
+                    stripe: false,
+                    source: false,
+                    header: true,
+                });
+                let mut source_i = 0;
+                for raw in &chip.source_details {
+                    let localized = crate::messages::chip_metadata_text(lang, raw);
+                    let lines = wrap_text(ctx, &value_font, &localized, source_w);
+                    if lines.is_empty() {
+                        visual.push(DetailLine {
+                            label: None,
+                            text: localized,
+                            stripe: source_i % 2 == 0,
+                            source: true,
+                            header: false,
+                        });
+                        source_i += 1;
+                    } else {
+                        for line in lines {
+                            visual.push(DetailLine {
+                                label: None,
+                                text: line,
+                                stripe: source_i % 2 == 0,
+                                source: true,
+                                header: false,
+                            });
+                            source_i += 1;
+                        }
                     }
                 }
             }
@@ -3270,36 +3185,48 @@ fn paint_overlay(
             let max_scroll = visual.len().saturating_sub(visible);
             state.overlay_scroll_max.set(max_scroll);
             let scroll = state.overlay_scroll.min(max_scroll);
-            for (i, (label, line, stripe)) in visual.iter().skip(scroll).take(visible).enumerate() {
+            for (i, row) in visual.iter().skip(scroll).take(visible).enumerate() {
                 let y = body.y() + i as f64 * line_h;
-                if *stripe {
+                if row.stripe {
                     ctx.fill_rect(
                         brush(p.panel_alt),
                         rect(body.x() - 6.0, y, body.width() + 12.0, line_h),
                     )?;
                 }
-                if let Some(label) = label {
-                    put_fit(
+                let ty = y + (line_h - 14.0) / 2.0;
+                if row.header {
+                    ctx.fill_rect(
+                        brush(p.border_strong),
+                        rect(body.x(), y + line_h - 4.0, body.width() - 14.0, 1.0),
+                    )?;
+                    put_in(
                         ctx,
-                        label,
-                        rect(body.x(), y, label_w, line_h),
-                        ui_font_family(),
-                        true,
-                        11.4,
-                        9.2,
-                        p.muted,
+                        &row.text,
+                        rect(body.x(), y, body.width() - 14.0, line_h - 4.0),
+                        ui(11.0, true),
+                        p.ink,
                         0.0,
                         0.5,
                     )?;
+                } else if row.source {
+                    put(ctx, &row.text, body.x(), ty, value_font.clone(), p.ink_soft)?;
+                } else {
+                    if let Some(label) = &row.label {
+                        put_fit(
+                            ctx,
+                            label,
+                            rect(body.x(), y, label_w, line_h),
+                            ui_font_family(),
+                            true,
+                            11.2,
+                            9.2,
+                            p.muted,
+                            0.0,
+                            0.5,
+                        )?;
+                    }
+                    put(ctx, &row.text, value_x, ty, value_font.clone(), p.ink_soft)?;
                 }
-                put(
-                    ctx,
-                    line,
-                    value_x,
-                    y + (line_h - 14.0) / 2.0,
-                    value_font.clone(),
-                    p.ink_soft,
-                )?;
             }
             paint_scrollbar(
                 ctx,
@@ -3333,7 +3260,7 @@ fn paint_scrollbar(
     if track.height() <= 0.0 || max_scroll == 0 || total <= visible {
         return Ok(());
     }
-    ctx.fill_round_rect(brush(p.panel_alt), track, Size::new(3.0, 3.0))?;
+    ctx.fill_rect(brush(p.panel_alt), track)?;
     let thumb_h = (track.height() * visible as f64 / total as f64)
         .max(22.0)
         .min(track.height());
@@ -3344,10 +3271,9 @@ fn paint_scrollbar(
         0.0
     };
     let ty = track.y() + (track.height() - thumb_h) * t;
-    ctx.fill_round_rect(
+    ctx.fill_rect(
         brush(p.scrollbar),
         rect(track.x(), ty, track.width(), thumb_h),
-        Size::new(3.0, 3.0),
     )?;
     Ok(())
 }
@@ -3390,7 +3316,7 @@ fn paint_log(
     let r = layout.right.bottom.log;
     panel(ctx, r, p)?;
     let compact = r.height() < 80.0;
-    let header_h = if compact { 22.0 } else { 28.0 };
+    let header_h = if compact { 20.0 } else { 24.0 };
     put_in(
         ctx,
         tr(lang, Key::LogTitle),
@@ -3492,7 +3418,7 @@ fn paint_results(
     let r = layout.right.bottom.results;
     panel(ctx, r, p)?;
     let compact = r.height() < 80.0;
-    let header_h = if compact { 22.0 } else { 28.0 };
+    let header_h = if compact { 20.0 } else { 24.0 };
     let max_scroll_results = state.detail_max_scroll();
     let detail_offset = state.detail_scroll.min(max_scroll_results);
     put_in(
@@ -3729,8 +3655,8 @@ fn fmt_progress_metrics(
         .unwrap_or_else(|| "--".to_string());
     let rate = fmt_rate(rate_bps);
     match lang {
-        Lang::Zh => format!("{pct:.0}% · 已用时间 {elapsed} · 预计时间 {eta} · 瞬时速率 {rate}"),
-        Lang::En => format!("{pct:.0}% · Elapsed {elapsed} · ETA {eta} · Rate {rate}"),
+        Lang::Zh => format!("{pct:.0}% | 已用 {elapsed} | 预计 {eta} | 速率 {rate}"),
+        Lang::En => format!("{pct:.0}% | Elapsed {elapsed} | ETA {eta} | Rate {rate}"),
     }
 }
 
@@ -3746,9 +3672,9 @@ fn paint_footer(
     let compact = layout.compact;
     panel(ctx, r, p)?;
 
-    let row1_cy = r.y() + if compact { 17.0 } else { 20.0 };
-    let row2_y = r.y() + if compact { 30.0 } else { 35.0 };
-    let row2_h = if compact { 18.0 } else { 17.0 };
+    let row1_cy = r.y() + if compact { 14.0 } else { 16.0 };
+    let row2_y = r.y() + if compact { 27.0 } else { 31.0 };
+    let row2_h = if compact { 16.0 } else { 17.0 };
     let inner_left = r.x() + 12.0;
     let inner_right = r.x() + r.width() - 12.0;
     let inner_w = inner_right - inner_left;
@@ -3772,7 +3698,7 @@ fn paint_footer(
     let status_rect = rect(inner_left + 15.0, row1_cy - 11.0, status_w - 15.0, 22.0);
     let status_text = if state.connected {
         match state.connection_summary(lang) {
-            Some(summary) => format!("{} · {summary}", tr(lang, Key::StatusOnline)),
+            Some(summary) => format!("{} | {summary}", tr(lang, Key::StatusOnline)),
             None => tr(lang, Key::StatusOnline).to_string(),
         }
     } else if state.connecting {
@@ -3848,12 +3774,12 @@ fn paint_footer(
     let mut overall_label = if chip_size > 0 {
         if let Some(offset) = overall_offset {
             format!(
-                "{} {overall_pct:.1}% · 0x{offset:X} / 0x{chip_size:X}",
+                "{} {overall_pct:.1}% | 0x{offset:X} / 0x{chip_size:X}",
                 tr(lang, Key::UiProgressOverall)
             )
         } else {
             format!(
-                "{} -- · 0x0 / 0x{chip_size:X}",
+                "{} -- | 0x0 / 0x{chip_size:X}",
                 tr(lang, Key::UiProgressOverall)
             )
         }
@@ -3863,8 +3789,8 @@ fn paint_footer(
     if let Some(segment) = state.op.segment {
         let end = segment.offset.saturating_add(segment.len);
         overall_label.push_str(&match lang {
-            Lang::Zh => format!(" · RMW段 0x{:X} - 0x{:X}", segment.offset, end),
-            Lang::En => format!(" · RMW segment 0x{:X} - 0x{:X}", segment.offset, end),
+            Lang::Zh => format!(" | RMW 段 0x{:X} - 0x{:X}", segment.offset, end),
+            Lang::En => format!(" | RMW segment 0x{:X} - 0x{:X}", segment.offset, end),
         });
     }
 
@@ -3915,8 +3841,8 @@ fn paint_footer(
         0.5,
     )?;
 
-    let bar_h = if compact { 7.0 } else { 8.0 };
-    let bar_y = r.y() + if compact { 15.0 } else { 18.0 };
+    let bar_h = if compact { 6.0 } else { 7.0 };
+    let bar_y = r.y() + if compact { 12.0 } else { 14.0 };
     let track = rect(prog_x, bar_y, total_w, bar_h);
     draw_progress_bar(ctx, track, overall_fill, active_display, stopping, p)?;
     if chip_size > 0
@@ -4026,15 +3952,15 @@ fn paint_footer(
         let pending_text = info
             .pending_high
             .map(|high| match lang {
-                Lang::Zh => format!(" · 高半字节 {high:X}_"),
-                Lang::En => format!(" · high nibble {high:X}_"),
+                Lang::Zh => format!(" | 高半字节 {high:X}_"),
+                Lang::En => format!(" | high nibble {high:X}_"),
             })
             .unwrap_or_default();
         let scope = match state.tab {
-            crate::model::RegionTab::Spare => " · spare".to_string(),
+            crate::model::RegionTab::Spare => " | spare".to_string(),
             crate::model::RegionTab::Security => state
                 .security_current()
-                .map(|reg| format!(" · {} {}", tr(lang, Key::SecurityTitle), reg.number))
+                .map(|reg| format!(" | {} {}", tr(lang, Key::SecurityTitle), reg.number))
                 .unwrap_or_default(),
             crate::model::RegionTab::Main => String::new(),
         };
@@ -4049,12 +3975,12 @@ fn paint_footer(
             })
             .collect();
         let crc_text = if info.len <= 4096 {
-            format!(" · CRC32 0x{:08X}", info.crc32)
+            format!(" | CRC32 0x{:08X}", info.crc32)
         } else {
             String::new()
         };
         let text = format!(
-            "{} {} – {} · {} B{} · {} {} · ASCII {}{}{}",
+            "{} {} – {} | {} B{} | {} {} | ASCII {}{}{}",
             tr(lang, Key::SelectionLabel),
             fmt_addr(info.start as u64),
             fmt_addr(info.end_inclusive as u64),
@@ -4103,8 +4029,7 @@ fn draw_progress_bar(
     stopping: bool,
     p: &Palette,
 ) -> winio::Result<()> {
-    let rad = track.height() / 2.0;
-    ctx.fill_round_rect(brush(p.progress_track), track, Size::new(rad, rad))?;
+    ctx.fill_rect(brush(p.progress_track), track)?;
     if busy && value > 0.0 {
         let v = value.clamp(0.0, 1.0);
         let w = (track.width() * v).max(track.height());
@@ -4115,10 +4040,9 @@ fn draw_progress_bar(
         } else {
             p.progress_fill
         };
-        ctx.fill_round_rect(
+        ctx.fill_rect(
             brush(fill_color),
             rect(track.x(), track.y(), w, track.height()),
-            Size::new(rad, rad),
         )?;
     }
     Ok(())
@@ -4143,11 +4067,11 @@ mod tests {
     fn progress_metrics_match_legacy_bilingual_format() {
         assert_eq!(
             fmt_progress_metrics(0.63, 1250, Some(65_400), Some(1536.0), Lang::Zh),
-            "63% · 已用时间 1.2 s · 预计时间 1 分 5.4 s · 瞬时速率 1.50 KiB/s"
+            "63% | 已用 1.2 s | 预计 1 分 5.4 s | 速率 1.50 KiB/s"
         );
         assert_eq!(
             fmt_progress_metrics(1.0, 0, None, None, Lang::En),
-            "100% · Elapsed 0 ms · ETA -- · Rate --"
+            "100% | Elapsed 0 ms | ETA -- | Rate --"
         );
     }
 
@@ -4162,30 +4086,34 @@ mod tests {
     #[test]
     fn tool_colors_follow_semantic_roles() {
         let p = &crate::theme::DARK;
-        // Green auto program only when enabled.
-        let (bg, _, fg) = tool_colors(Tool::Auto, true, false, false, false, p);
-        assert_eq!(bg, p.green);
-        assert_eq!(fg, Rgba::rgb(255, 255, 255));
-        let (bg, _, _) = tool_colors(Tool::Auto, false, false, false, false, p);
-        assert_eq!(bg, p.green_disabled_bg);
-        // Erase uses the red-tinted surface when enabled.
+        // Auto program is the single accent-filled toolbar action.
+        let (bg, border, fg) = tool_colors(Tool::Auto, true, false, false, false, p);
+        assert_eq!(bg, p.accent);
+        assert_eq!(border, p.accent);
+        assert_eq!(fg, p.accent_fg);
+        let (bg, border, fg) = tool_colors(Tool::Auto, false, false, false, false, p);
+        assert_ne!(bg, p.accent);
+        assert_eq!(border, p.border);
+        assert_eq!(fg, p.dim);
+        // Erase is neutral at rest and only exposes red on hover.
         let (bg, border, fg) = tool_colors(Tool::Erase, true, false, false, false, p);
-        assert_eq!(bg, p.erase_bg);
+        assert_eq!(bg, p.panel_alt);
+        assert_eq!(border, p.border_strong);
+        assert_eq!(fg, p.ink);
+        let (bg, border, fg) = tool_colors(Tool::Erase, true, true, false, false, p);
+        assert_eq!(bg, p.erase_hover);
         assert_eq!(border, p.erase_border);
         assert_eq!(fg, p.red_text);
-        // Stop uses the filled red surface.
+        // Stop uses the filled red surface while busy.
         let (bg, border, _) = tool_colors(Tool::Stop, true, false, false, false, p);
         assert_eq!(bg, p.stop_bg);
         assert_eq!(border, p.stop_border);
-        // Light mapping keeps the same roles with different pixels.
+        // Light uses its own accent and neutral surfaces.
         let lp = &crate::theme::LIGHT;
-        assert_ne!(
+        assert_eq!(
             tool_colors(Tool::Auto, true, false, false, false, lp).0,
-            p.green
+            lp.accent
         );
-        assert_ne!(
-            tool_colors(Tool::Erase, true, false, false, false, lp).0,
-            p.erase_bg
-        );
+        assert_ne!(lp.accent, p.accent);
     }
 }

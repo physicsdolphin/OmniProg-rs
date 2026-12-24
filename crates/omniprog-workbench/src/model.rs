@@ -522,7 +522,7 @@ impl ChipInfo {
                     }
                 })
                 .collect::<Vec<_>>()
-                .join(" · ");
+                .join(if zh { "；" } else { "; " });
             rows.push((if zh { "来源" } else { "Source" }.to_string(), summary));
         }
         rows.extend(geometry_detail_rows(&self.geometry, lang));
@@ -581,22 +581,22 @@ impl ChipInfo {
         let family = &self.family_label;
 
         if self.aliases.is_empty() {
-            format!("{} · {family} · {size} · {}", self.model, self.voltage)
+            format!("{}, {family}, {size}, {}", self.model, self.voltage)
         } else if self.aliases.len() == 1 {
             format!(
-                "{} / {} · {family} · {size} · {}",
+                "{} / {}, {family}, {size}, {}",
                 self.model, self.aliases[0], self.voltage
             )
         } else if lang == Lang::Zh {
             format!(
-                "{} 等{}款 · {family} · {size} · {}",
+                "{} 等{}款，{family}，{size}，{}",
                 self.model,
                 self.aliases.len() + 1,
                 self.voltage
             )
         } else {
             format!(
-                "{} +{} · {family} · {size} · {}",
+                "{} +{}, {family}, {size}, {}",
                 self.model,
                 self.aliases.len() + 1,
                 self.voltage
@@ -608,34 +608,37 @@ impl ChipInfo {
         let capacity = i18n::fmt_bytes(self.size_bytes);
         match self.jedec {
             Some(_) => format!(
-                "{capacity} · {} · JEDEC {}",
+                "{capacity}, {}, JEDEC {}",
                 self.voltage,
                 i18n::fmt_jedec(self.jedec)
             ),
-            None => format!("{capacity} · {}", self.voltage),
+            None => format!("{capacity}, {}", self.voltage),
         }
     }
 
     pub fn geometry_line(&self, lang: Lang) -> String {
         if let ChipGeometry::Unsupported { reason } = &self.geometry {
-            return format!(
-                "{} · {}: {reason}",
-                self.family_label,
-                if lang == Lang::Zh {
-                    "不支持的几何"
-                } else {
-                    "unsupported geometry"
-                }
-            );
+            return match lang {
+                Lang::Zh => format!("{}（不支持的几何）：{reason}", self.family_label),
+                Lang::En => format!("{} (unsupported geometry): {reason}", self.family_label),
+            };
         }
         let page = tr(lang, Key::PageLabel);
         let sector = tr(lang, Key::SectorLabel);
-        format!(
-            "{} · {page} {} B · {sector} {}",
-            self.family_label,
-            self.page_size,
-            i18n::fmt_bytes(self.sector_size as u64)
-        )
+        match lang {
+            Lang::Zh => format!(
+                "{}，{page} {} B，{sector} {}",
+                self.family_label,
+                self.page_size,
+                i18n::fmt_bytes(self.sector_size as u64)
+            ),
+            Lang::En => format!(
+                "{}, {page} {} B, {sector} {}",
+                self.family_label,
+                self.page_size,
+                i18n::fmt_bytes(self.sector_size as u64)
+            ),
+        }
     }
 }
 
@@ -971,6 +974,8 @@ pub enum Action {
     FillDialog,
     SelectAll,
     JumpTo,
+    DefineBlock,
+    FocusSearch,
     CopyReadToWrite,
     SwapBuffers,
     ClearRead,
@@ -991,6 +996,7 @@ pub enum Action {
     AutoProgram,
     StartAuto,
     Program,
+    RepeatWrite,
     Erase,
     Stop,
     Sfdp,
@@ -1009,7 +1015,6 @@ pub enum Action {
     ToggleSingleView,
     ToggleSyncScroll,
     ToggleAlwaysOnTop,
-    ToggleSourceDetails,
     ToggleAutoPanel,
     OpenChipDetails,
     CloseOverlay,
@@ -1552,7 +1557,7 @@ pub struct DetectionView {
 }
 
 impl DetectionView {
-    /// Legacy detection summary line: `{family} ID {id}：{n} 个候选 · {notes}`.
+    /// Detection summary line: `{family} ID {id}：{n} 个候选；{notes}`.
     pub fn summary_text(&self, lang: Lang) -> String {
         let id = if self.id.is_empty() {
             "-".to_string()
@@ -1581,7 +1586,10 @@ impl DetectionView {
                     Lang::Zh => "；",
                     Lang::En => "; ",
                 });
-            text.push_str(" · ");
+            text.push_str(match lang {
+                Lang::Zh => "；",
+                Lang::En => "; ",
+            });
             text.push_str(&notes);
         }
         if self.simulated {
@@ -1681,201 +1689,316 @@ impl PlanView {
         }
     }
 
+    /// Compact, jargon-dense confirmation summary shown in the main UI.
+    /// Technical rationale lives in [`Self::detail_lines`] behind the info icon.
     pub fn lines(&self, lang: Lang) -> Vec<String> {
         let zh = lang == Lang::Zh;
         let mut lines = Vec::new();
-        let target_line = match (zh, self.action) {
-            (true, ConfirmActionKind::Write) => {
-                format!(
-                    "操作: 写入   目标范围: 0x{:X} - 0x{:X} ({})",
-                    self.range.offset,
-                    self.range.end().unwrap_or(self.range.offset),
-                    crate::i18n::fmt_bytes(self.range.len)
-                )
-            }
-            (true, ConfirmActionKind::Erase) => {
-                format!(
-                    "操作: 擦除   目标范围: 0x{:X} - 0x{:X} ({})",
-                    self.range.offset,
-                    self.range.end().unwrap_or(self.range.offset),
-                    crate::i18n::fmt_bytes(self.range.len)
-                )
-            }
+        let start = self.range.offset;
+        let end = self.range.end().unwrap_or(start);
+        let len = crate::i18n::fmt_bytes(self.range.len);
+        let action = match (zh, self.action) {
+            (true, ConfirmActionKind::Write) => format!("写入  0x{start:X}–0x{end:X} ({len})"),
+            (true, ConfirmActionKind::Erase) => format!("擦除  0x{start:X}–0x{end:X} ({len})"),
             (false, ConfirmActionKind::Write) => {
-                format!(
-                    "Operation: Write   Target range: 0x{:X} - 0x{:X} ({})",
-                    self.range.offset,
-                    self.range.end().unwrap_or(self.range.offset),
-                    crate::i18n::fmt_bytes(self.range.len)
-                )
+                format!("Write  0x{start:X}–0x{end:X} ({len})")
             }
             (false, ConfirmActionKind::Erase) => {
-                format!(
-                    "Operation: Erase   Target range: 0x{:X} - 0x{:X} ({})",
-                    self.range.offset,
-                    self.range.end().unwrap_or(self.range.offset),
-                    crate::i18n::fmt_bytes(self.range.len)
-                )
+                format!("Erase  0x{start:X}–0x{end:X} ({len})")
             }
         };
-        lines.push(target_line);
+        lines.push(action);
+
         if let Some(plan) = &self.plan {
-            lines.push(match zh {
-                true => format!(
-                    "受影响单元: {} 个，共 {}（0x{:X}）",
+            let units = if zh {
+                format!(
+                    "擦除域  {} 单元，{}",
                     plan.affected_units,
-                    crate::i18n::fmt_bytes(plan.unit_bytes),
-                    plan.unit_bytes
-                ),
-                false => format!(
-                    "Affected units: {} total {} (0x{:X})",
+                    crate::i18n::fmt_bytes(plan.unit_bytes)
+                )
+            } else {
+                format!(
+                    "Erase span  {} unit(s), {}",
                     plan.affected_units,
-                    crate::i18n::fmt_bytes(plan.unit_bytes),
-                    plan.unit_bytes
-                ),
-            });
-            lines.push(match zh {
-                true => format!(
-                    "受影响单元: {}   写回: {}   校验: {}",
-                    crate::i18n::fmt_bytes(plan.backup_bytes),
+                    crate::i18n::fmt_bytes(plan.unit_bytes)
+                )
+            };
+            lines.push(units);
+            let io = if zh {
+                format!(
+                    "回写 {}，备份 {}，校验 {}",
                     crate::i18n::fmt_bytes(plan.program_bytes_estimate),
-                    crate::i18n::fmt_bytes(plan.verify_bytes_estimate)
-                ),
-                false => format!(
-                    "Affected bytes: {}   Write-back: {}   Verify: {}",
                     crate::i18n::fmt_bytes(plan.backup_bytes),
-                    crate::i18n::fmt_bytes(plan.program_bytes_estimate),
                     crate::i18n::fmt_bytes(plan.verify_bytes_estimate)
-                ),
+                )
+            } else {
+                format!(
+                    "Write-back {}, backup {}, verify {}",
+                    crate::i18n::fmt_bytes(plan.program_bytes_estimate),
+                    crate::i18n::fmt_bytes(plan.backup_bytes),
+                    crate::i18n::fmt_bytes(plan.verify_bytes_estimate)
+                )
+            };
+            lines.push(io);
+        }
+
+        let preserve = if self.plan.is_some() {
+            self.plan.as_ref().is_some_and(|p| p.preserve_outside)
+        } else {
+            self.preserve_outside
+        };
+        if self.action == ConfirmActionKind::Erase
+            || self
+                .plan
+                .as_ref()
+                .is_some_and(|p| p.mode == omniprog_core::plan::PlanMode::Erase)
+        {
+            lines.push(if zh {
+                format!(
+                    "范围外数据  {}",
+                    if preserve {
+                        "保留"
+                    } else {
+                        "同单元擦除"
+                    }
+                )
+            } else {
+                format!(
+                    "Outside range  {}",
+                    if preserve {
+                        "preserve"
+                    } else {
+                        "erase in-unit"
+                    }
+                )
             });
-            lines.push(match (zh, plan.preserve_outside) {
-                (true, true) => {
-                    "擦除语义: preserve_outside=true（保留范围外数据）".to_string()
+        }
+
+        if self.action == ConfirmActionKind::Write {
+            let mode = if self.skip_blank && self.differential {
+                if zh {
+                    "跳空（覆盖差分）"
+                } else {
+                    "Skip blank (Diff ignored)"
                 }
-                (true, false) => {
-                    "擦除语义: preserve_outside=false（同擦除单元内的范围外数据也会被擦除）"
-                        .to_string()
+            } else if self.skip_blank {
+                if zh { "跳空" } else { "Skip blank" }
+            } else if self.differential {
+                match self.diff.as_ref().and_then(|d| d.differential_mode) {
+                    Some(DifferentialMode::FullRange) => {
+                        if zh {
+                            "全量差分"
+                        } else {
+                            "Full-range diff"
+                        }
+                    }
+                    _ => {
+                        if zh {
+                            "实时差分 (RMW)"
+                        } else {
+                            "Realtime diff (RMW)"
+                        }
+                    }
                 }
-                (false, true) => {
-                    "Erase semantics: preserve_outside=true (data outside the range is preserved)"
-                        .to_string()
+            } else if zh {
+                "直接编程"
+            } else {
+                "Direct program"
+            };
+            let verify = if !self.verify {
+                if zh { "关闭" } else { "Off" }
+            } else if self.fast_verify {
+                if zh { "快速" } else { "Fast" }
+            } else if zh {
+                "完整"
+            } else {
+                "Full"
+            };
+            lines.push(if zh {
+                format!("模式  {mode}；校验 {verify}")
+            } else {
+                format!("Mode  {mode}; verify {verify}")
+            });
+
+            if self.skip_blank {
+                if let Some(non_ff) = self.diff.as_ref().and_then(|d| d.non_ff_bytes) {
+                    let blank = self.range.len.saturating_sub(non_ff);
+                    lines.push(if zh {
+                        format!(
+                            "数据  FF {}，非 FF {}",
+                            crate::i18n::fmt_bytes(blank),
+                            crate::i18n::fmt_bytes(non_ff)
+                        )
+                    } else {
+                        format!(
+                            "Data  FF {}, non-FF {}",
+                            crate::i18n::fmt_bytes(blank),
+                            crate::i18n::fmt_bytes(non_ff)
+                        )
+                    });
                 }
-                (false, false) => {
-                    "Erase semantics: preserve_outside=false (data outside the range within the same erase unit is also erased)"
-                        .to_string()
+                if self.differential {
+                    lines.push(if zh {
+                        "! 跳过查空校验；需确保芯片空白".into()
+                    } else {
+                        "! No auto blank check; ensure chip is blank".to_string()
+                    });
                 }
+            } else if self.differential {
+                match self.diff.as_ref().and_then(|d| d.differential_mode) {
+                    Some(DifferentialMode::FullRange) => {
+                        if let Some(diff) = &self.diff {
+                            lines.push(if zh {
+                                format!(
+                                    "差异  {} B / {} 段",
+                                    diff.changed_bytes,
+                                    diff.changed_ranges.len()
+                                )
+                            } else {
+                                format!(
+                                    "Diff  {} B / {} run(s)",
+                                    diff.changed_bytes,
+                                    diff.changed_ranges.len()
+                                )
+                            });
+                        }
+                        if self.diff.as_ref().is_some_and(|d| d.changed_bytes == 0) {
+                            lines.push(if zh {
+                                "! 无差异，不修改芯片".into()
+                            } else {
+                                "! No diff; chip unchanged".to_string()
+                            });
+                        }
+                    }
+                    _ => {
+                        if let Some(count) = self.diff.as_ref().and_then(|d| d.segment_count) {
+                            lines.push(if zh {
+                                format!("分段  {count}")
+                            } else {
+                                format!("Segments  {count}")
+                            });
+                        }
+                        if self.diff.as_ref().is_some_and(|d| d.changed_bytes == 0) {
+                            lines.push(if zh {
+                                "! 无差异，不修改芯片".into()
+                            } else {
+                                "! No diff; chip unchanged".to_string()
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compact geometric warnings; full explanations stay in details.
+        if let Some(plan) = &self.plan {
+            let plan_mode_erase = plan.mode == omniprog_core::plan::PlanMode::Erase
+                && self.action == ConfirmActionKind::Erase;
+            if plan_mode_erase && !plan.preserve_outside && plan.unit_bytes > self.range.len {
+                lines.push(if zh {
+                    "! 范围未对齐擦除单元".into()
+                } else {
+                    "! Range not erase-unit aligned".to_string()
+                });
+            }
+            if plan.mode == omniprog_core::plan::PlanMode::Write && plan.unit_bytes > self.range.len
+            {
+                lines.push(if zh {
+                    "! 跨擦除单元；0→1 变更触发整单元擦写".into()
+                } else {
+                    "! Partial erase unit; 0→1 changes trigger unit erase".to_string()
+                });
+            }
+        }
+        lines
+    }
+
+    /// Detailed mechanism/rationale lines behind the confirmation info icon.
+    pub fn detail_lines(&self, lang: Lang) -> Vec<String> {
+        let zh = lang == Lang::Zh;
+        let mut lines = Vec::new();
+        if let Some(plan) = &self.plan {
+            lines.push(if zh {
+                format!("擦除语义  preserve_outside={}", plan.preserve_outside)
+            } else {
+                format!(
+                    "Erase semantics  preserve_outside={}",
+                    plan.preserve_outside
+                )
+            });
+            lines.push(if zh {
+                if plan.preserve_outside {
+                    "范围外数据在擦除前读出并回写，保持原值。".into()
+                } else {
+                    "关闭保留范围外数据：同一擦除单元内、范围外的数据一并擦除。".into()
+                }
+            } else if plan.preserve_outside {
+                "Out-of-range bytes in each erase unit are read out and restored.".into()
+            } else {
+                "Preserve-outside disabled: bytes outside the range within the same erase unit are erased too.".into()
             });
             for note in &plan.notes {
                 let note = crate::messages::core_note_text(lang, note);
-                lines.push(match zh {
-                    true => format!("提示: {note}"),
-                    false => format!("Hint: {note}"),
-                });
+                lines.push(note);
             }
         } else {
-            lines.push(match zh {
-                true => format!(
-                    "擦除语义: {}",
-                    if self.preserve_outside {
-                        "preserve_outside=true（保留范围外数据）"
-                    } else {
-                        "preserve_outside=false（同擦除单元内的范围外数据也会被擦除）"
-                    }
-                ),
-                false => format!(
-                    "Erase semantics: preserve_outside={}",
-                    if self.preserve_outside {
-                        "true"
-                    } else {
-                        "false"
-                    }
-                ),
+            lines.push(if zh {
+                format!("擦除语义  preserve_outside={}", self.preserve_outside)
+            } else {
+                format!(
+                    "Erase semantics  preserve_outside={}",
+                    self.preserve_outside
+                )
             });
         }
         if self.action == ConfirmActionKind::Write {
             if self.skip_blank {
-                lines.push(match (zh, self.differential) {
-                    (true, true) => "写入模式: 跳空写入（同时勾选了差分写入，但不会自动查空；跳空路径直接编程非全 FF 页，不执行差分 RMW）".into(),
-                    (true, false) => "写入模式: 跳空写入（从写入缓冲判定并跳过全 0xFF 页，不读改写、不擦除）".into(),
-                    (false, true) => "Write mode: Skip Blank (Differential is also checked, but no automatic blank check runs; non-FF pages are programmed directly without differential RMW)".into(),
-                    (false, false) => "Write mode: Skip Blank (skip all-0xFF pages from the write buffer, program directly without RMW or erase)".into(),
-                });
-                if let Some(non_ff) = self.diff.as_ref().and_then(|d| d.non_ff_bytes) {
-                    let blank = self.range.len.saturating_sub(non_ff);
-                    lines.push(match zh {
-                        true => format!(
-                            "跳空数据: 写入缓冲全 0xFF 字节 {}，非 0xFF 字节 {}",
-                            crate::i18n::fmt_bytes(blank),
-                            crate::i18n::fmt_bytes(non_ff)
-                        ),
-                        false => format!(
-                            "Skip-blank data: all-FF bytes {}, non-FF bytes {}",
-                            crate::i18n::fmt_bytes(blank),
-                            crate::i18n::fmt_bytes(non_ff)
-                        ),
-                    });
-                }
-                lines.push(match (zh, self.differential) {
-                    (true, true) => "提示: 不会自动查空，请先自行确认芯片为空（可先执行查空/擦除）；如芯片可能非空，请关闭“跳空”以执行差分 RMW。".into(),
-                    (true, false) => "提示: 跳空模式假设芯片在跳过区域已为空白；如不确定请先执行查空，或改为差分写入。".into(),
-                    (false, true) => "Note: no automatic blank check; confirm the chip is blank first (Blank/Erase), or turn off Skip Blank for differential RMW.".into(),
-                    (false, false) => "Note: Skip Blank assumes skipped areas are blank; run Blank check first if unsure, or use Differential write.".into(),
+                lines.push(if zh {
+                    if self.differential {
+                        "跳空优先：忽略差分选项，按写入缓冲跳过全 FF 页，直接编程非 FF 页；不执行 RMW、不擦除、不自动查空。".into()
+                    } else {
+                        "按写入缓冲跳过全 0xFF 页，仅直接编程非 FF 页；不执行 RMW、不擦除、不自动查空。".into()
+                    }
+                } else if self.differential {
+                    "Skip blank takes precedence: Differential is ignored; all-FF pages are skipped from the write buffer and non-FF pages programmed directly, without RMW, erase, or automatic blank check.".into()
+                } else {
+                    "All-0xFF pages are skipped from the write buffer; non-FF pages are programmed directly without RMW, erase, or automatic blank check.".into()
                 });
             } else if self.differential {
                 match self.diff.as_ref().and_then(|d| d.differential_mode) {
                     Some(DifferentialMode::FullRange) => {
-                        lines.push(match zh {
-                            true => "写入模式: 全量差分写入（复用完整读出基线，整段比较后仅修改差异单元）".into(),
-                            false => "Write mode: full-range differential (reuse the complete read baseline, compare once, modify only differing units)".into(),
+                        lines.push(if zh {
+                            "全量差分：复用完整读出基线，一次比较后仅改写差异擦除单元；写入缓冲中未加载/未编辑的字节采用读回基线。".into()
+                        } else {
+                            "Full-range differential: reuses the complete read baseline, compares once, and modifies only differing erase units; untouched write-buffer bytes use the read baseline.".into()
                         });
-                        if let Some(diff) = &self.diff {
-                            lines.push(match zh {
-                                true => format!(
-                                    "差分: {} 字节不同 / {} 段",
-                                    diff.changed_bytes,
-                                    diff.changed_ranges.len()
-                                ),
-                                false => format!(
-                                    "Diff: {} bytes differ / {} runs",
-                                    diff.changed_bytes,
-                                    diff.changed_ranges.len()
-                                ),
-                            });
-                        }
-                        lines.push(match zh {
-                            true => "提示: 未加载/编辑的写入缓冲字节自动采用读出基线，保留已加载/编辑的目标数据。".into(),
-                            false => "Note: untouched write-buffer bytes use the read baseline; loaded/edited target data is preserved.".into(),
-                        });
-                        if self.diff.as_ref().is_some_and(|d| d.changed_bytes == 0) {
-                            lines.push(match zh {
-                                true => "提示: 没有新增差异，执行时不会修改芯片。".into(),
-                                false => "Note: no new differences; the chip will not be modified."
-                                    .into(),
-                            });
-                        }
                     }
-                    Some(DifferentialMode::Realtime) | None => {
-                        lines.push(match zh {
-                            true => "写入模式: 实时差分写入（按擦除单元分段：逐段读取→比较→差分写入）".into(),
-                            false => "Write mode: realtime differential (per erase unit: read → compare → differential write)".into(),
-                        });
-                        if let Some(count) = self.diff.as_ref().and_then(|d| d.segment_count) {
-                            let start = self.range.offset;
-                            let end = self.range.end().unwrap_or(start);
-                            lines.push(match zh {
-                                true => format!("分段: {count} 段（范围 0x{start:X}..0x{end:X}）"),
-                                false => {
-                                    format!("Segments: {count} (range 0x{start:X}..0x{end:X})")
-                                }
-                            });
-                        }
-                        lines.push(match zh {
-                            true => "提示: 逐段读取芯片补齐基线，保留写入缓冲已加载/编辑的字节，仅修改差异单元。".into(),
-                            false => "Note: reads chip segments to fill the baseline, keeps loaded/edited write bytes, and modifies only differing units.".into(),
+                    _ => {
+                        lines.push(if zh {
+                            "实时差分：按擦除单元分段执行 读取 → 比较 → 差分写入；保留写入缓冲中已加载/已编辑的字节，仅改写差异单元。".into()
+                        } else {
+                            "Realtime differential: per erase unit — read → compare → differential write; loaded/edited write-buffer bytes are kept and only differing units are rewritten.".into()
                         });
                     }
                 }
             }
+            lines.push(if !self.verify {
+                if zh {
+                    "写后校验关闭：不执行写后读回比对。".into()
+                } else {
+                    "Verify after write is off: no post-write readback comparison.".into()
+                }
+            } else if self.fast_verify {
+                if zh {
+                    "写后校验：固件快速校验（非逐字节回读）；强制完整校验可在高级设置开启。".into()
+                } else {
+                    "Verify after write: firmware fast verify (not byte readback); enable Force full verify in Advanced Settings to compare every byte.".into()
+                }
+            } else if zh {
+                "写后校验：逐字节读回并与写入缓冲比对。".into()
+            } else {
+                "Verify after write: full byte readback compared against the write buffer.".into()
+            });
         }
         lines
     }
@@ -1920,6 +2043,14 @@ impl PlanView {
 #[derive(Clone, Debug)]
 pub(crate) struct PendingConfirm {
     pub preview: PlanView,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LastWriteIntent {
+    pub range: ByteRange,
+    pub differential: bool,
+    pub skip_blank: bool,
+    pub verify: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2051,7 +2182,6 @@ pub(crate) struct ChannelUiCache {
     pub length_text: String,
     pub alt_offset_text: String,
     pub alt_length_text: String,
-    pub source_details_open: bool,
     pub security: Vec<SecurityRegView>,
     pub security_index: usize,
     pub hex_selection: [Option<crate::hex::Selection>; 2],
@@ -2089,7 +2219,6 @@ impl Default for ChannelUiCache {
             length_text: "0x100".into(),
             alt_offset_text: "0x0".into(),
             alt_length_text: "0x100".into(),
-            source_details_open: false,
             security: Vec::new(),
             security_index: 0,
             hex_selection: [None, None],
@@ -2629,10 +2758,10 @@ pub struct WorkbenchState {
     pub log_scroll: usize,
     pub detail_scroll: usize,
     pub overlay_scroll: usize,
-    pub source_scroll: usize,
+    /// Confirmation dialog expanded technical details (info icon).
+    pub confirm_details: bool,
     pub footer_text: FooterText,
     pub(crate) overlay_scroll_max: std::cell::Cell<usize>,
-    pub(crate) source_scroll_max: std::cell::Cell<usize>,
     pub(crate) log_view_lines: usize,
     pub(crate) detail_view_lines: usize,
     pub jump_target: Option<usize>,
@@ -2644,7 +2773,6 @@ pub struct WorkbenchState {
     pub error_notice: Option<ErrorNotice>,
     pub dismissed_notice: Option<NoticeKind>,
     pub xtw_copy_direction: usize,
-    pub source_details_open: bool,
     pub overlay: Overlay,
     pub security_regs: Vec<SecurityRegView>,
     pub security_index: usize,
@@ -2685,6 +2813,7 @@ pub struct WorkbenchState {
     pub(crate) pending_demo_note: bool,
     pub(crate) demo_file: Option<PathBuf>,
     pub(crate) pending_bad_blocks: Vec<u64>,
+    pub(crate) last_write: Option<LastWriteIntent>,
     pub(crate) suppress_next_error: Option<MessageId>,
     pub(crate) suppress_error_downgrade: bool,
     pub(crate) clock_initialized: bool,
@@ -2773,10 +2902,9 @@ impl WorkbenchState {
             log_scroll: 0,
             detail_scroll: 0,
             overlay_scroll: 0,
-            source_scroll: 0,
+            confirm_details: false,
             footer_text: FooterText::Default,
             overlay_scroll_max: std::cell::Cell::new(0),
-            source_scroll_max: std::cell::Cell::new(0),
             log_view_lines: 1,
             detail_view_lines: 1,
             jump_target: None,
@@ -2788,7 +2916,6 @@ impl WorkbenchState {
             error_notice: None,
             dismissed_notice: None,
             xtw_copy_direction: 0,
-            source_details_open: false,
             overlay: Overlay::None,
             security_regs: Vec::new(),
             security_index: 0,
@@ -2839,6 +2966,7 @@ impl WorkbenchState {
             pending_demo_note: false,
             demo_file: None,
             pending_bad_blocks: Vec::new(),
+            last_write: None,
             suppress_next_error: None,
             suppress_error_downgrade: false,
             clock_initialized: false,
@@ -3231,18 +3359,12 @@ impl WorkbenchState {
         true
     }
 
-    pub fn scroll_source_lines(&mut self, delta: i32) -> bool {
-        let max = self.source_scroll_max.get();
-        let old = self.source_scroll.min(max);
-        let new = if delta < 0 {
-            old.saturating_sub((-delta) as usize)
-        } else {
-            old.saturating_add(delta as usize).min(max)
-        };
-        if new == old {
+    pub fn toggle_confirm_details(&mut self) -> bool {
+        if !matches!(self.overlay, Overlay::Confirm(_)) {
             return false;
         }
-        self.source_scroll = new;
+        self.confirm_details = !self.confirm_details;
+        self.overlay_scroll = 0;
         true
     }
 
@@ -3755,6 +3877,8 @@ impl WorkbenchState {
             Action::FillFF => self.active_can_edit_write(),
             Action::SelectAll => self.active_has_data(),
             Action::JumpTo => true,
+            Action::DefineBlock => idle && self.tab != RegionTab::Security,
+            Action::FocusSearch => idle,
             Action::CopyReadToWrite => idle && self.buffer.layout.is_some(),
             Action::SwapBuffers => {
                 idle && self.hex_has_data(HexSide::Write) && self.hex_has_data(HexSide::Read)
@@ -3786,6 +3910,7 @@ impl WorkbenchState {
                 idle && self.connected && self.selected_chip.is_some() && self.auto_steps.any()
             }
             Action::Program => self.tool_enabled(Tool::Program),
+            Action::RepeatWrite => idle,
             Action::Erase => self.tool_enabled(Tool::Erase),
             Action::Stop => {
                 self.op.busy() && self.op.kind != Some(OpKind::Firmware) && !self.op.stopping
@@ -3819,7 +3944,6 @@ impl WorkbenchState {
             Action::Advanced | Action::More => idle,
             Action::ToggleErasePreserveOutside | Action::ToggleForceSlowVerify => true,
             Action::FirmwareUpgrade => idle && self.is_xtw5_interface(),
-            Action::ToggleSourceDetails => self.selected_chip.is_some(),
             Action::OpenChipDetails => self.selected_chip.is_some(),
         }
     }
@@ -3831,14 +3955,17 @@ impl WorkbenchState {
         let session = self.session.as_ref()?;
         if session.simulated {
             Some(match lang {
-                Lang::Zh => format!("Mock 模拟器已连接 · 板型 {}", session.profile_id),
-                Lang::En => format!("Mock simulator connected · profile {}", session.profile_id),
+                Lang::Zh => format!("Mock 模拟器已连接，板型 {}", session.profile_id),
+                Lang::En => format!("Mock simulator connected, profile {}", session.profile_id),
             })
         } else if session.detail.trim().is_empty() {
             Some(session.model.clone())
         } else {
             let detail = crate::messages::connection_detail_text(lang, &session.detail);
-            Some(format!("{} · {}", session.model, detail))
+            Some(match lang {
+                Lang::Zh => format!("{}，{detail}", session.model),
+                Lang::En => format!("{}, {detail}", session.model),
+            })
         }
     }
 
@@ -3879,7 +4006,7 @@ impl WorkbenchState {
         if let Some(chip) = self.selected_chip_info() {
             parts.push(chip.display_name());
         }
-        parts.join(" · ")
+        parts.join(" | ")
     }
 
     // -- chips & filtering -------------------------------------------------
@@ -4840,7 +4967,16 @@ impl WorkbenchState {
             return true;
         }
         self.overlay = Overlay::None;
+        self.confirm_details = false;
         self.jump_target = None;
+        if view.action == ConfirmActionKind::Write {
+            self.last_write = Some(LastWriteIntent {
+                range: view.range,
+                differential: view.differential,
+                skip_blank: view.skip_blank,
+                verify: view.verify,
+            });
+        }
         let kind = match view.action {
             ConfirmActionKind::Write => OpKind::Program,
             ConfirmActionKind::Erase => OpKind::Erase,
@@ -4871,6 +5007,7 @@ impl WorkbenchState {
             return false;
         }
         self.overlay = Overlay::None;
+        self.confirm_details = false;
         self.pending_confirm = None;
         self.push_log(
             Severity::Info,
@@ -5028,6 +5165,7 @@ impl WorkbenchState {
             return false;
         }
         self.overlay_scroll = 0;
+        self.confirm_details = false;
         match &self.overlay {
             Overlay::Confirm(_) => self.confirm_cancel(),
             Overlay::ReadBoostRisk(_) => self.read_boost_risk_cancel(),
@@ -5040,11 +5178,6 @@ impl WorkbenchState {
                 true
             }
         }
-    }
-
-    pub fn source_details_available(&self) -> bool {
-        self.selected_chip_info()
-            .is_some_and(|chip| !chip.source_details.is_empty())
     }
 
     pub fn detection_candidate_labels(&self) -> Vec<String> {
@@ -5085,15 +5218,6 @@ impl WorkbenchState {
         ws.buffer(ws.active).len()
     }
 
-    pub fn toggle_source_details(&mut self) -> bool {
-        if self.selected_chip.is_none() {
-            return false;
-        }
-        self.source_details_open = !self.source_details_open;
-        self.source_scroll = 0;
-        true
-    }
-
     pub fn toggle_always_on_top(&mut self) -> bool {
         self.always_on_top = !self.always_on_top;
         true
@@ -5126,6 +5250,30 @@ impl WorkbenchState {
         true
     }
 
+    /// Repeat the last accepted write intent through the normal plan preview
+    /// and confirmation flow. Never bypasses chip/range/voltage validation.
+    pub fn repeat_write(&mut self) -> bool {
+        if self.op.busy() || self.connecting {
+            self.push_log(Severity::Warn, LogMsg::BusyRefused);
+            return true;
+        }
+        let Some(last) = self.last_write.clone() else {
+            self.push_log(
+                Severity::Warn,
+                LogMsg::Ui {
+                    key: Key::UiNoRepeatWrite,
+                },
+            );
+            return true;
+        };
+        self.options.differential_write = last.differential;
+        self.options.skip_blank = last.skip_blank;
+        self.options.verify_after_write = last.verify;
+        self.set_range_values(last.range.offset, last.range.len);
+        self.range_rev = self.range_rev.wrapping_add(1);
+        self.request_confirm(ConfirmActionKind::Write)
+    }
+
     pub fn start_auto(&mut self) -> bool {
         // Legacy `run_auto` returns silently when busy, offline, or no chip
         // is selected.
@@ -5156,6 +5304,14 @@ impl WorkbenchState {
         let Some(first) = next_auto_stage(&steps, None) else {
             return true;
         };
+        if steps.write {
+            self.last_write = Some(LastWriteIntent {
+                range,
+                differential: self.options.differential_write,
+                skip_blank: self.options.skip_blank,
+                verify: steps.verify,
+            });
+        }
         self.auto_flow = Some(AutoFlow {
             steps,
             stage: first,
@@ -5464,7 +5620,6 @@ impl WorkbenchState {
             length_text: self.length_text.clone(),
             alt_offset_text: self.alt_offset_text.clone(),
             alt_length_text: self.alt_length_text.clone(),
-            source_details_open: self.source_details_open,
             security: self.security_regs.clone(),
             security_index: self.security_index,
             hex_selection: self.hex.selection,
@@ -5504,7 +5659,6 @@ impl WorkbenchState {
             self.length_text = cache.length_text;
             self.alt_offset_text = cache.alt_offset_text;
             self.alt_length_text = cache.alt_length_text;
-            self.source_details_open = cache.source_details_open;
             self.security_regs = cache.security;
             self.security_index = cache.security_index;
             self.hex.selection = cache.hex_selection;
@@ -5540,7 +5694,6 @@ impl WorkbenchState {
             self.length_text = "0x100".into();
             self.alt_offset_text = "0x0".into();
             self.alt_length_text = "0x100".into();
-            self.source_details_open = false;
             self.security_regs.clear();
             self.security_index = 0;
             self.hex.selection = [None, None];
@@ -5592,8 +5745,8 @@ impl WorkbenchState {
         self.chip_source = None;
         self.detected_chip = None;
         self.detection = None;
-        self.source_details_open = false;
         self.has_backup = false;
+        self.last_write = None;
         self.jump_target = None;
         self.buffer = BufferView::default();
         self.buffers_ready = false;
@@ -6311,6 +6464,8 @@ impl WorkbenchState {
             Action::FillDialog => self.open_fill_dialog(),
             Action::SelectAll => self.select_all_active(),
             Action::JumpTo => self.jump_to_offset(),
+            Action::DefineBlock => false,
+            Action::FocusSearch => false,
             Action::CopyReadToWrite => self.copy_read_to_write(),
             Action::SwapBuffers => self.swap_buffers(),
             Action::ClearRead => self.clear_read_buffer(),
@@ -6340,6 +6495,7 @@ impl WorkbenchState {
             Action::AutoProgram | Action::ToggleAutoPanel => self.toggle_auto_panel(),
             Action::StartAuto => self.start_auto(),
             Action::Program => self.request_confirm(ConfirmActionKind::Write),
+            Action::RepeatWrite => self.repeat_write(),
             Action::Erase => self.request_confirm(ConfirmActionKind::Erase),
             Action::Stop => self.request_stop(),
             Action::Sfdp => self.sfdp_info(),
@@ -6385,7 +6541,6 @@ impl WorkbenchState {
             }
             Action::ToggleSyncScroll => self.toggle_sync_scroll(),
             Action::ToggleAlwaysOnTop => self.toggle_always_on_top(),
-            Action::ToggleSourceDetails => self.toggle_source_details(),
             Action::OpenChipDetails => {
                 if self.selected_chip.is_some() {
                     self.overlay_scroll = 0;

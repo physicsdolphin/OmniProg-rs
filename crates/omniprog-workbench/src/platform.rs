@@ -14,11 +14,10 @@ pub const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/omniprog-256.png
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonStyle {
     Default,
-    Accent,
+    Primary,
+    Neutral,
+    Subdued,
     Danger,
-    Subtle,
-    Green,
-    Amber,
 }
 
 #[cfg(target_os = "linux")]
@@ -39,6 +38,8 @@ mod imp {
         fn omniprog_qt_cursor_pos(x: *mut f64, y: *mut f64) -> bool;
         fn omniprog_qt_left_button_down() -> bool;
         fn omniprog_qt_focus_widget(widget: *mut c_void);
+        fn omniprog_qt_focus_and_select(widget: *mut c_void);
+        fn omniprog_qt_text_input_focused() -> bool;
         fn omniprog_qt_watch_enter(widget: *mut c_void, callback: extern "C" fn());
     }
 
@@ -80,11 +81,10 @@ mod imp {
     pub fn style_button<W: AsWidget>(widget: &W, style: ButtonStyle) {
         let kind = match style {
             ButtonStyle::Default => return,
-            ButtonStyle::Accent => 1,
-            ButtonStyle::Danger => 2,
-            ButtonStyle::Subtle => 3,
-            ButtonStyle::Green => 4,
-            ButtonStyle::Amber => 5,
+            ButtonStyle::Primary => 1,
+            ButtonStyle::Neutral => 2,
+            ButtonStyle::Subdued => 3,
+            ButtonStyle::Danger => 4,
         };
         let ptr = widget.as_widget().as_qt::<c_void>();
         if !ptr.is_null() {
@@ -169,6 +169,21 @@ mod imp {
         // Safety: pointer comes from a live native widget owned by winio.
         unsafe { omniprog_qt_focus_widget(ptr) }
         true
+    }
+
+    pub fn focus_and_select<W: AsWidget>(widget: &W) -> bool {
+        let ptr = widget.as_widget().as_qt::<c_void>();
+        if ptr.is_null() {
+            return false;
+        }
+        // Safety: pointer comes from a live native widget owned by winio.
+        unsafe { omniprog_qt_focus_and_select(ptr) }
+        true
+    }
+
+    pub fn text_input_focused() -> bool {
+        // Safety: called after the Qt application object exists.
+        unsafe { omniprog_qt_text_input_focused() }
     }
 }
 
@@ -363,6 +378,14 @@ mod win_window {
         };
         ui.Focus(FocusState::Programmatic).unwrap_or(false)
     }
+
+    pub fn focus_and_select<W: AsWidget>(widget: &W) -> bool {
+        focus_widget(widget)
+    }
+
+    pub fn text_input_focused() -> bool {
+        false
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -433,39 +456,60 @@ mod mac_window {
         // Safety: pointer comes from a live native NSView owned by winio.
         unsafe { omniprog_appkit_focus_view(ptr) }
     }
+
+    pub fn focus_and_select<W: AsWidget>(widget: &W) -> bool {
+        focus_widget(widget)
+    }
+
+    pub fn text_input_focused() -> bool {
+        false
+    }
 }
 
 pub use imp::{
     apply_theme, detect_system_theme, set_min_window_size, style_button, style_checkbox,
+    text_input_focused,
 };
 #[cfg(target_os = "linux")]
 pub use imp::{apply_window_icon, set_always_on_top};
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 pub use imp::{apply_window_icon, set_always_on_top};
 #[cfg(target_os = "linux")]
-pub use imp::{cursor_position, focus_widget, left_button_down};
+pub use imp::{cursor_position, focus_and_select, focus_widget, left_button_down};
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-pub use imp::{cursor_position, focus_widget, left_button_down};
+pub use imp::{cursor_position, focus_and_select, focus_widget, left_button_down};
 #[cfg(target_os = "macos")]
 pub use mac_window::{
-    apply_window_icon, cursor_position, focus_widget, left_button_down, set_always_on_top,
+    apply_window_icon, cursor_position, focus_and_select, focus_widget, left_button_down,
+    set_always_on_top,
 };
 #[cfg(target_os = "windows")]
 pub use win_window::{
-    apply_window_icon, cursor_position, focus_widget, left_button_down, set_always_on_top,
+    apply_window_icon, cursor_position, focus_and_select, focus_widget, left_button_down,
+    set_always_on_top,
 };
+
+fn theme_override() -> Option<Theme> {
+    match std::env::var("OMNIPROG_THEME") {
+        Ok(value) if value.eq_ignore_ascii_case("dark") => Some(Theme::Dark),
+        Ok(value) if value.eq_ignore_ascii_case("light") => Some(Theme::Light),
+        _ => None,
+    }
+}
 
 /// Detect the operating system's appearance and apply the matching native
 /// Qt palette on Linux, returning the theme for the painted workbench surface.
+/// `OMNIPROG_THEME=dark|light` is an explicit diagnostic override; by default
+/// the desktop colour scheme is followed.
 pub fn init_theme() -> Theme {
-    let theme = detect_system_theme();
+    let theme = theme_override().unwrap_or_else(detect_system_theme);
     apply_theme(theme);
     theme
 }
 
 /// Re-read the OS appearance after a native theme-change notification.
 pub fn refresh_theme() -> Theme {
-    let theme = detect_system_theme();
+    let theme = theme_override().unwrap_or_else(detect_system_theme);
     apply_theme(theme);
     theme
 }

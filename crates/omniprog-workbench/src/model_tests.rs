@@ -1917,7 +1917,7 @@ fn xtw_offline_controls_preselect_and_log_legacy_messages() {
     assert!(
         log_texts(&state)
             .iter()
-            .any(|t| t == "已接受 36 MHz 读取风险；主机会在读取时自动校准并补偿 1-bit 对齐")
+            .any(|t| t == "已接受 36 MHz 读取风险；读取时自动校准/补偿")
     );
 
     // Channel 1 (SPI2) blocks both boost toggles with the legacy warning.
@@ -1964,7 +1964,7 @@ fn xtw_offline_controls_preselect_and_log_legacy_messages() {
     assert!(
         log_texts(&state)
             .iter()
-            .any(|t| t == "已取消切换到 18 MHz（保持原 SPI 速率）")
+            .any(|t| t == "已取消切换到 18 MHz，保持原速率")
     );
 
     // Auto train offline logs pending and clears manual boosts.
@@ -1976,7 +1976,7 @@ fn xtw_offline_controls_preselect_and_log_legacy_messages() {
     assert!(
         log_texts(&state)
             .iter()
-            .any(|t| t == "已切换到 XTW-5 Auto train，连接并选择 SPI NOR 芯片后自动开始训练")
+            .any(|t| t == "已切至 Auto Train；连接并选择 SPI NOR 后自动训练")
     );
 }
 
@@ -1991,7 +1991,7 @@ fn xtw_auto_train_rejects_non_nor_selection_offline() {
     assert!(
         log_texts(&state)
             .iter()
-            .any(|t| t == "XTW-5 Auto train 仅支持 SPI NOR 芯片")
+            .any(|t| t == "XTW-5 Auto Train 仅支持 SPI NOR")
     );
 }
 
@@ -2869,22 +2869,22 @@ fn security_error_and_info_formatting_match_legacy_bilingual() {
     assert_eq!(
         messages::security_hex_info_line(Lang::Zh, 1, 0x0010, 256, &data, 7, false, 0, 16, 16),
         format!(
-            "安全寄存器 1 · 地址 0x0010 · 256 B · CRC32=0x{crc:08X} · 耗时 7 ms · 窗口行 0x0..0x10 / 0x10"
+            "安全寄存器 1，地址 0x0010，256 B，CRC32=0x{crc:08X}，耗时 7 ms，窗口行 0x0..0x10 / 0x10"
         )
     );
     assert_eq!(
         messages::security_hex_info_line(Lang::En, 1, 0x0010, 256, &data, 7, true, 0, 16, 16),
         format!(
-            "Security Register 1 · Address 0x0010 · 256 B · CRC32=0x{crc:08X} · 7 ms · Modified (not written) · Rows 0x0..0x10 / 0x10"
+            "Security Register 1, Address 0x0010, 256 B, CRC32=0x{crc:08X}, 7 ms, Modified (not written), Rows 0x0..0x10 / 0x10"
         )
     );
     assert_eq!(
         messages::security_hex_not_read_line(Lang::Zh, 2, 0x0040, 256),
-        "安全寄存器 2 · 地址 0x0040 · 256 B · 尚未读取"
+        "安全寄存器 2，地址 0x0040，256 B，尚未读取"
     );
     assert_eq!(
         messages::security_hex_not_read_line(Lang::En, 2, 0x0040, 256),
-        "Security Register 2 · Address 0x0040 · 256 B · Not read yet"
+        "Security Register 2, Address 0x0040, 256 B, Not read yet"
     );
 }
 
@@ -2947,12 +2947,12 @@ fn auto_start_silent_guards_and_local_errors_match_legacy() {
     assert!(state.start_auto());
     assert_eq!(
         log_texts(&state).last().map(String::as_str),
-        Some("自动操作: 请至少选择 ID 校验/擦除/查空/写入/校验 中的一项")
+        Some("自动操作: 至少选择一项自动步骤")
     );
     assert!(
         result_lines(&state)
             .iter()
-            .any(|line| line == "自动操作: 请至少选择 ID 校验/擦除/查空/写入/校验 中的一项")
+            .any(|line| line == "自动操作: 至少选择一项自动步骤")
     );
 
     // Read-only chip with erase/write selected.
@@ -2962,7 +2962,7 @@ fn auto_start_silent_guards_and_local_errors_match_legacy() {
     assert!(state.start_auto());
     assert_eq!(
         log_texts(&state).last().map(String::as_str),
-        Some("自动操作: 当前芯片为只读/不支持的协议，禁止擦除或写入")
+        Some("自动操作: 只读/不支持协议：擦除、写入禁用")
     );
     state.chips[selected].writable = true;
 
@@ -3117,7 +3117,7 @@ fn channel_ui_cache_preserves_chip_source_pending_nibble_and_ranges() {
 }
 
 #[test]
-fn overlay_and_source_scroll_clamp_to_painted_max() {
+fn overlay_scroll_clamps_to_painted_max() {
     let mut state = offline_xtw_state();
     state.overlay_scroll_max.set(5);
     state.overlay_scroll = 3;
@@ -3128,25 +3128,90 @@ fn overlay_and_source_scroll_clamp_to_painted_max() {
     assert_eq!(state.overlay_scroll, 3);
     assert!(state.scroll_overlay_lines(5));
     assert!(!state.scroll_overlay_lines(1));
-    state.source_scroll_max.set(2);
-    state.source_scroll = 1;
-    assert!(state.scroll_source_lines(5));
-    assert_eq!(state.source_scroll, 2);
-    assert!(!state.scroll_source_lines(1));
-    assert!(state.scroll_source_lines(-5));
-    assert_eq!(state.source_scroll, 0);
 
-    // Toggling source details resets the popup scroll; closing an overlay too.
-    state.chips.push(test_chip(ChipFamily::SpiNor));
-    state.chips[0].source_details = vec!["detail".into()];
-    state.selected_chip = Some(0);
-    state.source_scroll = 4;
-    assert!(state.toggle_source_details());
-    assert_eq!(state.source_scroll, 0);
+    // Closing an overlay resets its shared scroll position.
     state.overlay_scroll = 7;
     state.overlay = Overlay::More;
     assert!(state.close_overlay());
     assert_eq!(state.overlay_scroll, 0);
+}
+
+#[test]
+fn confirm_summary_is_compact_and_details_live_behind_info_toggle() {
+    let mut state = offline_xtw_state();
+    let range = ByteRange::new(0x100, 0x1000);
+    let view = PlanView {
+        action: ConfirmActionKind::Write,
+        range,
+        preserve_outside: true,
+        verify: true,
+        differential: true,
+        skip_blank: false,
+        fast_verify: true,
+        plan: Some(omniprog_engine::PlanSummary {
+            mode: omniprog_core::plan::PlanMode::Write,
+            target: range,
+            affected_units: 2,
+            unit_bytes: 0x2000,
+            backup_bytes: 0x2000,
+            program_bytes_estimate: 0x1000,
+            verify_bytes_estimate: 0x1000,
+            preserve_outside: true,
+            notes: vec![
+                "写操作未对齐到擦除单元：如果出现 0→1 位变化，需要擦除并回写整个受影响单元，范围外数据会自动保留。"
+                    .into(),
+            ],
+        }),
+        diff: Some(omniprog_engine::BufferDiffSummary {
+            range,
+            changed_bytes: 128,
+            changed_ranges: vec![ByteRange::new(0x100, 128)],
+            differential_mode: Some(omniprog_core::operation::DifferentialMode::FullRange),
+            skip_blank: false,
+            non_ff_bytes: None,
+            segment_count: None,
+        }),
+    };
+
+    let zh = view.lines(Lang::Zh);
+    assert!(zh.iter().any(|line| line.contains("全量差分")));
+    assert!(zh.iter().any(|line| line.starts_with("差异")));
+    assert!(
+        !zh.iter().any(|line| line.contains("提示:")
+            || line.contains("读出基线")
+            || line.contains("擦除并回写整个")),
+        "summary should stay dense: {zh:?}"
+    );
+    let en = view.lines(Lang::En);
+    assert!(en.iter().any(|line| line.contains("Full-range diff")));
+    assert!(!en.iter().any(|line| line.contains("Note:")));
+
+    // Technical rationale and geometry notes are available behind the info icon.
+    let details_zh = view.detail_lines(Lang::Zh);
+    assert!(
+        details_zh
+            .iter()
+            .any(|line| line.contains("复用完整读出基线"))
+    );
+    assert!(details_zh.iter().any(|line| line.contains("写操作未对齐")));
+    let details_en = view.detail_lines(Lang::En);
+    assert!(
+        details_en
+            .iter()
+            .any(|line| line.contains("reuses the complete read baseline"))
+    );
+
+    state.overlay = Overlay::Confirm(view);
+    state.overlay_scroll = 4;
+    assert!(state.toggle_confirm_details());
+    assert!(state.confirm_details);
+    assert_eq!(state.overlay_scroll, 0);
+    assert!(state.toggle_confirm_details());
+    assert!(!state.confirm_details);
+
+    state.confirm_details = true;
+    assert!(state.close_overlay());
+    assert!(!state.confirm_details);
 }
 
 #[test]
@@ -3447,7 +3512,7 @@ fn mock_connect_reports_selected_legacy_board_profile() {
     wait_connected(&mut state);
     assert_eq!(
         state.connection_summary(Lang::Zh).as_deref(),
-        Some("Mock 模拟器已连接 · 板型 ch341a_5v")
+        Some("Mock 模拟器已连接，板型 ch341a_5v")
     );
     assert!(state.logs.iter().any(|entry| match &entry.msg {
         LogMsg::Engine { id, params, .. } if *id == MessageId::MockConnected => {
@@ -3796,4 +3861,70 @@ fn hex_resize_across_layout_breakpoints_resets_scroll() {
     state.hex.scroll_rows = [2, 2];
     state.set_hex_layout(true, false, 6);
     assert_eq!(state.hex.scroll_rows, [2, 2]);
+}
+
+#[test]
+fn repeat_write_replays_last_intent_through_confirmation() {
+    let mut state = state_for(MockProfile::Ch341a, true);
+    wait_connected(&mut state);
+    let path = load_bytes(&mut state, &sample_bytes(1024));
+
+    // No previous write: safe no-op with a hint, never opens the dialog.
+    state.last_write = None;
+    let mark = state.logs.len();
+    assert!(state.repeat_write());
+    assert!(matches!(state.overlay, Overlay::None));
+    assert!(state.logs[mark..].iter().any(|entry| matches!(
+        entry.msg,
+        LogMsg::Ui {
+            key: crate::i18n::Key::UiNoRepeatWrite
+        }
+    )));
+
+    // First confirmed write captures range and options.
+    state.set_range_values(0, 0x200);
+    state.options.differential_write = false;
+    state.options.skip_blank = true;
+    state.options.verify_after_write = false;
+    assert!(state.request_confirm(ConfirmActionKind::Write));
+    pump(&mut state, |s| matches!(s.overlay, Overlay::Confirm(_)));
+    assert!(state.confirm_accept());
+    let mark = state.logs.len();
+    wait_log_after(&mut state, mark, MessageId::WriteCompleted);
+    settle(&mut state);
+
+    // Change UI state, then F2 repeats the recorded intent via a fresh plan
+    // preview and confirmation with the recorded range/options restored.
+    state.set_range_values(0x100, 0x40);
+    state.options.differential_write = true;
+    state.options.skip_blank = false;
+    state.options.verify_after_write = true;
+    assert!(state.repeat_write());
+    pump(&mut state, |s| matches!(s.overlay, Overlay::Confirm(_)));
+    let Overlay::Confirm(view) = &state.overlay else {
+        panic!("repeat write must open confirmation");
+    };
+    assert_eq!(view.range, ByteRange::new(0, 0x200));
+    assert!(!view.differential);
+    assert!(view.skip_blank);
+    assert!(!view.verify);
+    assert!(!state.options.differential_write);
+    assert!(state.options.skip_blank);
+    assert!(!state.options.verify_after_write);
+    assert_eq!(state.offset_text, "0x0");
+    assert_eq!(state.length_text, "0x200");
+    assert!(state.confirm_cancel());
+    cleanup(&[path]);
+}
+
+#[test]
+fn chip_info_copy_includes_provenance_for_details_view() {
+    let mut state = offline_xtw_state();
+    state.chips.push(test_chip(ChipFamily::SpiNor));
+    state.chips[0].source_labels = vec!["vendor".into()];
+    state.chips[0].source_details = vec!["omniprog chip database / vendor datasheet".into()];
+    state.selected_chip = Some(0);
+    let text = state.copy_chip_info_text().expect("chip info text");
+    assert!(text.contains("来源详情:"));
+    assert!(text.contains("omniprog chip database / vendor datasheet"));
 }

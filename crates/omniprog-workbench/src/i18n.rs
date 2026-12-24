@@ -75,39 +75,21 @@ macro_rules! catalog {
 }
 
 catalog! {
-    AppTitle => ("OmniProg-rs · 通用编程器", "OmniProg-rs · Universal Programmer"),
+    AppTitle => ("OmniProg-rs — 通用编程器", "OmniProg-rs — Universal Programmer"),
     SimBadge => ("模拟器", "Simulator"),
     SimShort => ("模拟器", "Sim"),
     SimulatedData => ("模拟数据", "Simulated data"),
     ReadOnly => ("只读", "Read-only"),
     UnverifiedFw => ("未验证固件", "unverified firmware"),
 
-    NoticeOffline => (
-        "设备离线：仍可打开文件、选择芯片并编辑写入缓冲；连接后才能读取或编辑芯片。",
-        "Device offline: you can still open files, pick a chip and edit the write buffer; connect to read or modify the chip."
-    ),
-    NoticeReadOnly => (
-        "当前固件尚未验证：仅支持只读。编程、擦除和自动烧录已禁用。",
-        "Unverified firmware: read-only. Program, Erase and Auto Program are disabled."
-    ),
-    NoticeMismatch => (
-        "所选芯片与实测 ID 不一致：写入已禁用；请重新检测或选回匹配型号。",
-        "Selected chip differs from the detected ID: writing disabled; re-detect or reselect the matching model."
-    ),
-    NoticeChannelAuto => (
-        "双通道设备写入前必须选择明确通道（CH0 或 CH1），自动通道仅可用于读取。",
-        "Dual-channel programmer requires an explicit channel (CH0 or CH1) for writes; Auto is read-only."
-    ),
-    NoticeUncertain => (
-        "状态不确定：上次写入操作被中断，受影响区域不可信。请重新检测芯片后再继续，不要自动重试。",
-        "State uncertain: the last write was interrupted and the affected region is unreliable. Re-detect the chip before continuing; do not auto-retry."
-    ),
+    NoticeOffline => ("设备离线：可编辑写入缓冲；连接后可读写芯片", "Offline: write buffer editable; connect to read/write"),
+    NoticeReadOnly => ("只读固件：编程、擦除、自动烧录已禁用", "Read-only firmware: program/erase/auto disabled"),
+    NoticeMismatch => ("芯片 ID 不匹配：写入已禁用；重新检测或选择匹配型号", "Chip ID mismatch: write disabled; re-detect or select matching model"),
+    NoticeChannelAuto => ("双通道写入需指定 CH0/CH1；Auto 仅支持读取", "Dual-channel writes require CH0/CH1; Auto read-only"),
+    NoticeUncertain => ("状态不确定：上次写入中断，受影响区域不可信；重新检测芯片后再继续，勿自动重试", "State uncertain: last write interrupted, affected region unreliable; re-detect chip before continuing; do not auto-retry"),
 
     StatusOffline => ("设备离线", "Device offline"),
-    StatusOfflineHint => (
-        "设备离线 · 点击“自动探测”或选择接口/驱动和板型后点击“连接”",
-        "Device offline · Click Auto Detect or select interface/driver and board, then Connect"
-    ),
+    StatusOfflineHint => ("设备离线：自动探测或选择接口/板型后连接", "Offline: Auto Detect or select interface/board, then Connect"),
     StatusOnline => ("设备在线", "Online"),
     StatusConnecting => ("正在连接…", "Connecting…"),
     StatusReady => ("就绪", "Ready"),
@@ -172,53 +154,23 @@ catalog! {
     LangTipToZh => ("切换到中文", "Switch to Chinese"),
     LogLatestTip => ("日志回到底部", "Scroll logs to bottom"),
     ResultsLatestTip => ("详情回到底部", "Scroll details to bottom"),
-    ChannelXtwTip => (
-        "XTW-5 双 SPI 通道：自动按 0x31 检测标志选择；通道 0 (SPI1) 最高 36 MHz 并支持读写翻倍；通道 1 (SPI2) 固定最高 18 MHz，不支持翻倍",
-        "XTW-5 dual SPI channels: selected from 0x31 flags; channel 0 (SPI1) supports up to 36 MHz with boost, channel 1 (SPI2) is limited to 18 MHz"
-    ),
-    TrainTip => (
-        "对 XTW-5 执行 SPI 速率自动训练",
-        "Run XTW-5 SPI speed auto-training"
-    ),
-    SpeedTip => (
-        "XTW-5 SPI 速率（通道 1/SPI2 固定最高 18 MHz）",
-        "XTW-5 SPI speed (channel 1/SPI2 max 18 MHz)"
-    ),
-    ReadBoostChannelOneTip => (
-        "当前为通道 1 (SPI2)，固定最高 18 MHz，不支持读取翻倍（仅通道 0/SPI1 支持）",
-        "Channel 1 (SPI2) is limited to 18 MHz; Read Boost is only available on channel 0 (SPI1)"
-    ),
-    ReadBoostTip => (
-        "将 SPI1 读取数据阶段时钟升一档（18 MHz 时数据阶段 36 MHz，接近硬件采样时序极限）",
-        "Double the SPI1 read-data clock (36 MHz data phase at 18 MHz, near the sampling limit)"
-    ),
-    WriteBoostChannelOneTip => (
-        "当前为通道 1 (SPI2)，固定最高 18 MHz，不支持写入翻倍（仅通道 0/SPI1 支持）",
-        "Channel 1 (SPI2) is limited to 18 MHz; Write Boost is only available on channel 0 (SPI1)"
-    ),
-    WriteBoostTip => (
-        "将 SPI1 写入数据阶段时钟升一档（仅通道 0/SPI1 支持；通道 1/SPI2 固定最高 18 MHz）",
-        "Double the SPI1 write-data clock (channel 0/SPI1 only; channel 1/SPI2 max 18 MHz)"
-    ),
-    CopyDirectionTip => (
-        "量产（片内复制）方向：点击切换 SPI1→SPI2 / SPI2→SPI1",
-        "Production copy direction: click to toggle SPI1→SPI2 / SPI2→SPI1"
-    ),
-    MassCopyTip => (
-        "量产（片内复制）：按方向按钮所示的 SPI 通道方向整片复制（目标 RMW 差分写入并校验）",
-        "Production copy: copy the whole chip in the shown SPI direction (destination uses differential RMW and verify)"
-    ),
-    FirmwareTip => (
-        "XTW-5 固件更新：选择 .iap 固件包并通过 BOOT 协议刷写（仅 XTW-5 可用）",
-        "XTW-5 firmware update: select an .iap package and flash via BOOT (XTW-5 only)"
-    ),
-    BenchmarkTip => (
-        "对芯片执行只读吞吐测试并显示速率",
-        "Run a read-only throughput benchmark"
-    ),
+    ChannelXtwTip => ("双 SPI 通道：0x31 标志自动选择；CH0/SPI1 ≤36 MHz + 读写翻倍；CH1/SPI2 ≤18 MHz", "Dual SPI: auto-select via 0x31 flags; CH0/SPI1 ≤36 MHz + boost; CH1/SPI2 ≤18 MHz"),
+    TrainTip => ("XTW-5 SPI 速率自动训练", "XTW-5 SPI speed auto-train"),
+    SpeedTip => ("XTW-5 SPI 速率；CH1/SPI2 ≤18 MHz", "XTW-5 SPI speed; CH1/SPI2 ≤18 MHz"),
+    ReadBoostChannelOneTip => ("CH1/SPI2 固定 ≤18 MHz；读取翻倍仅 CH0/SPI1", "CH1/SPI2 fixed ≤18 MHz; Read ×2 on CH0/SPI1 only"),
+    ReadBoostTip => ("SPI1 读数据阶段升档：18 MHz → 36 MHz（采样时序极限）", "SPI1 read-data clock boost: 18 MHz → 36 MHz (sampling limit)"),
+    WriteBoostChannelOneTip => ("CH1/SPI2 固定 ≤18 MHz；写入翻倍仅 CH0/SPI1", "CH1/SPI2 fixed ≤18 MHz; Write ×2 on CH0/SPI1 only"),
+    WriteBoostTip => ("SPI1 写数据阶段升档；仅 CH0/SPI1", "SPI1 write-data clock boost; CH0/SPI1 only"),
+    CopyDirectionTip => ("量产复制方向：点击切换 SPI1→SPI2 / SPI2→SPI1", "Mass-copy direction: click to toggle SPI1→SPI2 / SPI2→SPI1"),
+    MassCopyTip => ("片内整片复制：目标 RMW 差分写入 + 校验", "Whole-chip copy: destination diff RMW + verify"),
+    FirmwareTip => ("XTW-5 BOOT 刷写（仅 .iap 包）", "XTW-5 BOOT flash (.iap package only)"),
+    BenchmarkTip => ("只读吞吐测试", "Read-only throughput test"),
     DetectNor => ("检测 NOR", "Detect NOR"),
     DetectNand => ("检测 NAND", "Detect NAND"),
     ProbeI2c => ("探测 I2C", "Probe I2C"),
+    DetectNorButton => ("检测 NOR", "NOR"),
+    DetectNandButton => ("检测 NAND", "NAND"),
+    ProbeI2cButton => ("探测 I2C", "I2C"),
     PreviewPlan => ("预览计划", "Preview Plan"),
     ToggleCopyDirection => ("切换方向", "Flip direction"),
     CopyDirection => ("量产复制方向", "Mass-copy direction"),
@@ -232,20 +184,11 @@ catalog! {
     ApplyLabel => ("应用", "Apply"),
     UiBufferUnavailable => ("缓冲区不可用", "Buffer unavailable"),
     UiConfirmCancelled => ("已取消操作", "Operation cancelled"),
-    UiReadBoostAccepted => (
-        "已接受 36 MHz 读取风险；主机会在读取时自动校准并补偿 1-bit 对齐",
-        "Accepted 36 MHz read risk; the host will calibrate and compensate 1-bit alignment on reads"
-    ),
-    UiReadBoostCancelled => ("已取消开启 XTW-5 读取翻倍", "XTW-5 Read Boost enable cancelled"),
-    UiSpeedRiskCancelled => ("已取消切换到 18 MHz（保持原 SPI 速率）", "Switch to 18 MHz cancelled (keeping current SPI speed)"),
-    UiReadBoostStale => (
-        "已取消开启 XTW-5 读取翻倍：当前状态已变化",
-        "XTW-5 Read Boost enable cancelled: state changed"
-    ),
-    UiChannelUnsupported => (
-        "当前 XTW-5 连接不支持显式 SPI 通道选择",
-        "The connected XTW-5 does not support explicit SPI channel selection"
-    ),
+    UiReadBoostAccepted => ("已接受 36 MHz 读取风险；读取时自动校准/补偿", "36 MHz read risk accepted; auto-calibrate/compensate on read"),
+    UiReadBoostCancelled => ("已取消开启读取翻倍", "Read ×2 enable cancelled"),
+    UiSpeedRiskCancelled => ("已取消切换到 18 MHz，保持原速率", "18 MHz switch cancelled; speed unchanged"),
+    UiReadBoostStale => ("已取消开启读取翻倍：状态已变化", "Read ×2 enable cancelled: state changed"),
+    UiChannelUnsupported => ("当前 XTW-5 连接不支持显式 SPI 通道", "Connected XTW-5 does not support explicit SPI channel"),
     UiReadBoostChannelOne => (
         "当前为 XTW-5 通道 1（SPI2），固定最高 18 MHz，不支持读取翻倍（仅通道 0/SPI1 支持）",
         "XTW-5 channel 1 (SPI2) is limited to 18 MHz; Read Boost is only available on channel 0 (SPI1)"
@@ -274,33 +217,16 @@ catalog! {
         "自动训练未成功，已退出 Auto train 并恢复原 SPI 速率",
         "Auto Train failed; exited Auto Train and restored the previous SPI speed"
     ),
-    UiAutoTrainNotNor => ("XTW-5 Auto train 仅支持 SPI NOR 芯片", "XTW-5 Auto Train supports SPI NOR chips only"),
-    UiAutoTrainNeedsChip => (
-        "XTW-5 Auto train 需要先选择 SPI NOR 芯片",
-        "Select an SPI NOR chip before XTW-5 Auto Train"
-    ),
-    UiAutoTrainExitedNor => (
-        "XTW-5 Auto train 仅支持 SPI NOR 芯片，已退出 Auto train",
-        "XTW-5 Auto Train supports SPI NOR chips only; exited Auto Train"
-    ),
-    UiAutoTrainPending => (
-        "已切换到 XTW-5 Auto train，连接并选择 SPI NOR 芯片后自动开始训练",
-        "Switched to XTW-5 Auto train; training starts after connecting and selecting an SPI NOR chip"
-    ),
+    UiAutoTrainNotNor => ("XTW-5 Auto Train 仅支持 SPI NOR", "XTW-5 Auto Train supports SPI NOR only"),
+    UiAutoTrainNeedsChip => ("XTW-5 Auto Train 需先选择 SPI NOR 芯片", "Select an SPI NOR chip before XTW-5 Auto Train"),
+    UiAutoTrainExitedNor => ("非 SPI NOR，已退出 Auto Train", "Non-SPI-NOR; exited Auto Train"),
+    UiAutoTrainPending => ("已切至 Auto Train；连接并选择 SPI NOR 后自动训练", "Switched to Auto Train; training starts after connecting and selecting SPI NOR"),
     SettingsTitle => ("高级设置", "Advanced Settings"),
     SettingsInterface => ("接口与板型", "Interface & board"),
     SettingsSpi => ("XTW-5 SPI 与电压", "XTW-5 SPI & voltage"),
     SettingsDevice => ("当前设备", "Current device"),
-    SettingsHint => (
-        "接口 / 板型在选择“连接”或“自动连接”时生效；速率、VCC 与读写翻倍随当前 XTW-5 连接实时应用。",
-        "Interface and board profile apply when connecting; speed, VCC and boost options apply live to the connected XTW-5."
-    ),
-    SettingsNoXtw => (
-        "当前接口不是 XTW-5：SPI 速率、通道、VCC 覆盖和读写翻倍不适用。",
-        "The selected interface is not XTW-5: SPI speed, channel, VCC override and boosts do not apply."
-    ),
-    SourceDetailsExpand => ("▸ 来源详情", "▸ Source details"),
-    SourceDetailsCollapse => ("▾ 来源详情", "▾ Source details"),
+    SettingsHint => ("接口/板型于连接时生效；速率/VCC/翻倍实时应用", "Interface/board apply on connect; speed/VCC/boost apply live"),
+    SettingsNoXtw => ("非 XTW-5 接口：SPI 速率、通道、VCC、翻倍不适用", "Non-XTW-5 interface: SPI speed/channel/VCC/boost N/A"),
     ChipDetailsTitle => ("芯片详情", "Chip Details"),
     Yes => ("是", "Yes"),
     No => ("否", "No"),
@@ -332,36 +258,24 @@ catalog! {
     UiBackupDirTitle => ("选择备份输出文件夹", "Select backup output folder"),
     UiCancelBackupDir => ("已取消选择备份文件夹", "Backup folder selection cancelled"),
     UiFirmwarePickCancelled => ("已取消选择 XTW-5 固件包", "Cancelled choosing XTW-5 firmware package"),
-    UiFirmwareReconnected => ("XTW-5 固件更新后已重新连接", "Reconnected after XTW-5 firmware update"),
-    UiFirmwareReconnectFailed => ("固件已更新，但自动重连失败", "Firmware updated, but automatic reconnection failed"),
-    UiFirmwareBootHint => (
-        "若设备停在 BOOT 模式（序列号 102000001E），可保持连接并再次点击“XTW固件更新”选择正确的 .iap 固件包恢复。",
-        "If the device stays in BOOT mode (serial 102000001E), keep it connected and click XTW Firmware Update again with the correct .iap package to recover."
-    ),
+    UiFirmwareReconnected => ("XTW-5 固件更新后已重连", "Reconnected after XTW-5 firmware update"),
+    UiFirmwareReconnectFailed => ("固件已更新；自动重连失败", "Firmware updated; auto-reconnect failed"),
+    UiFirmwareBootHint => ("BOOT 模式 (SN 102000001E)：保持连接并重新选择 .iap", "BOOT mode (SN 102000001E): keep connected and re-select .iap"),
     UiFirmwareFailedGeneric => ("XTW-5 固件更新失败", "XTW-5 firmware update failed"),
     FillDialogTitle => ("填充写入缓冲", "Fill Write Buffer"),
     FillTarget => ("目标", "Target"),
-    FillTargetMain => ("写入缓冲 · 主存储区", "Write buffer · main"),
-    FillTargetSpare => ("写入缓冲 · spare / OOB", "Write buffer · spare / OOB"),
+    FillTargetMain => ("主存储区（写入缓冲）", "Main (write buffer)"),
+    FillTargetSpare => ("spare / OOB（写入缓冲）", "Spare / OOB (write buffer)"),
     FillTargetSecurity => ("安全寄存器", "Security register"),
     FillValueLabel => ("填充字节 (HEX)", "Fill byte (HEX)"),
-    FillValueHint => ("单个字节，默认 FF，例如 0A", "One byte, default FF, e.g. 0A"),
+    FillValueHint => ("单字节 HEX，默认 FF", "One hex byte, default FF"),
     FillStartLabel => ("起始", "Start"),
     FillApply => ("填充", "Fill"),
-    FillInvalid => (
-        "范围或填充字节无效：范围为非空且不越界，填充字节为 00..FF 的单个十六进制值。",
-        "Invalid range or fill byte: range must be non-empty and in bounds; fill byte must be one hex value 00..FF."
-    ),
-    FillTargetHint => (
-        "目标: {target}。范围默认取自当前选区；没有选区时取自范围输入（偏移/长度 或 起点/终点）。",
-        "Target: {target}. Range defaults to the current selection, or the range inputs (Offset/Length or Start/End)."
-    ),
-    FillTargetMainLabel => ("写入缓冲 · 主存储区", "Write buffer · main"),
-    FillTargetSpareLabel => ("写入缓冲 · spare / OOB", "Write buffer · spare / OOB"),
-    FillSummary => (
-        "将把 {start}..{end}（{len} 字节）填充为 {value}",
-        "Fill {start}..{end} ({len} bytes) with {value}"
-    ),
+    FillInvalid => ("范围或填充字节无效：范围需非空且不越界，字节为 00..FF", "Invalid range or fill byte: non-empty in-bounds range; byte 00..FF"),
+    FillTargetHint => ("目标 {target}；范围：当前选区，缺省取范围输入", "Target {target}; range: selection, else range inputs"),
+    FillTargetMainLabel => ("主存储区（写入缓冲）", "Main (write buffer)"),
+    FillTargetSpareLabel => ("spare / OOB（写入缓冲）", "Spare / OOB (write buffer)"),
+    FillSummary => ("填充 {start}..{end} ({len} B) ← {value}", "Fill {start}..{end} ({len} B) ← {value}"),
     PatternTitle => ("图案检查", "Pattern Check"),
     PatternDword => ("按 DWORD（32 位小端）检查", "Check as DWORD (32-bit little-endian)"),
     PatternValue => ("图案值 (HEX)", "Pattern value (HEX)"),
@@ -371,112 +285,61 @@ catalog! {
         "1-8 hex digits, e.g. 12345678 (memory bytes 78 56 34 12)"
     ),
     PatternApply => ("检查", "Check"),
-    PatternRangeHint => (
-        "默认取当前选区；没有选区时取自范围输入。",
-        "Defaults to the current selection, or the range fields when nothing is selected."
-    ),
-    PatternInvalidRange => (
-        "DWORD 检查要求范围长度为 4 的倍数。",
-        "DWORD check requires a range length that is a multiple of 4."
-    ),
-    PatternInvalidValue => (
-        "图案值无效：字节模式输入 1-2 位十六进制，DWORD 模式输入 1-8 位十六进制。",
-        "Invalid pattern value: byte mode expects 1-2 hex digits; DWORD mode expects 1-8 hex digits."
-    ),
-    PatternRangeInfo => (
-        "检查范围: {start} - {end}（{len} 字节）。默认取当前选区；没有选区时取自范围输入。",
-        "Range: {start} - {end} ({len} bytes). Defaults to the current selection, or the range inputs if none."
-    ),
-    PatternSummaryByte => (
-        "将检查 {start}..{end}（{len} 字节）内每个字节是否都为 {value}。",
-        "Check that every byte in {start}..{end} ({len} bytes) equals {value}."
-    ),
-    PatternSummaryDword => (
-        "将检查 {start}..{end}（{len} 字节）内每 4 字节是否都为小端 DWORD {value}（内存字节 {bytes}）。",
-        "Check that every 4 bytes in {start}..{end} ({len} bytes) equal little-endian DWORD {value} (bytes {bytes})."
-    ),
+    PatternRangeHint => ("缺省取当前选区，否则范围输入", "Defaults to selection, else range inputs"),
+    PatternInvalidRange => ("DWORD 检查需 4 字节对齐长度", "DWORD check requires length multiple of 4"),
+    PatternInvalidValue => ("图案值无效：字节 1–2 位 HEX，DWORD 1–8 位 HEX", "Invalid pattern: byte 1–2 hex digits; DWORD 1–8 hex digits"),
+    PatternRangeInfo => ("范围 {start}–{end} ({len} B)", "Range {start}–{end} ({len} B)"),
+    PatternSummaryByte => ("检查 {start}..{end} ({len} B) == {value}", "Check {start}..{end} ({len} B) == {value}"),
+    PatternSummaryDword => ("检查 {start}..{end} ({len} B) == LE DWORD {value} ({bytes})", "Check {start}..{end} ({len} B) == LE DWORD {value} ({bytes})"),
     ReadBoostRiskTitle => ("接近硬件时序极限", "Near Hardware Timing Limit"),
-    ReadBoostRiskEnable => (
-        "即将开启“读取翻倍”：SPI 速率 18 MHz + 读取翻倍 → 读数据阶段 36 MHz。",
-        "Enabling Read ×2: SPI 18 MHz + read boost → 36 MHz data phase."
-    ),
-    ReadBoostRiskSpeed => (
-        "即将切换到 SPI 速率 18 MHz；当前已勾选“读取翻倍” → 读数据阶段 36 MHz。",
-        "Switching to SPI 18 MHz while Read ×2 is enabled → 36 MHz data phase."
-    ),
-    ReadBoostRiskBody => (
-        "接近硬件时序极限，实测需要通过固件校正补偿，是否接受风险？\n\n确认后主机会在读取时自动探测 36 MHz 数据采样；若检测到 1-bit 延迟，则按每 8192 B 原始数据解码 8191 B 进行对齐补偿，末尾不足部分回退到未升档读取。补偿依赖板卡与芯片时序，仍可能失败。",
-        "This is near the hardware timing limit and relies on firmware calibration compensation. Accept the risk?\n\nAfter confirmation the host automatically probes 36 MHz sampling during reads; if a 1-bit delay is detected it decodes 8191 B per 8192 B raw with alignment compensation and falls back to unboosted reads for the tail. Compensation depends on board and chip timing and may still fail."
-    ),
+    ReadBoostRiskEnable => ("18 MHz + 读取翻倍 → 数据阶段 36 MHz", "Read ×2: 18 MHz + read boost → 36 MHz data phase"),
+    ReadBoostRiskSpeed => ("切至 18 MHz + 读取翻倍 → 数据阶段 36 MHz", "18 MHz + Read ×2 → 36 MHz data phase"),
+    ReadBoostRiskBody => ("SPI 18 MHz + 读取翻倍 → 数据阶段 36 MHz，接近采样时序极限。\n\n主机自动探测 1-bit 延迟并按 8192→8191 B 对齐补偿，尾部回退未升档读取；补偿依赖板卡/芯片时序，仍可能失败。", "SPI 18 MHz + Read ×2 → 36 MHz data phase, near the sampling timing limit.\n\nHost auto-probes 1-bit delay and decodes 8191 B per 8192 B raw, falling back to unboosted reads for the tail; compensation depends on board/chip timing and may still fail."),
     ReadBoostRiskAccept => ("接受风险并继续", "Accept risk & continue"),
     FwPickTitle => ("选择 XTW-5 固件更新包 (.iap)", "Select XTW-5 firmware package (.iap)"),
     FwFilter => ("XTW-5 固件包 (*.iap)", "XTW-5 firmware (*.iap)"),
     FwConfirmTitle => ("确认 XTW-5 固件更新", "Confirm XTW-5 Firmware Update"),
-    FwConfirmBody => (
-        "将通过 XTW-5 BOOT 模式刷写固件包：\n\n{path}\n\n刷写期间请勿断电或拔出 USB；完成后设备会自动重启并重新连接。\n若刷写中断或设备停留在 BOOT 模式，可再次点击“XTW固件更新”选择官方 .iap 固件包恢复。",
-        "The firmware package will be flashed via XTW-5 BOOT mode:\n\n{path}\n\nDo not unplug USB or cut power during flashing; the device restarts and reconnects automatically.\nIf flashing is interrupted or the device remains in BOOT mode, run XTW-5 Firmware Update again with the official .iap package to recover."
-    ),
+    FwConfirmBody => ("BOOT 模式刷写:\n\n{path}\n\n禁止断电/拔 USB；完成后自动重启并重连。\n中断或停留 BOOT 时，重新选择官方 .iap 恢复。", "Flash via BOOT mode:\n\n{path}\n\nDo not cut power or unplug USB; device reboots and reconnects automatically.\nIf interrupted or stuck in BOOT, reopen Firmware Update with the official .iap to recover."),
     FwStart => ("开始刷写", "Start flashing"),
-    FwUpgradeShort => ("固件更新", "Firmware update"),
+    FwUpgradeShort => ("固件更新", "Firmware"),
     FwWaitingDevice => ("等待设备重启", "Waiting for device"),
     FwDeviceReady => ("设备已就绪", "Device ready"),
     FwWriting => ("写入固件", "Writing firmware"),
     FwVerifying => ("校验固件", "Verifying firmware"),
-    FwCancelForbidden => ("XTW-5 固件更新进行中，不能取消；请等待完成", "XTW-5 firmware update is running and cannot be cancelled; please wait"),
+    FwCancelForbidden => ("固件更新进行中，不可取消", "Firmware update in progress; cannot cancel"),
     SecurityTitle => ("安全寄存器", "Security Register"),
     SecRead => ("读取", "Read"),
     SecRefresh => ("刷新", "Refresh"),
     SecWrite => ("写入", "Write"),
     SecErase => ("擦除", "Erase"),
-    SecEmpty => ("当前芯片没有安全寄存器配置", "No security register profile for this chip"),
-    SecNotRead => ("尚未读取该安全寄存器：点击“读取”", "Not read yet: click Read"),
-    SecNotReadShort => ("安全寄存器尚未读取", "Security register has not been read yet"),
+    SecEmpty => ("无安全寄存器配置", "No security register profile"),
+    SecNotRead => ("未读取，点击 Read", "Not read; click Read"),
+    SecNotReadShort => ("安全寄存器未读取", "Security register not read"),
     SecLoadingNumber => (
         "正在读取安全寄存器 {number}…",
         "Reading security register {number}..."
     ),
-    SecNotReadNumber => (
-        "尚未读取安全寄存器 {number}：点击上方“读取”",
-        "Security Register {number} not read yet: click Read above"
-    ),
+    SecNotReadNumber => ("安全寄存器 {number} 未读取，点击 Read", "Security register {number} not read; click Read"),
     SecWriteTitle => ("写入安全寄存器失败", "Write security register failed"),
     SecEraseTitle => ("擦除安全寄存器失败", "Erase security register failed"),
-    SecNotConnectedHint => (
-        "尚未连接编程器：连接后点击上方“读取”",
-        "Not connected: connect and click Read above"
-    ),
+    SecNotConnectedHint => ("设备未连接，连接后 Read", "Not connected; connect and Read"),
     SecLoading => ("正在读取安全寄存器…", "Reading security register..."),
     SecModified => ("已修改（未写入）", "Modified (not written)"),
     SecAddress => ("地址", "Address"),
-    AutoPanelTitle => (
-        "自动操作（顺序：ID 校验 → 擦除 → 查空 → 写入 → 校验）",
-        "Auto operations (order: ID check → Erase → Blank → Write → Verify)"
-    ),
+    AutoPanelTitle => ("自动操作：ID→擦除→查空→写入→校验", "Auto: ID→Erase→Blank→Write→Verify"),
     AutoIdCheck => ("ID 校验", "ID check"),
     AutoErase => ("擦除", "Erase"),
     AutoBlank => ("查空", "Blank"),
     AutoWrite => ("写入", "Write"),
     AutoVerify => ("校验", "Verify"),
     AutoStart => ("开始自动", "Start Auto"),
-    AutoNeedStep => ("请至少选择 ID 校验/擦除/查空/写入/校验 中的一项", "Select at least one of ID Check / Erase / Blank / Write / Verify"),
-    AutoReadonly => ("当前芯片为只读/不支持的协议，禁止擦除或写入", "Chip is read-only/unsupported; erase and write are disabled"),
-    AutoNoBuffer => ("缓冲区不可用，无法写入", "Buffer unavailable; cannot write"),
-    AutoWriteSkipDiff => (
-        "自动写入步骤同时勾选跳空与差分：不会自动查空，直接按跳空写入执行；请确认芯片已为空（可启用自动序列中的查空步骤）",
-        "Auto write has both skip-blank and differential enabled: blank check is skipped and skip-blank write runs; make sure the chip is blank (enable Blank in the auto sequence)"
-    ),
-    AutoWriteDiffErase => (
-        "自动序列包含擦除：擦除后芯片为全 FF，差分写入会自动跳过目标中的 FF 字节",
-        "Auto sequence includes erase: after erase the chip is all FF and differential write automatically skips target FF bytes"
-    ),
-    AutoWriteDiff => (
-        "自动写入步骤使用差分写入模式",
-        "Auto write step uses differential write mode"
-    ),
-    AutoWriteSkip => (
-        "自动写入步骤使用跳空写入：从写入缓冲跳过全 FF 页并直接写入非空页（不读改写）",
-        "Auto write step uses skip-blank write: skips all-FF pages and writes non-blank pages without read-modify-write"
-    ),
+    AutoNeedStep => ("至少选择一项自动步骤", "Select at least one auto step"),
+    AutoReadonly => ("只读/不支持协议：擦除、写入禁用", "Read-only/unsupported: erase/write disabled"),
+    AutoNoBuffer => ("写入缓冲不可用", "Write buffer unavailable"),
+    AutoWriteSkipDiff => ("自动写入：跳空覆盖差分；无自动查空，需确保空白", "Auto write: Skip blank overrides Diff; no auto blank check, ensure chip blank"),
+    AutoWriteDiffErase => ("自动写入：差分；擦除后全 FF → 跳过 FF 字节", "Auto write: Diff; post-erase all-FF → skip FF bytes"),
+    AutoWriteDiff => ("自动写入: 差分", "Auto write: Diff"),
+    AutoWriteSkip => ("自动写入：跳空；跳过全 FF 页，无 RMW", "Auto write: Skip blank; skip all-FF pages, no RMW"),
     BusyPatternCheck => ("正在图案检查", "Checking pattern"),
     BusyChipId => ("正在校验芯片 ID", "Verifying chip ID"),
     BusySecurityRead => ("正在读取安全寄存器", "Reading security register"),
@@ -511,6 +374,7 @@ catalog! {
     UiCopiedResults => ("已复制结果", "Copied results"),
     UiCopiedChipInfo => ("已复制芯片信息", "Copied chip info"),
     UiNothingToCopy => ("没有可复制的内容", "Nothing to copy"),
+    UiNoRepeatWrite => ("没有可重复的上一次写入操作", "No previous write to repeat"),
     MiPaste => ("粘贴", "Paste"),
     MiFill => ("填充选区 (0xFF)", "Fill Selection (0xFF)"),
     MiSelectAll => ("全选", "Select All"),
@@ -531,6 +395,8 @@ catalog! {
     MiVerify => ("校验", "Verify"),
     MiAutoProgram => ("自动烧录…", "Auto Program…"),
     MiProgram => ("编程", "Program"),
+    MiRepeatWrite => ("重复写入", "Repeat Write"),
+    MiDefineBlock => ("定义块范围", "Define Block"),
     MiErase => ("擦除", "Erase"),
     MiStop => ("停止", "Stop"),
     MiPreviewPlan => ("预览计划", "Preview Plan"),
@@ -574,6 +440,26 @@ catalog! {
     ToolBadBlock => ("坏块", "Bad Block"),
     ToolMore => ("更多…", "More…"),
 
+    TipToolOpen => ("打开镜像文件到写入缓冲", "Open an image file into the write buffer"),
+    TipToolSave => ("保存写入缓冲到文件", "Save the write buffer to a file"),
+    TipToolAuto => ("按已选步骤执行自动流程", "Run the configured automatic sequence"),
+    TipToolRead => ("读取芯片到读出缓冲", "Read the chip into the read buffer"),
+    TipToolBlank => ("检查目标范围是否为空白", "Check that the target range is blank"),
+    TipToolVerify => ("比对写入缓冲与芯片内容", "Compare the chip against the write buffer"),
+    TipToolProgram => ("确认计划后编程写入缓冲", "Confirm plan, then program write buffer"),
+    TipToolErase => ("擦除目标范围（不可逆）", "Erase target range (irreversible)"),
+    TipToolStop => ("停止当前操作", "Stop the current operation"),
+    TipToolSfdp => ("读取芯片 SFDP 参数表", "Read the chip SFDP parameter table"),
+    TipToolBadBlock => ("扫描坏块", "Scan for bad blocks"),
+    TipToolMore => ("打开更多工具", "Open more tools"),
+    TipRangeMode => ("切换范围输入：偏移/长度 ⇄ 起点/终点", "Toggle range input: Offset/Length ⇄ Start/End"),
+    TipRangeFill => ("将范围设为整片芯片", "Set the range to the whole chip"),
+    TipRangeJump => ("跳转到范围起点", "Jump to the start of the range"),
+    TipRangeCopyToWrite => ("把读出缓冲内容复制到写入缓冲", "Copy the read buffer into the write buffer"),
+    TipTab => ("切换当前数据区", "Switch the active data region"),
+    TipFooterCancel => ("停止当前操作", "Stop the current operation"),
+    TipNoticeClose => ("关闭提示", "Dismiss the notice"),
+
     ChipModel => ("芯片型号", "Chip Model"),
     DetectChip => ("检测芯片", "Detect Chip"),
     Type => ("类型", "Type"),
@@ -589,7 +475,7 @@ catalog! {
     ChipCount => ("选择芯片（显示 {} / 共 {}）", "Select chip ({} / {})"),
     ChipInfo => ("芯片信息", "Chip Info"),
     NoChipSelected => ("尚未选择芯片", "No chip selected"),
-    NoChipHint => ("在列表中选择，或点击“检测芯片”", "Select from the list or click Detect Chip"),
+    NoChipHint => ("列表选择或点击 Detect Chip", "Select from list or click Detect Chip"),
     SourceDetected => ("已检测", "Detected"),
     SourceManual => ("手动选择", "Manual"),
     SourceDatabase => ("数据库", "Database"),
@@ -602,19 +488,13 @@ catalog! {
     OptVerifyCompact => ("写后校验", "Verify"),
     OptDiffCompact => ("差分写入", "Diff write"),
     OptSkipCompact => ("跳过空白", "Skip blank"),
-    OptVerifyHint => ("写入后读回并逐字节比对，确认写入结果。", "Read back after writing and compare every byte."),
-    OptDiffHint => ("只写入与芯片内容不同的字节，减少编程时间。", "Only program bytes that differ from the chip contents."),
-    OptSkipHint => ("跳过全 0xFF 的空白区域；批量写入时请谨慎使用。", "Skip blank 0xFF regions; use with care on batch writes."),
+    OptVerifyHint => ("写后逐字节读回比对", "Full byte readback compare after write"),
+    OptDiffHint => ("擦除单元 RMW；仅编程差异字节", "Per-unit RMW; program differing bytes only"),
+    OptSkipHint => ("跳过 0xFF 空白页；无 RMW、无擦除", "Skip 0xFF blank pages; no RMW/erase"),
     OptErasePreserveOutside => ("擦除保留范围外数据", "Erase: preserve data outside range"),
-    OptErasePreserveOutsideHint => (
-        "擦除时先读出同一擦除单元内的范围外数据并在结束后写回；不勾选则按传统擦除语义处理。",
-        "Read and restore data outside the range within the same erase unit; unchecked keeps raw erase semantics."
-    ),
+    OptErasePreserveOutsideHint => ("同擦除单元范围外数据读出并回写；关闭为整单元擦除", "Read back and restore out-of-range bytes in each unit; off = full-unit erase"),
     OptForceSlowVerify => ("强制完整校验（禁用快速校验）", "Force full verify (disable fast verify)"),
-    OptForceSlowVerifyHint => (
-        "写后校验和手动校验都逐字节读回，不使用固件快速校验。",
-        "Always read back byte by byte for write verification and manual Verify; never use firmware fast verify."
-    ),
+    OptForceSlowVerifyHint => ("禁用固件快速校验；逐字节读回", "Disable firmware fast verify; full byte readback"),
 
     TabMain => ("主存储区", "Main"),
     TabSpare => ("spare 区", "Spare"),
@@ -632,32 +512,17 @@ catalog! {
     NoFile => ("未加载文件", "No file loaded"),
     AddrLabel => ("地址", "Address"),
     AsciiLabel => ("ASCII", "ASCII"),
-    EmptyWriteHint => (
-        "写入缓冲为空：点击“打开”加载文件，或读取芯片后复制到写入缓冲。",
-        "Write buffer is empty: click Open to load a file, or read the chip and copy the readout here."
-    ),
-    EmptyReadHint => (
-        "尚未读取芯片：连接并检测芯片后点击“读取”。",
-        "Nothing read yet: connect, detect a chip, then click Read."
-    ),
-    EmptySpareHint => (
-        "备用区为空（模拟器仅提供主存储区演示数据）。",
-        "Spare area is empty (the simulator only provides main-area demo data)."
-    ),
-    EmptySecurityHint => ("安全寄存器为空", "Security register is empty"),
-    HexEditHint => (
-        "点击字节选择 · Shift+点击扩展 · Ctrl+A 全选 · 直接输入十六进制字节覆写",
-        "Click to select · Shift+Click to extend · Ctrl+A select all · type hex to overwrite"
-    ),
-    HexReadHint => ("只读 · 拖动选择后 Ctrl+C 复制", "Read-only · drag to select, Ctrl+C to copy"),
+    EmptyWriteHint => ("写入缓冲为空：Open 载入镜像，或读取后 Read→Write", "Write buffer empty: Open an image, or read then Read→Write"),
+    EmptyReadHint => ("尚无读回数据：连接并检测芯片后 Read", "No readout: connect, detect chip, then Read"),
+    EmptySpareHint => ("spare 区为空；模拟器仅提供主区演示数据", "Spare empty; simulator provides main-area demo data only"),
+    EmptySecurityHint => ("安全寄存器为空", "Security register empty"),
+    HexEditHint => ("点击选择，Shift+点击扩展，Ctrl+A 全选，输入 HEX 覆写", "Click to select, Shift+Click to extend, Ctrl+A to select all, type hex to overwrite"),
+    HexReadHint => ("只读；拖动选择后 Ctrl+C", "Read-only; drag to select, then Ctrl+C"),
 
     LogTitle => ("操作日志", "Log"),
     LogEmpty => ("暂无日志", "No logs"),
     ResultsTitle => ("结果 / 详情", "Result / Details"),
-    ResultsEmpty => (
-        "暂无输出：执行计划预览、SFDP、坏块扫描或读写操作后在此显示详情。",
-        "No output yet. Run Preview, SFDP, Bad Blocks, or a read/write operation to see details here."
-    ),
+    ResultsEmpty => ("暂无输出：运行 Preview、SFDP、坏块或读写后显示详情", "No output: run Preview, SFDP, Bad Block, or read/write"),
     ResultJumpFirst => ("跳转到首个不匹配", "Jump to first mismatch"),
     UiLatest => ("↓ 最新", "↓ Latest"),
     UiFillCancelled => ("已取消填充", "Fill cancelled"),
@@ -670,10 +535,7 @@ catalog! {
         "图案检查失败：范围或图案输入无效",
         "Pattern check failed: invalid range or pattern value"
     ),
-    UiReadOnlyEdit => (
-        "读出缓冲为只读；请切换到写入缓冲或点击右侧写入缓冲列后再编辑",
-        "Read buffer is read-only; switch to the write buffer or click the right write-buffer column to edit"
-    ),
+    UiReadOnlyEdit => ("读出缓冲只读；切换写入缓冲或点击右列编辑", "Read buffer read-only; switch to write buffer or click right column"),
     UiProgressOverall => ("总进度", "Overall"),
 
     TotalProgress => ("总进度", "Total"),
@@ -682,7 +544,7 @@ catalog! {
     Eta => ("预计", "ETA"),
     InstantRate => ("瞬时速率", "Rate"),
     SelectionLabel => ("选区", "Sel"),
-    NoSelectionHint => ("点击 HEX 字节选择，拖动或 Shift+方向键扩展", "Click a HEX byte to select; drag or Shift+Arrows to extend"),
+    NoSelectionHint => ("点击选择字节，拖动或 Shift+方向键扩展", "Click to select; drag or Shift+Arrows to extend"),
     Dash => ("--", "--"),
 
     DenyReadOnly => ("当前固件尚未验证", "unverified firmware"),
@@ -703,7 +565,7 @@ catalog! {
     StepWrite => ("编程", "Program"),
     StepVerify => ("校验", "Verify"),
 
-    DeviceSimNote => ("模拟器：不会访问真实硬件", "Simulator: no real hardware is accessed"),
+    DeviceSimNote => ("模拟器（不访问硬件）", "Simulator (no hardware access)"),
 
     RangeErrBadOffset => ("偏移格式无效", "invalid offset format"),
     RangeErrBadLength => ("长度格式无效", "invalid length format"),
@@ -716,7 +578,7 @@ catalog! {
     ProbeReasonUsb => ("USB 访问受阻", "USB access blocked"),
     ProbeReasonSkipped => ("探测跳过", "Probe skipped"),
 
-    PolicyAllowed => ("写入策略：允许（模拟器演示）", "Write policy: allowed (simulator demo)"),
+    PolicyAllowed => ("写入策略：允许（模拟器）", "Write policy: allowed (simulator)"),
     PolicyReadOnly => ("写入策略：只读", "Write policy: read-only"),
     ChannelsLabel => ("通道", "channel"),
     PageLabel => ("页", "Page"),
@@ -730,6 +592,8 @@ catalog! {
     ReadAt => ("读取于", "Read"),
     LegendDiffWrite => ("写入差异", "Write diff"),
     LegendDiffRead => ("读出差异", "Read diff"),
+    ConfirmDetailsShow => ("显示技术细节", "Show technical details"),
+    ConfirmDetailsHide => ("隐藏技术细节", "Hide technical details"),
 }
 
 pub fn tr(lang: Lang, key: Key) -> &'static str {
@@ -767,9 +631,9 @@ pub fn detection_note_code_text(lang: Lang, code: &str) -> String {
     match kind {
         "spi_blank_id" => {
             if zh {
-                "没有检测到 SPI 芯片（JEDEC ID 全 0 或全 FF）".into()
+                "未检测到 SPI 芯片 (JEDEC ID 全 0x00/0xFF)".into()
             } else {
-                "No SPI chip detected (JEDEC ID is all 0x00 or 0xFF)".into()
+                "No SPI chip detected (JEDEC ID all 0x00/0xFF)".into()
             }
         }
         "spi_not_detected" => {
@@ -781,62 +645,59 @@ pub fn detection_note_code_text(lang: Lang, code: &str) -> String {
         }
         "jedec_missing" => {
             if zh {
-                "JEDEC ID 不在数据库中，请手动选择或更新数据库".into()
+                "JEDEC ID 未收录，手动选择或更新数据库".into()
             } else {
-                "JEDEC ID is not in the database; select the model manually or update the database"
-                    .into()
+                "JEDEC ID unmapped; select manually or update DB".into()
             }
         }
         "jedec_multiple" => {
             let count = first.parse::<usize>().unwrap_or(0);
             if zh {
-                format!("JEDEC ID 对应 {count} 个候选，请确认具体型号")
+                format!("JEDEC ID 命中 {count} 个候选，确认型号")
             } else {
-                format!("JEDEC ID matches {count} candidate(s); confirm the exact model")
+                format!("JEDEC ID hits {count} candidate(s); confirm model")
             }
         }
         "nand_not_in_database" => {
             if zh {
-                "NAND ID 不在数据库中；NAND 还需要明确的几何参数，不能自动写入".into()
+                "NAND ID 未收录；需显式几何参数，禁止自动写入".into()
             } else {
-                "NAND ID is not in the database; NAND also requires explicit geometry and cannot be written automatically"
-                    .into()
+                "NAND ID unmapped; explicit geometry required, auto-write disabled".into()
             }
         }
         "auto_no_nor_or_nand" => {
             if zh {
-                "未检测到 SPI NOR 或 SPI NAND 芯片（0x9F 返回全 0 或全 FF）".into()
+                "未检测到 SPI NOR/NAND (0x9F 全 0x00/0xFF)".into()
             } else {
-                "No SPI NOR or SPI NAND chip detected (0x9F returned all 0x00 or 0xFF)".into()
+                "No SPI NOR/NAND detected (0x9F all 0x00/0xFF)".into()
             }
         }
         "auto_nor_missing" => {
             if zh {
-                "SPI NOR ID 不在数据库中，请手动选择或更新数据库".into()
+                "SPI NOR ID 未收录，手动选择或更新数据库".into()
             } else {
-                "SPI NOR ID is not in the database; select the model manually or update the database"
-                    .into()
+                "SPI NOR ID unmapped; select manually or update DB".into()
             }
         }
         "auto_nand_no_match" => {
             if zh {
-                "已尝试 SPI NAND，无匹配".into()
+                "SPI NAND 无匹配".into()
             } else {
-                "SPI NAND was also probed with no match".into()
+                "No SPI NAND match".into()
             }
         }
         "auto_nor_no_response" => {
             if zh {
                 "SPI NOR 无响应".into()
             } else {
-                "SPI NOR did not respond".into()
+                "SPI NOR no response".into()
             }
         }
         "auto_nor_nand_no_match" => {
             if zh {
-                "SPI NOR 与 SPI NAND 均未匹配到数据库芯片".into()
+                "SPI NOR/NAND 均未命中数据库".into()
             } else {
-                "Neither SPI NOR nor SPI NAND matched a chip in the database".into()
+                "No SPI NOR/NAND database match".into()
             }
         }
         "auto_both_ids" => format!("NOR ID {first} / NAND ID {second}"),
@@ -849,43 +710,41 @@ pub fn detection_note_code_text(lang: Lang, code: &str) -> String {
         }
         "dual_channel_chip" => {
             if zh {
-                "检测到通道 0 与通道 1 均有芯片（双通道）".into()
+                "双通道均检测到芯片 (CH0 + CH1)".into()
             } else {
-                "Chips detected on both channel 0 and channel 1 (dual-channel)".into()
+                "Chips detected on both channels (CH0 + CH1)".into()
             }
         }
         "chip_on_channel1" => {
             if zh {
-                "芯片位于 XTW-5 通道 1（SPI2）".into()
+                "芯片位于 XTW-5 CH1 (SPI2)".into()
             } else {
-                "Chip is on XTW-5 channel 1 (SPI2)".into()
+                "Chip on XTW-5 CH1 (SPI2)".into()
             }
         }
         "channel_empty" => {
             let channel = first.parse::<u8>().unwrap_or(255);
             let label = detection_channel_label(lang, channel);
             if zh {
-                format!("XTW-5 {label} 未检测到芯片（请检查显式通道选择与接线）")
+                format!("XTW-5 {label} 未检测到芯片，检查显式通道与接线")
             } else {
-                format!(
-                    "No chip detected on XTW-5 {label} (check the explicit channel selection and wiring)"
-                )
+                format!("No chip on XTW-5 {label}; check channel selection/wiring")
             }
         }
         "explicit_channel" => {
             let channel = first.parse::<u8>().unwrap_or(255);
             let label = detection_channel_label(lang, channel);
             if zh {
-                format!("正在使用显式选择的 {label}")
+                format!("使用显式通道 {label}")
             } else {
-                format!("Using explicitly selected {label}")
+                format!("Using explicit {label}")
             }
         }
         "eeprom24" => {
             if zh {
-                "检测到 24 EEPROM（无标准 ID，请手动选择型号）".into()
+                "检测到 24 EEPROM；无标准 ID，手动选择型号".into()
             } else {
-                "24-series EEPROM detected (no standard ID; select the model manually)".into()
+                "24 EEPROM detected; no standard ID, select model manually".into()
             }
         }
         "text" => {
@@ -924,11 +783,11 @@ pub fn device_label(lang: Lang, model: &str, firmware: &str, simulated: bool) ->
     let mut label = String::new();
     if simulated {
         label.push_str(tr(lang, Key::SimShort));
-        label.push_str(" · ");
+        label.push_str(", ");
     }
     label.push_str(model);
     if !firmware.is_empty() {
-        label.push_str(" · FW ");
+        label.push_str(", FW ");
         label.push_str(firmware);
     }
     label
@@ -2536,8 +2395,8 @@ impl ResultMsg {
                 detail,
             } => {
                 let first = match lang {
-                    Lang::Zh => format!("芯片检测：{chip} · JEDEC {jedec}"),
-                    Lang::En => format!("Chip detected: {chip} · JEDEC {jedec}"),
+                    Lang::Zh => format!("芯片检测：{chip}，JEDEC {jedec}"),
+                    Lang::En => format!("Chip detected: {chip}; JEDEC {jedec}"),
                 };
                 vec![first, detail.clone()]
             }
@@ -2559,7 +2418,10 @@ impl ResultMsg {
                 let id_part = if id.is_empty() {
                     String::new()
                 } else {
-                    format!(" · ID {id}")
+                    match lang {
+                        Lang::Zh => format!("，ID {id}"),
+                        Lang::En => format!(", ID {id}"),
+                    }
                 };
                 let family_text = tr(lang, family.key());
                 let mut lines = Vec::new();
@@ -2627,11 +2489,14 @@ impl ResultMsg {
                     firmware.clone()
                 };
                 let head = match lang {
-                    Lang::Zh => format!("设备详情：{model} · FW {fw} · 通道 {ch}"),
-                    Lang::En => format!("Device details: {model} · FW {fw} · channel {ch}"),
+                    Lang::Zh => format!("设备详情：{model}，FW {fw}，通道 {ch}"),
+                    Lang::En => format!("Device details: {model}; FW {fw}; channel {ch}"),
                 };
                 let sim = if *simulated {
-                    format!(" · {}", tr(lang, Key::SimBadge))
+                    match lang {
+                        Lang::Zh => format!("（{}）", tr(lang, Key::SimBadge)),
+                        Lang::En => format!(" ({})", tr(lang, Key::SimBadge)),
+                    }
                 } else {
                     String::new()
                 };
@@ -2661,7 +2526,10 @@ impl ResultMsg {
                     meta.push(messages::connection_detail_text(lang, detail));
                 }
                 if !meta.is_empty() {
-                    lines.push(meta.join(" · "));
+                    lines.push(meta.join(match lang {
+                        Lang::Zh => "；",
+                        Lang::En => "; ",
+                    }));
                 }
                 let policy = match (write_deny, read_only) {
                     (_, Some(reason)) => describe_read_only(lang, reason),
@@ -2685,8 +2553,8 @@ impl ResultMsg {
                 let size = fmt_bytes(*bytes);
                 let sim = sim_suffix(lang, *simulated);
                 vec![match lang {
-                    Lang::Zh => format!("读取完成：{size} · 用时 {ms} ms{sim}"),
-                    Lang::En => format!("Read complete: {size} · {ms} ms{sim}"),
+                    Lang::Zh => format!("读取完成：{size}，用时 {ms} ms{sim}"),
+                    Lang::En => format!("Read complete: {size}, {ms} ms{sim}"),
                 }]
             }
             Self::BlankClean => vec![match lang {
@@ -2737,12 +2605,20 @@ impl ResultMsg {
                 let sim = sim_suffix(lang, *simulated);
                 vec![
                     match lang {
-                        Lang::Zh => format!("校验失败：{count} 处不一致，首个位于 {}{sim}", fmt_addr(*first)),
-                        Lang::En => format!("Verify failed: {count} mismatch(es), first at {}{sim}", fmt_addr(*first)),
+                        Lang::Zh => format!(
+                            "校验失败：{count} 处不一致，首个位于 {}{sim}",
+                            fmt_addr(*first)
+                        ),
+                        Lang::En => format!(
+                            "Verify failed: {count} mismatch(es), first at {}{sim}",
+                            fmt_addr(*first)
+                        ),
                     },
                     match lang {
-                        Lang::Zh => "比较对象：写入缓冲 ↔ 芯片回读；可跳转定位首个不匹配。".into(),
-                        Lang::En => "Compared: write buffer ↔ chip readback; jump to locate the first mismatch.".into(),
+                        Lang::Zh => "对象：写入缓冲 ↔ 芯片回读；可跳转首个不匹配".into(),
+                        Lang::En => {
+                            "Compared: write buffer ↔ chip readback; jump to first mismatch".into()
+                        }
                     },
                 ]
             }
@@ -2754,10 +2630,10 @@ impl ResultMsg {
                 let size = fmt_bytes(*bytes);
                 vec![match lang {
                     Lang::Zh => format!(
-                        "编程完成（模拟）：{size} · 变更 {changed} 字节 · 差分写入={differential}"
+                        "编程完成（模拟）：{size}，变更 {changed} 字节，差分写入={differential}"
                     ),
                     Lang::En => format!(
-                        "Program complete (simulated): {size} · {changed} bytes changed · differential={differential}"
+                        "Program complete (simulated): {size}, {changed} bytes changed, differential={differential}"
                     ),
                 }]
             }
@@ -2797,13 +2673,11 @@ impl ResultMsg {
                 }];
                 lines.push(match lang {
                     Lang::Zh => format!(
-                        "{} · 用时 {elapsed_ms} ms · 写后校验：{}",
-                        if *verified { "已校验" } else { "未校验" },
+                        "写后校验：{}，用时 {elapsed_ms} ms",
                         if *verified { "通过" } else { "关闭" },
                     ),
                     Lang::En => format!(
-                        "verified={} · {elapsed_ms} ms · verify after write: {}",
-                        *verified,
+                        "verify after write: {}, {elapsed_ms} ms",
                         if *verified { "passed" } else { "disabled" },
                     ),
                 });
@@ -3062,9 +2936,9 @@ impl ResultMsg {
             }
             Self::Diagnostic { diagnostic } => messages::diagnostic_lines(lang, diagnostic),
             Self::Sfdp => vec![match lang {
-                Lang::Zh => "SFDP：标准参数表 · 单线/四线读取 · 24 位地址（模拟）".into(),
+                Lang::Zh => "SFDP：标准参数表；单线/四线读取；24 位地址（模拟）".into(),
                 Lang::En => {
-                    "SFDP: standard parameter table · single/quad read · 24-bit address (simulated)"
+                    "SFDP: standard parameter table; single/quad read; 24-bit address (simulated)"
                         .into()
                 }
             }],
@@ -3169,11 +3043,11 @@ impl ResultMsg {
                 let sim = sim_suffix(lang, *simulated);
                 vec![match lang {
                     Lang::Zh => format!(
-                        "测速完成：{device} · {speed} · 读 {:.2} MiB/s · 用时 {elapsed_ms} ms{sim}",
+                        "测速完成：{device}，{speed}，读 {:.2} MiB/s，用时 {elapsed_ms} ms{sim}",
                         read_bytes_per_sec / (1024.0 * 1024.0),
                     ),
                     Lang::En => format!(
-                        "Benchmark complete: {device} · {speed} · read {:.2} MiB/s · {elapsed_ms} ms{sim}",
+                        "Benchmark complete: {device}, {speed}, read {:.2} MiB/s, {elapsed_ms} ms{sim}",
                         read_bytes_per_sec / (1024.0 * 1024.0),
                     ),
                 }]
@@ -3197,20 +3071,20 @@ impl ResultMsg {
                 if *passed {
                     vec![match lang {
                         Lang::Zh => format!(
-                            "图案检查通过：范围 {range} · 图案 {pattern} · 用时 {elapsed_ms} ms{sim}"
+                            "图案检查通过：范围 {range}，图案 {pattern}，用时 {elapsed_ms} ms{sim}"
                         ),
                         Lang::En => format!(
-                            "Pattern check passed: range {range} · pattern {pattern} · {elapsed_ms} ms{sim}"
+                            "Pattern check passed: range {range}, pattern {pattern}, {elapsed_ms} ms{sim}"
                         ),
                     }]
                 } else {
                     let _ = mismatches;
                     vec![match lang {
                         Lang::Zh => format!(
-                            "图案检查未通过：范围 {range} · 图案 {pattern}{first_part} · 用时 {elapsed_ms} ms{sim}"
+                            "图案检查未通过：范围 {range}，图案 {pattern}{first_part}，用时 {elapsed_ms} ms{sim}"
                         ),
                         Lang::En => format!(
-                            "Pattern check failed: range {range} · pattern {pattern}{first_part} · {elapsed_ms} ms{sim}"
+                            "Pattern check failed: range {range}, pattern {pattern}{first_part}, {elapsed_ms} ms{sim}"
                         ),
                     }]
                 }
@@ -3229,13 +3103,13 @@ impl ResultMsg {
                 let size = fmt_bytes(*bytes_written);
                 vec![match lang {
                     Lang::Zh => format!(
-                        "量产复制完成：SPI{} {source_chip} → SPI{} {destination_chip} · 写入 {size} · 校验={} · 用时 {elapsed_ms} ms{sim}",
+                        "量产复制完成：SPI{} {source_chip} → SPI{} {destination_chip}，写入 {size}，校验={}，用时 {elapsed_ms} ms{sim}",
                         source_channel + 1,
                         destination_channel + 1,
                         if *verified { "通过" } else { "关闭" }
                     ),
                     Lang::En => format!(
-                        "Mass copy complete: SPI{} {source_chip} → SPI{} {destination_chip} · {size} written · verified={} · {elapsed_ms} ms{sim}",
+                        "Mass copy complete: SPI{} {source_chip} → SPI{} {destination_chip}, {size} written, verified={}, {elapsed_ms} ms{sim}",
                         source_channel + 1,
                         destination_channel + 1,
                         *verified

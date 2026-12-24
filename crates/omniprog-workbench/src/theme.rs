@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Colour and typography tokens for the workbench.
 //!
-//! Dark is the default workbench palette and matches the incumbent Windows
-//! workbench: charcoal canvas, slightly lighter rounded panels, one-pixel
-//! borders, light-blue selection, green reserved for auto/success, red for
-//! erase/stop/error and amber for warnings. A light mapping is provided so the
-//! painted surface can follow a future theme switch; native widgets keep their
-//! platform shapes and pick up an equivalent palette.
+//! The workbench follows the desktop colour scheme. Dark and light palettes
+//! share one semantic map: neutral charcoal/surface hierarchy, one blue accent
+//! for selection/focus/primary actions, green for success, red for destructive
+//! or error states and amber for warnings. Native widgets receive an
+//! equivalent palette from the platform shim.
 
 #![allow(dead_code)] // Reusable API exercised by tests and reserved for engine wiring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,9 +32,9 @@ pub enum Theme {
 pub struct Palette {
     /// Application background behind panels.
     pub bg: Rgba,
-    /// Rounded panel surface.
+    /// Panel surface.
     pub panel: Rgba,
-    /// Slightly lifted input / hover surface.
+    /// Secondary / hover surface.
     pub panel_alt: Rgba,
     /// Native input base.
     pub input_bg: Rgba,
@@ -57,19 +56,21 @@ pub struct Palette {
     pub hex_info_bar: Rgba,
     /// Cursor row tint.
     pub hex_row_cursor: Rgba,
-    /// Blue selection fill.
+    /// Selection fill.
     pub selection_bg: Rgba,
     /// Cursor byte fill.
     pub selection_cursor: Rgba,
     pub selection_text: Rgba,
-    /// Light-blue accent (selection, focus, links).
+    /// Accent (selection, focus, primary actions).
     pub accent: Rgba,
+    /// Foreground on accent-filled controls.
+    pub accent_fg: Rgba,
     pub accent_soft: Rgba,
-    /// Active range tab pill.
+    /// Active range tab surface.
     pub tab_active_bg: Rgba,
     pub tab_active_fg: Rgba,
 
-    /// Green: auto program / success only.
+    /// Green: success / connected only.
     pub green: Rgba,
     pub green_hover: Rgba,
     pub green_pressed: Rgba,
@@ -83,7 +84,7 @@ pub struct Palette {
     pub red_pressed: Rgba,
     pub red_text: Rgba,
     pub red_disabled_fg: Rgba,
-    /// Subtle red-tinted erase button surface.
+    /// Neutral erase button surface with a red cue on hover.
     pub erase_bg: Rgba,
     pub erase_hover: Rgba,
     pub erase_border: Rgba,
@@ -93,7 +94,7 @@ pub struct Palette {
     pub stop_border: Rgba,
     pub stop_fg: Rgba,
 
-    /// Amber: warnings, skip-blank, simulated badge.
+    /// Amber: warnings and simulated badges.
     pub amber: Rgba,
     pub amber_text: Rgba,
     pub amber_soft_bg: Rgba,
@@ -115,132 +116,133 @@ pub struct Palette {
 }
 
 pub const DARK: Palette = Palette {
-    bg: Rgba::rgb(32, 32, 32),
-    panel: Rgba::rgb(43, 43, 43),
-    panel_alt: Rgba::rgb(56, 56, 56),
-    input_bg: Rgba::rgb(27, 29, 33),
-    border: Rgba::rgb(58, 61, 68),
-    border_strong: Rgba::rgb(76, 80, 88),
-    ink: Rgba::rgb(235, 235, 235),
-    ink_soft: Rgba::rgb(210, 214, 222),
-    muted: Rgba::rgb(170, 170, 170),
-    dim: Rgba::rgb(118, 123, 133),
+    bg: Rgba::rgb(27, 29, 32),
+    panel: Rgba::rgb(35, 38, 42),
+    panel_alt: Rgba::rgb(44, 48, 53),
+    input_bg: Rgba::rgb(21, 23, 26),
+    border: Rgba::rgb(58, 63, 69),
+    border_strong: Rgba::rgb(76, 83, 92),
+    ink: Rgba::rgb(230, 233, 236),
+    ink_soft: Rgba::rgb(185, 192, 200),
+    muted: Rgba::rgb(138, 146, 156),
+    dim: Rgba::rgb(102, 112, 123),
 
-    hex_bg: Rgba::rgb(27, 29, 33),
-    hex_header_bg: Rgba::rgb(43, 46, 53),
-    hex_header_text: Rgba::rgb(122, 167, 255),
-    hex_info_bar: Rgba::rgb(37, 39, 44),
-    hex_row_cursor: Rgba::rgb(46, 44, 39),
-    selection_bg: Rgba::rgb(45, 72, 105),
-    selection_cursor: Rgba::rgb(64, 104, 154),
+    hex_bg: Rgba::rgb(21, 23, 26),
+    hex_header_bg: Rgba::rgb(44, 48, 53),
+    hex_header_text: Rgba::rgb(134, 193, 242),
+    hex_info_bar: Rgba::rgb(28, 31, 35),
+    hex_row_cursor: Rgba::rgb(48, 46, 40),
+    selection_bg: Rgba::rgb(36, 64, 96),
+    selection_cursor: Rgba::rgb(55, 103, 150),
     selection_text: Rgba::rgb(255, 255, 255),
-    accent: Rgba::rgb(122, 167, 255),
-    accent_soft: Rgba::rgb(183, 215, 242),
-    tab_active_bg: Rgba::rgb(183, 215, 242),
-    tab_active_fg: Rgba::rgb(16, 24, 34),
+    accent: Rgba::rgb(95, 168, 232),
+    accent_fg: Rgba::rgb(13, 24, 34),
+    accent_soft: Rgba::rgb(134, 193, 242),
+    tab_active_bg: Rgba::rgb(44, 48, 53),
+    tab_active_fg: Rgba::rgb(230, 233, 236),
 
-    green: Rgba::rgb(24, 132, 56),
-    green_hover: Rgba::rgb(32, 150, 66),
-    green_pressed: Rgba::rgb(16, 110, 44),
-    green_disabled_bg: Rgba::rgb(52, 76, 58),
-    green_disabled_fg: Rgba::rgb(170, 196, 176),
-    green_text: Rgba::rgb(108, 203, 95),
+    green: Rgba::rgb(63, 185, 80),
+    green_hover: Rgba::rgb(85, 200, 100),
+    green_pressed: Rgba::rgb(50, 160, 65),
+    green_disabled_bg: Rgba::rgb(38, 58, 45),
+    green_disabled_fg: Rgba::rgb(120, 150, 128),
+    green_text: Rgba::rgb(100, 210, 115),
 
-    red: Rgba::rgb(196, 43, 28),
-    red_hover: Rgba::rgb(214, 58, 42),
-    red_pressed: Rgba::rgb(164, 32, 20),
-    red_text: Rgba::rgb(255, 110, 110),
-    red_disabled_fg: Rgba::rgb(170, 120, 114),
-    erase_bg: Rgba::rgb(52, 38, 36),
-    erase_hover: Rgba::rgb(74, 42, 37),
-    erase_border: Rgba::rgb(122, 64, 56),
-    stop_bg: Rgba::rgb(94, 50, 45),
-    stop_hover: Rgba::rgb(117, 58, 51),
-    stop_border: Rgba::rgb(196, 43, 28),
-    stop_fg: Rgba::rgb(255, 214, 208),
+    red: Rgba::rgb(240, 106, 92),
+    red_hover: Rgba::rgb(255, 125, 110),
+    red_pressed: Rgba::rgb(205, 85, 74),
+    red_text: Rgba::rgb(255, 130, 118),
+    red_disabled_fg: Rgba::rgb(142, 104, 100),
+    erase_bg: Rgba::rgb(44, 48, 53),
+    erase_hover: Rgba::rgb(60, 42, 40),
+    erase_border: Rgba::rgb(110, 74, 68),
+    stop_bg: Rgba::rgb(190, 63, 52),
+    stop_hover: Rgba::rgb(215, 78, 66),
+    stop_border: Rgba::rgb(240, 106, 92),
+    stop_fg: Rgba::rgb(255, 238, 234),
 
-    amber: Rgba::rgb(255, 190, 60),
-    amber_text: Rgba::rgb(255, 190, 102),
-    amber_soft_bg: Rgba::rgb(51, 47, 35),
-    amber_border: Rgba::rgb(138, 106, 44),
+    amber: Rgba::rgb(217, 168, 78),
+    amber_text: Rgba::rgb(230, 185, 100),
+    amber_soft_bg: Rgba::rgb(48, 43, 33),
+    amber_border: Rgba::rgb(120, 95, 48),
 
-    diff_write_text: Rgba::rgb(130, 220, 140),
-    diff_write_bg: Rgba::rgb(31, 58, 38),
-    diff_read_text: Rgba::rgb(255, 190, 102),
-    diff_read_bg: Rgba::rgb(62, 50, 32),
+    diff_write_text: Rgba::rgb(120, 210, 140),
+    diff_write_bg: Rgba::rgb(26, 53, 36),
+    diff_read_text: Rgba::rgb(230, 185, 100),
+    diff_read_bg: Rgba::rgb(55, 45, 32),
 
-    progress_track: Rgba::rgb(43, 46, 53),
-    progress_fill: Rgba::rgb(75, 140, 205),
-    progress_fill_done: Rgba::rgb(52, 168, 83),
-    scrollbar: Rgba::rgb(76, 80, 88),
-    mock_badge_bg: Rgba::rgb(62, 50, 32),
-    mock_badge_fg: Rgba::rgb(255, 190, 102),
-    status_dot_off: Rgba::rgb(150, 154, 162),
+    progress_track: Rgba::rgb(44, 48, 53),
+    progress_fill: Rgba::rgb(80, 150, 215),
+    progress_fill_done: Rgba::rgb(63, 185, 80),
+    scrollbar: Rgba::rgb(86, 94, 104),
+    mock_badge_bg: Rgba::rgb(48, 43, 33),
+    mock_badge_fg: Rgba::rgb(230, 185, 100),
+    status_dot_off: Rgba::rgb(102, 112, 123),
 };
 
-/// Light mapping of the same semantic tokens (not the default workbench).
 pub const LIGHT: Palette = Palette {
-    bg: Rgba::rgb(243, 244, 246),
+    bg: Rgba::rgb(241, 242, 244),
     panel: Rgba::rgb(255, 255, 255),
-    panel_alt: Rgba::rgb(237, 241, 247),
+    panel_alt: Rgba::rgb(232, 234, 238),
     input_bg: Rgba::rgb(255, 255, 255),
-    border: Rgba::rgb(205, 208, 214),
-    border_strong: Rgba::rgb(170, 174, 182),
-    ink: Rgba::rgb(20, 20, 20),
-    ink_soft: Rgba::rgb(38, 42, 48),
-    muted: Rgba::rgb(90, 90, 90),
-    dim: Rgba::rgb(130, 134, 142),
+    border: Rgba::rgb(207, 211, 217),
+    border_strong: Rgba::rgb(174, 181, 191),
+    ink: Rgba::rgb(27, 29, 32),
+    ink_soft: Rgba::rgb(68, 75, 84),
+    muted: Rgba::rgb(104, 113, 124),
+    dim: Rgba::rgb(139, 147, 157),
 
     hex_bg: Rgba::rgb(255, 255, 255),
-    hex_header_bg: Rgba::rgb(237, 241, 247),
-    hex_header_text: Rgba::rgb(0, 51, 170),
-    hex_info_bar: Rgba::rgb(247, 249, 252),
-    hex_row_cursor: Rgba::rgb(247, 242, 218),
-    selection_bg: Rgba::rgb(204, 228, 255),
-    selection_cursor: Rgba::rgb(153, 204, 255),
-    selection_text: Rgba::rgb(15, 25, 40),
-    accent: Rgba::rgb(0, 51, 170),
-    accent_soft: Rgba::rgb(153, 204, 255),
-    tab_active_bg: Rgba::rgb(204, 228, 255),
-    tab_active_fg: Rgba::rgb(10, 28, 52),
+    hex_header_bg: Rgba::rgb(232, 234, 238),
+    hex_header_text: Rgba::rgb(31, 111, 178),
+    hex_info_bar: Rgba::rgb(246, 247, 249),
+    hex_row_cursor: Rgba::rgb(244, 241, 232),
+    selection_bg: Rgba::rgb(207, 226, 245),
+    selection_cursor: Rgba::rgb(175, 209, 238),
+    selection_text: Rgba::rgb(21, 26, 32),
+    accent: Rgba::rgb(31, 111, 178),
+    accent_fg: Rgba::rgb(255, 255, 255),
+    accent_soft: Rgba::rgb(75, 138, 190),
+    tab_active_bg: Rgba::rgb(232, 234, 238),
+    tab_active_fg: Rgba::rgb(27, 29, 32),
 
-    green: Rgba::rgb(16, 124, 16),
-    green_hover: Rgba::rgb(24, 140, 24),
-    green_pressed: Rgba::rgb(12, 104, 12),
-    green_disabled_bg: Rgba::rgb(204, 228, 204),
-    green_disabled_fg: Rgba::rgb(68, 110, 68),
-    green_text: Rgba::rgb(16, 124, 16),
+    green: Rgba::rgb(30, 123, 60),
+    green_hover: Rgba::rgb(36, 145, 73),
+    green_pressed: Rgba::rgb(24, 104, 51),
+    green_disabled_bg: Rgba::rgb(205, 225, 210),
+    green_disabled_fg: Rgba::rgb(95, 130, 106),
+    green_text: Rgba::rgb(30, 123, 60),
 
-    red: Rgba::rgb(196, 43, 28),
-    red_hover: Rgba::rgb(214, 58, 42),
-    red_pressed: Rgba::rgb(164, 32, 20),
-    red_text: Rgba::rgb(160, 34, 22),
-    red_disabled_fg: Rgba::rgb(132, 62, 54),
-    erase_bg: Rgba::rgb(250, 232, 229),
-    erase_hover: Rgba::rgb(245, 216, 212),
-    erase_border: Rgba::rgb(206, 154, 148),
-    stop_bg: Rgba::rgb(196, 43, 28),
-    stop_hover: Rgba::rgb(214, 58, 42),
-    stop_border: Rgba::rgb(160, 34, 22),
+    red: Rgba::rgb(179, 38, 30),
+    red_hover: Rgba::rgb(205, 52, 43),
+    red_pressed: Rgba::rgb(150, 31, 24),
+    red_text: Rgba::rgb(170, 36, 28),
+    red_disabled_fg: Rgba::rgb(150, 110, 106),
+    erase_bg: Rgba::rgb(232, 234, 238),
+    erase_hover: Rgba::rgb(240, 222, 220),
+    erase_border: Rgba::rgb(190, 130, 124),
+    stop_bg: Rgba::rgb(179, 38, 30),
+    stop_hover: Rgba::rgb(205, 52, 43),
+    stop_border: Rgba::rgb(150, 31, 24),
     stop_fg: Rgba::rgb(255, 255, 255),
 
-    amber: Rgba::rgb(156, 78, 0),
-    amber_text: Rgba::rgb(156, 78, 0),
-    amber_soft_bg: Rgba::rgb(255, 244, 222),
-    amber_border: Rgba::rgb(222, 184, 120),
+    amber: Rgba::rgb(138, 90, 0),
+    amber_text: Rgba::rgb(138, 90, 0),
+    amber_soft_bg: Rgba::rgb(252, 245, 229),
+    amber_border: Rgba::rgb(203, 172, 111),
 
-    diff_write_text: Rgba::rgb(16, 124, 16),
-    diff_write_bg: Rgba::rgb(224, 245, 228),
-    diff_read_text: Rgba::rgb(156, 78, 0),
-    diff_read_bg: Rgba::rgb(255, 238, 209),
+    diff_write_text: Rgba::rgb(30, 123, 60),
+    diff_write_bg: Rgba::rgb(219, 241, 225),
+    diff_read_text: Rgba::rgb(138, 90, 0),
+    diff_read_bg: Rgba::rgb(251, 238, 209),
 
-    progress_track: Rgba::rgb(222, 226, 232),
-    progress_fill: Rgba::rgb(0, 103, 192),
-    progress_fill_done: Rgba::rgb(16, 124, 16),
-    scrollbar: Rgba::rgb(170, 174, 182),
-    mock_badge_bg: Rgba::rgb(255, 244, 222),
-    mock_badge_fg: Rgba::rgb(156, 78, 0),
-    status_dot_off: Rgba::rgb(145, 145, 145),
+    progress_track: Rgba::rgb(220, 224, 229),
+    progress_fill: Rgba::rgb(31, 111, 178),
+    progress_fill_done: Rgba::rgb(30, 123, 60),
+    scrollbar: Rgba::rgb(170, 178, 188),
+    mock_badge_bg: Rgba::rgb(252, 245, 229),
+    mock_badge_fg: Rgba::rgb(138, 90, 0),
+    status_dot_off: Rgba::rgb(139, 147, 157),
 };
 
 pub fn palette(theme: Theme) -> &'static Palette {
@@ -294,14 +296,49 @@ pub fn mono_font_family() -> &'static str {
 mod tests {
     use super::*;
 
+    fn luminance(c: Rgba) -> f64 {
+        let channel = |v: u8| {
+            let s = f64::from(v) / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b)
+    }
+
+    fn contrast(a: Rgba, b: Rgba) -> f64 {
+        let (l1, l2) = (luminance(a), luminance(b));
+        (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+    }
+
     #[test]
-    fn light_mapping_keeps_semantic_roles_distinct() {
-        // Green/red/amber must stay distinguishable in both mappings.
-        assert_ne!(LIGHT.green, LIGHT.red);
-        assert_ne!(LIGHT.red, LIGHT.amber);
-        assert_ne!(LIGHT.selection_bg, LIGHT.hex_bg);
-        assert_ne!(DARK.selection_bg, DARK.hex_bg);
-        assert_eq!(palette(Theme::Dark).hex_bg, DARK.hex_bg);
-        assert_eq!(palette(Theme::Light).panel, LIGHT.panel);
+    fn both_palettes_share_semantic_roles_and_contrast() {
+        for theme in [Theme::Dark, Theme::Light] {
+            let p = palette(theme);
+            assert_ne!(p.green, p.red);
+            assert_ne!(p.red, p.amber);
+            assert_ne!(p.selection_bg, p.hex_bg);
+            assert_ne!(p.ink, p.ink_soft);
+            // Body text and primary/accent controls remain legible.
+            assert!(contrast(p.ink, p.panel) >= 4.5, "{theme:?} ink/panel");
+            assert!(contrast(p.ink_soft, p.panel) >= 3.5, "{theme:?} soft/panel");
+            assert!(
+                contrast(p.accent_fg, p.accent) >= 4.5,
+                "{theme:?} accent_fg/accent"
+            );
+            assert!(
+                contrast(p.selection_text, p.selection_bg) >= 4.5,
+                "{theme:?} selection"
+            );
+            assert!(contrast(p.red_text, p.panel) >= 3.0, "{theme:?} red/panel");
+            assert!(
+                contrast(p.green_text, p.panel) >= 3.0,
+                "{theme:?} green/panel"
+            );
+        }
+        // The two surfaces stay on opposite sides of the luminance scale.
+        assert!(luminance(DARK.panel) < luminance(LIGHT.panel));
     }
 }

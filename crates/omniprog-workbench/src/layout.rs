@@ -12,9 +12,9 @@ use winio::primitive::{Point, Rect, Size};
 use crate::i18n::Key;
 use crate::model::{Action, Tool};
 
-pub const OUTER: f64 = 10.0;
-pub const COLUMN_GAP: f64 = 10.0;
-pub const PANEL_GAP: f64 = 8.0;
+pub const OUTER: f64 = 8.0;
+pub const COLUMN_GAP: f64 = 8.0;
+pub const PANEL_GAP: f64 = 6.0;
 pub const DUAL_HEX_MIN_WIDTH: f64 = 1128.0;
 pub const NARROW_RIGHT_MIN_WIDTH: f64 = 900.0;
 pub const MIN_WINDOW_WIDTH: f64 = 1024.0;
@@ -175,7 +175,6 @@ pub struct LeftLayout {
     pub opt_skip: Rect,
     pub benchmark: Rect,
     pub chip_details: Rect,
-    pub source_toggle: Rect,
     pub compact: bool,
 }
 
@@ -266,6 +265,7 @@ pub enum OverlayLayout {
         panel: Rect,
         title: Rect,
         body: Rect,
+        info: Rect,
         accept: Rect,
         cancel: Rect,
     },
@@ -390,17 +390,17 @@ impl Layout {
         let width = size.width.max(320.0);
         let height = size.height.max(320.0);
         let compact = height < 750.0;
-        let band_h = 76.0;
-        let notice_h = if compact { 26.0 } else { 30.0 };
-        let toolbar_h = if compact { 40.0 } else { 44.0 };
-        let footer_h = if compact { 52.0 } else { 58.0 };
+        let band_h = 68.0;
+        let notice_h = if compact { 24.0 } else { 26.0 };
+        let toolbar_h = if compact { 34.0 } else { 36.0 };
+        let footer_h = if compact { 46.0 } else { 52.0 };
 
         let mut y = OUTER;
         let connection_rect = mk_rect(OUTER, y, width - 2.0 * OUTER, band_h);
         y += band_h;
 
         let notice = if flags.has_notice {
-            y += 6.0;
+            y += 4.0;
             let r = mk_rect(OUTER, y, width - 2.0 * OUTER, notice_h);
             y += notice_h;
             Some(r)
@@ -408,20 +408,20 @@ impl Layout {
             None
         };
 
-        y += 6.0;
+        y += 4.0;
         let toolbar = mk_rect(OUTER, y, width - 2.0 * OUTER, toolbar_h);
         y += toolbar_h;
 
         let auto_panel = if flags.auto_panel {
-            y += 6.0;
-            let auto_h = if compact { 36.0 } else { 40.0 };
+            y += 4.0;
+            let auto_h = if compact { 32.0 } else { 34.0 };
             let r = mk_rect(OUTER, y, width - 2.0 * OUTER, auto_h);
             y += auto_h;
             Some(compute_auto_panel(r))
         } else {
             None
         };
-        let main_top = y + 8.0;
+        let main_top = y + 6.0;
 
         let footer = mk_rect(
             OUTER,
@@ -429,7 +429,7 @@ impl Layout {
             width - 2.0 * OUTER,
             footer_h,
         );
-        let main_bottom = footer.y() - 8.0;
+        let main_bottom = footer.y() - 6.0;
         let main_h = (main_bottom - main_top).max(0.0);
 
         let connection = compute_connection(connection_rect, flags.xtw5);
@@ -518,21 +518,10 @@ impl Layout {
 
     pub fn footer_cancel_rect(&self) -> Rect {
         let r = self.footer;
-        let w = 58.0;
-        let h = 24.0;
-        let cy = r.y() + if self.compact { 17.0 } else { 20.0 };
+        let w = 52.0;
+        let h = 20.0;
+        let cy = r.y() + if self.compact { 14.0 } else { 16.0 };
         mk_rect(r.x() + r.width() - 12.0 - w, cy - h / 2.0, w, h)
-    }
-
-    /// Popup with expanded source details anchored beside the info panel.
-    pub fn source_popup_rect(&self) -> Rect {
-        let info = self.left.info_panel;
-        let x = info.right() + 8.0;
-        let max_w = (self.size.width - OUTER - x).max(160.0);
-        let w = 400.0_f64.min(max_w);
-        let max_h = (self.footer.y() - 8.0 - info.y()).max(120.0);
-        let h = 260.0_f64.min(max_h);
-        mk_rect(x, info.y(), w, h)
     }
 
     pub fn tool_at(&self, p: Point) -> Option<Tool> {
@@ -636,6 +625,13 @@ impl Layout {
         items.iter().find(|(_, r)| point_in(*r, p)).map(|(a, _)| *a)
     }
 
+    pub fn overlay_info_at(&self, p: Point) -> bool {
+        match &self.overlay {
+            OverlayLayout::Confirm { info, .. } => point_in(*info, p),
+            _ => false,
+        }
+    }
+
     pub fn overlay_primary_at(&self, p: Point) -> bool {
         match &self.overlay {
             OverlayLayout::Confirm { accept, .. }
@@ -722,29 +718,29 @@ impl Layout {
 fn compute_connection(rect: Rect, xtw5: bool) -> ConnectionLayout {
     // Two fixed rows keep every parity control visible without clipping at the
     // minimum 1024 px width.
-    let row1_y = rect.y() + 6.0;
-    let row2_y = rect.y() + 42.0;
-    let h = 28.0;
-    let inner_left = rect.x() + 10.0;
-    let inner_right = rect.x() + rect.width() - 10.0;
-    let gap = 6.0;
+    let row1_y = rect.y() + 5.0;
+    let row2_y = rect.y() + 35.0;
+    let h = 24.0;
+    let inner_left = rect.x() + 9.0;
+    let inner_right = rect.x() + rect.width() - 9.0;
+    let gap = 5.0;
 
     // Row 1: interface, profile, device, probe/connect group, language, pin.
-    let pin_w = 70.0;
+    let pin_w = 54.0;
     let pin = mk_rect(inner_right - pin_w, row1_y, pin_w, h);
-    let lang_w = 56.0;
+    let lang_w = 50.0;
     let lang = mk_rect(pin.x() - gap - lang_w, row1_y, lang_w, h);
-    let refresh_w = 58.0;
-    let disconnect_w = 74.0;
-    let connect_w = 62.0;
-    let auto_w = 92.0;
+    let refresh_w = 66.0;
+    let disconnect_w = 92.0;
+    let connect_w = 74.0;
+    let auto_w = 100.0;
     let right_group_w = auto_w + gap + connect_w + gap + disconnect_w + gap + refresh_w;
     let auto = mk_rect(lang.x() - gap - right_group_w, row1_y, auto_w, h);
     let connect = mk_rect(auto.right() + gap, row1_y, connect_w, h);
     let disconnect = mk_rect(connect.right() + gap, row1_y, disconnect_w, h);
     let refresh = mk_rect(disconnect.right() + gap, row1_y, refresh_w, h);
-    let interface_w = 150.0;
-    let profile_w = 150.0;
+    let interface_w = 136.0;
+    let profile_w = 136.0;
     let interface_combo = mk_rect(inner_left, row1_y, interface_w, h);
     let profile_combo = mk_rect(interface_combo.right() + gap, row1_y, profile_w, h);
     let device_x = profile_combo.right() + gap;
@@ -769,25 +765,25 @@ fn compute_connection(rect: Rect, xtw5: bool) -> ConnectionLayout {
     ) = if xtw5 {
         // Row 2: channel, speed/train/boosts, VCC, firmware, status.
         let mut x = inner_left;
-        let channel_label = mk_rect(x, row2_y, 34.0, h);
+        let channel_label = mk_rect(x, row2_y, 50.0, h);
         x = channel_label.right() + 2.0;
-        let channel = mk_rect(x, row2_y, 88.0, h);
+        let channel = mk_rect(x, row2_y, 92.0, h);
         x = channel.right() + gap;
-        let speed_label = mk_rect(x, row2_y, 34.0, h);
+        let speed_label = mk_rect(x, row2_y, 44.0, h);
         x = speed_label.right() + 2.0;
-        let train = mk_rect(x, row2_y, 74.0, h);
+        let train = mk_rect(x, row2_y, 86.0, h);
         x = train.right() + gap;
-        let speed = mk_rect(x, row2_y, 102.0, h);
+        let speed = mk_rect(x, row2_y, 92.0, h);
         x = speed.right() + gap;
-        let read_boost = mk_rect(x, row2_y, 86.0, h);
+        let read_boost = mk_rect(x, row2_y, 82.0, h);
         x = read_boost.right() + gap;
-        let write_boost = mk_rect(x, row2_y, 86.0, h);
+        let write_boost = mk_rect(x, row2_y, 82.0, h);
         x = write_boost.right() + gap;
-        let vcc_label = mk_rect(x, row2_y, 30.0, h);
+        let vcc_label = mk_rect(x, row2_y, 28.0, h);
         x = vcc_label.right() + 2.0;
-        let vcc = mk_rect(x, row2_y, 72.0, h);
+        let vcc = mk_rect(x, row2_y, 66.0, h);
         x = vcc.right() + gap;
-        let firmware = mk_rect(x, row2_y, 110.0, h);
+        let firmware = mk_rect(x, row2_y, 86.0, h);
         (
             channel_label,
             channel,
@@ -801,12 +797,12 @@ fn compute_connection(rect: Rect, xtw5: bool) -> ConnectionLayout {
             firmware,
         )
     } else {
-        let firmware = mk_rect(inner_left, row2_y, 110.0, h);
+        let firmware = mk_rect(inner_left, row2_y, 86.0, h);
         (
             zero, zero, zero, zero, zero, zero, zero, zero, zero, firmware,
         )
     };
-    let x = firmware.right() + 8.0;
+    let x = firmware.right() + 6.0;
     let status = mk_rect(x, row2_y, (inner_right - x).max(0.0), h);
 
     ConnectionLayout {
@@ -836,11 +832,11 @@ fn compute_connection(rect: Rect, xtw5: bool) -> ConnectionLayout {
 }
 
 fn compute_auto_panel(rect: Rect) -> AutoPanelLayout {
-    let h = 26.0;
+    let h = 24.0;
     let cy = rect.y() + (rect.height() - h) / 2.0;
-    let inner_left = rect.x() + 10.0;
-    let inner_right = rect.x() + rect.width() - 10.0;
-    let gap = 6.0;
+    let inner_left = rect.x() + 8.0;
+    let inner_right = rect.x() + rect.width() - 8.0;
+    let gap = 4.0;
     let start = mk_rect(inner_right - 98.0, cy, 98.0, h);
     let widths = [72.0, 68.0, 68.0, 68.0, 88.0]; // verify, write, blank, erase, id (right to left)
     let mut right = start.x() - 10.0;
@@ -902,8 +898,8 @@ fn compute_toolbar(
             &[Tool::Sfdp, Tool::BadBlock, Tool::More],
         ]
     };
-    const BTN_GAP: f64 = 6.0;
-    const SEP_GAP: f64 = 10.0;
+    const BTN_GAP: f64 = 4.0;
+    const SEP_GAP: f64 = 8.0;
     let sep_total = 1.0 + 2.0 * SEP_GAP;
     let btn_total: f64 = groups
         .iter()
@@ -922,9 +918,9 @@ fn compute_toolbar(
 
     let scaled_total = total * scale;
     let mut x = toolbar.x() + ((toolbar.width() - scaled_total) / 2.0).max(2.0);
-    let btn_h = if compact { 30.0 } else { 34.0 };
+    let btn_h = if compact { 26.0 } else { 28.0 };
     let btn_y = toolbar.y() + (toolbar.height() - btn_h) / 2.0;
-    let sep_h = if compact { 16.0 } else { 18.0 };
+    let sep_h = if compact { 14.0 } else { 16.0 };
     let sep_y = toolbar.y() + (toolbar.height() - sep_h) / 2.0;
 
     let mut buttons = Vec::new();
@@ -949,7 +945,7 @@ fn compute_toolbar(
 
 fn pane_body(r: Rect) -> Rect {
     let compact = r.height() < 80.0;
-    let header_h = if compact { 22.0 } else { 28.0 };
+    let header_h = if compact { 20.0 } else { 24.0 };
     mk_rect(
         r.x() + 2.0,
         r.y() + header_h,
@@ -968,10 +964,10 @@ fn pane_scrollbar(body: Rect) -> Rect {
 }
 
 fn compute_left(rect: Rect, flags: &LayoutFlags) -> LeftLayout {
-    let left_compact = rect.height() < 520.0;
-    let info_h = if left_compact { 78.0 } else { 118.0 };
-    let options_h = if left_compact { 86.0 } else { 166.0 };
-    let chip_h = (rect.height() - info_h - options_h - 2.0 * PANEL_GAP).max(180.0);
+    let left_compact = rect.height() < 500.0;
+    let info_h = if left_compact { 66.0 } else { 88.0 };
+    let options_h = if left_compact { 54.0 } else { 64.0 };
+    let chip_h = (rect.height() - info_h - options_h - 2.0 * PANEL_GAP).max(160.0);
     let chip_panel = mk_rect(rect.x(), rect.y(), rect.width(), chip_h);
     let info_panel = mk_rect(
         rect.x(),
@@ -989,48 +985,50 @@ fn compute_left(rect: Rect, flags: &LayoutFlags) -> LeftLayout {
     let pad = 8.0;
     let inner_x = chip_panel.x() + pad;
     let inner_w = (chip_panel.width() - 2.0 * pad).max(40.0);
-    let (ctrl_h, detect_top, type_top, search_top, detect_row_y, detect_h, list_yy) =
-        if left_compact {
-            (
-                24.0,
-                chip_panel.y() + 22.0,
-                chip_panel.y() + 48.0,
-                chip_panel.y() + 74.0,
-                chip_panel.y() + 100.0,
-                22.0,
-                chip_panel.y() + 124.0,
-            )
-        } else {
-            (
-                26.0,
-                chip_panel.y() + 26.0,
-                chip_panel.y() + 56.0,
-                chip_panel.y() + 86.0,
-                chip_panel.y() + 116.0,
-                24.0,
-                chip_panel.y() + 144.0,
-            )
-        };
-    let detect = mk_rect(inner_x, detect_top, inner_w, ctrl_h);
-    let chip_type = mk_rect(inner_x, type_top, inner_w, ctrl_h);
-    let find_w = if left_compact { 52.0 } else { 56.0 };
-    let search = mk_rect(inner_x, search_top, inner_w - find_w - 6.0, ctrl_h);
-    let find = mk_rect(inner_x + inner_w - find_w, search_top, find_w, ctrl_h);
+    let ctrl_h = if left_compact { 22.0 } else { 24.0 };
+    let row_gap = 4.0;
+    let header_y = if left_compact { 22.0 } else { 26.0 };
+    let first_y = chip_panel.y() + header_y;
+
+    // Row 1: type filter + content-sized Detect Chip.
+    let detect_w = 92.0;
+    let detect = mk_rect(inner_x + inner_w - detect_w, first_y, detect_w, ctrl_h);
+    let chip_type = mk_rect(
+        inner_x,
+        first_y,
+        (inner_w - detect_w - row_gap).max(40.0),
+        ctrl_h,
+    );
+
+    // Row 2: search + Find.
+    let search_y = first_y + ctrl_h + row_gap;
+    let find_w = if left_compact { 46.0 } else { 50.0 };
+    let search = mk_rect(
+        inner_x,
+        search_y,
+        (inner_w - find_w - row_gap).max(40.0),
+        ctrl_h,
+    );
+    let find = mk_rect(inner_x + inner_w - find_w, search_y, find_w, ctrl_h);
+
+    // Row 3: family-specific detection, compact secondary buttons.
+    let probe_y = search_y + ctrl_h + row_gap;
+    let detect_h = if left_compact { 20.0 } else { 22.0 };
     let detect_gap = 4.0;
     let db_w = ((inner_w - 2.0 * detect_gap) / 3.0).max(30.0);
-    let detect_nor = mk_rect(inner_x, detect_row_y, db_w, detect_h);
-    let detect_nand = mk_rect(inner_x + db_w + detect_gap, detect_row_y, db_w, detect_h);
+    let detect_nor = mk_rect(inner_x, probe_y, db_w, detect_h);
+    let detect_nand = mk_rect(inner_x + db_w + detect_gap, probe_y, db_w, detect_h);
     let detect_i2c = mk_rect(
         inner_x + 2.0 * (db_w + detect_gap),
-        detect_row_y,
+        probe_y,
         (inner_w - 2.0 * (db_w + detect_gap)).max(30.0),
         detect_h,
     );
-    let mut yy = list_yy;
+    let mut yy = probe_y + detect_h + if left_compact { 6.0 } else { 8.0 };
     let (summary_h, summary_step, combo_h, combo_step, header_h, header_gap) = if left_compact {
-        (22.0, 24.0, 24.0, 26.0, 12.0, 2.0)
+        (20.0, 22.0, 22.0, 24.0, 12.0, 2.0)
     } else {
-        (30.0, 34.0, 26.0, 30.0, 14.0, 2.0)
+        (26.0, 28.0, 24.0, 26.0, 13.0, 2.0)
     };
     let detection_summary = if flags.has_detection {
         let r = mk_rect(inner_x, yy, inner_w, summary_h);
@@ -1051,48 +1049,35 @@ fn compute_left(rect: Rect, flags: &LayoutFlags) -> LeftLayout {
     let list_h = (chip_panel.y() + chip_panel.height() - 8.0 - list_y).max(24.0);
     let candidates_list = mk_rect(inner_x, list_y, inner_w, list_h);
 
-    let opt_pad = if left_compact { 8.0 } else { 10.0 };
+    let opt_pad = 8.0;
     let ox = options_panel.x() + opt_pad;
     let ow = (options_panel.width() - 2.0 * opt_pad).max(40.0);
+    let benchmark_w = 92.0;
     let benchmark = if left_compact {
         mk_rect(
-            options_panel.x() + options_panel.width() - 8.0 - 60.0,
+            options_panel.x() + options_panel.width() - 8.0 - benchmark_w,
             options_panel.y() + 3.0,
-            60.0,
-            20.0,
+            benchmark_w,
+            18.0,
         )
     } else {
         mk_rect(
-            options_panel.x() + options_panel.width() - 10.0 - 68.0,
-            options_panel.y() + 5.0,
-            68.0,
-            22.0,
+            options_panel.x() + options_panel.width() - 8.0 - benchmark_w,
+            options_panel.y() + 4.0,
+            benchmark_w,
+            20.0,
         )
     };
-    let (opt_verify, opt_diff, opt_skip) = if left_compact {
-        // Compact mode keeps all three operation options on one horizontal
-        // row below the title/benchmark strip. Equal columns fit the compact
-        // Chinese and shortened English labels at the minimum window width.
-        let row_h = 26.0;
-        let col_gap = 4.0;
-        let col_w = ((ow - 2.0 * col_gap) / 3.0).max(40.0);
-        let row_y = options_panel.y() + 40.0;
-        (
-            mk_rect(ox, row_y, col_w, row_h),
-            mk_rect(ox + col_w + col_gap, row_y, col_w, row_h),
-            mk_rect(ox + 2.0 * (col_w + col_gap), row_y, col_w, row_h),
-        )
-    } else {
-        (
-            mk_rect(ox, options_panel.y() + 32.0, ow, 22.0),
-            mk_rect(ox, options_panel.y() + 76.0, ow, 22.0),
-            mk_rect(ox, options_panel.y() + 120.0, ow, 22.0),
-        )
-    };
+    // One row in both normal and compact modes; explanations live in tooltips.
+    let row_h = if left_compact { 22.0 } else { 24.0 };
+    let col_gap = 4.0;
+    let col_w = ((ow - 2.0 * col_gap) / 3.0).max(40.0);
+    let row_y = options_panel.y() + if left_compact { 30.0 } else { 34.0 };
+    let opt_verify = mk_rect(ox, row_y, col_w, row_h);
+    let opt_diff = mk_rect(ox + col_w + col_gap, row_y, col_w, row_h);
+    let opt_skip = mk_rect(ox + 2.0 * (col_w + col_gap), row_y, col_w, row_h);
 
-    let info_x = info_panel.x() + if left_compact { 8.0 } else { 10.0 };
-    let info_w = info_panel.width() - 2.0 * if left_compact { 8.0 } else { 10.0 };
-    let detail_w = if left_compact { 50.0 } else { 62.0 };
+    let detail_w = if left_compact { 48.0 } else { 54.0 };
     let chip_details = if left_compact {
         mk_rect(
             info_panel.x() + info_panel.width() - 8.0 - detail_w,
@@ -1102,25 +1087,10 @@ fn compute_left(rect: Rect, flags: &LayoutFlags) -> LeftLayout {
         )
     } else {
         mk_rect(
-            info_panel.x() + info_panel.width() - 10.0 - detail_w,
-            info_panel.y() + 5.0,
+            info_panel.x() + info_panel.width() - 8.0 - detail_w,
+            info_panel.y() + 4.0,
             detail_w,
-            22.0,
-        )
-    };
-    let source_toggle = if left_compact {
-        mk_rect(
-            info_x,
-            info_panel.y() + 60.0,
-            (info_w * 0.72).max(100.0).min(info_w),
-            18.0,
-        )
-    } else {
-        mk_rect(
-            info_x,
-            info_panel.y() + 86.0,
-            (info_w * 0.66).max(110.0).min(info_w),
-            24.0,
+            20.0,
         )
     };
 
@@ -1145,7 +1115,6 @@ fn compute_left(rect: Rect, flags: &LayoutFlags) -> LeftLayout {
         opt_skip,
         benchmark,
         chip_details,
-        source_toggle,
         compact: left_compact,
     }
 }
@@ -1452,10 +1421,11 @@ fn compute_overlay(size: Size, kind: OverlayKind, flags: &LayoutFlags) -> Overla
         }
         OverlayKind::Confirm => {
             let panel = centered_panel(size, 720.0, 430.0);
+            let info = mk_rect(panel.right() - 18.0 - 24.0, panel.y() + 14.0, 24.0, 24.0);
             let title = mk_rect(
                 panel.x() + 18.0,
                 panel.y() + 14.0,
-                panel.width() - 36.0,
+                (panel.width() - 36.0 - 32.0).max(80.0),
                 26.0,
             );
             let (accept, cancel) = dialog_buttons(panel, 200.0);
@@ -1469,6 +1439,7 @@ fn compute_overlay(size: Size, kind: OverlayKind, flags: &LayoutFlags) -> Overla
                 panel,
                 title,
                 body,
+                info,
                 accept,
                 cancel,
             }
@@ -1815,7 +1786,6 @@ mod tests {
             ("left.opt_skip", lf.opt_skip),
             ("left.benchmark", lf.benchmark),
             ("left.chip_details", lf.chip_details),
-            ("left.source_toggle", lf.source_toggle),
             ("range.mode", r.mode),
             ("range.offset", r.offset),
             ("range.length", r.length),
@@ -1878,7 +1848,6 @@ mod tests {
         }
         for lang in [Lang::Zh, Lang::En] {
             let layout = l(1024.0, 680.0, LayoutFlags::default(), lang);
-            assert!(layout.left.compact);
             let columns = [
                 (layout.left.opt_verify, Key::OptVerifyCompact),
                 (layout.left.opt_diff, Key::OptDiffCompact),
@@ -1900,14 +1869,62 @@ mod tests {
     }
 
     #[test]
-    fn non_compact_options_stay_stacked() {
+    fn non_compact_options_share_one_row() {
         let layout = wide();
         assert!(!layout.left.compact);
         let r = &layout.left;
-        assert!(r.opt_diff.y() >= r.opt_verify.y() + r.opt_verify.height());
-        assert!(r.opt_skip.y() >= r.opt_diff.y() + r.opt_diff.height());
-        assert!((r.opt_verify.x() - r.opt_diff.x()).abs() < 0.01);
-        assert!((r.opt_diff.x() - r.opt_skip.x()).abs() < 0.01);
+        assert!((r.opt_verify.y() - r.opt_diff.y()).abs() < 0.01);
+        assert!((r.opt_diff.y() - r.opt_skip.y()).abs() < 0.01);
+        assert!(r.opt_diff.x() - (r.opt_verify.x() + r.opt_verify.width()) >= 4.0);
+        assert!(r.opt_skip.x() - (r.opt_diff.x() + r.opt_diff.width()) >= 4.0);
+        assert!(r.opt_verify.y() >= r.benchmark.y() + r.benchmark.height());
+    }
+
+    #[test]
+    fn confirm_overlay_has_non_overlapping_info_button() {
+        for (w, h) in [(1440.0, 900.0), (1024.0, 680.0)] {
+            let layout = l(
+                w,
+                h,
+                LayoutFlags {
+                    overlay: OverlayKind::Confirm,
+                    ..Default::default()
+                },
+                Lang::En,
+            );
+            let OverlayLayout::Confirm {
+                panel,
+                title,
+                info,
+                body,
+                accept,
+                cancel,
+            } = &layout.overlay
+            else {
+                panic!("expected confirm overlay");
+            };
+            assert!(point_in(*panel, Point::new(info.x(), info.y())));
+            assert!(!overlaps(*title, *info));
+            assert!(!overlaps(*info, *body));
+            assert!(!overlaps(*info, *accept));
+            assert!(!overlaps(*info, *cancel));
+            assert!(layout.overlay_info_at(Point::new(info.x() + 2.0, info.y() + 2.0)));
+            assert!(!layout.overlay_primary_at(Point::new(info.x() + 2.0, info.y() + 2.0)));
+        }
+    }
+
+    #[test]
+    fn detect_button_is_content_sized_and_shares_type_row() {
+        for layout in [wide(), narrow()] {
+            let r = &layout.left;
+            // Content-sized for English "Detect Chip" at the minimum width.
+            assert!(r.detect.width() <= 96.0);
+            assert!(r.detect.width() < r.chip_type.width());
+            assert!((r.detect.y() - r.chip_type.y()).abs() < 0.01);
+            assert!(r.detect.x() >= r.chip_type.x() + r.chip_type.width());
+            assert!((r.search.y() - (r.chip_type.y() + r.chip_type.height())).abs() >= 3.0);
+            assert!(r.detect_nor.y() > r.search.y());
+        }
     }
 
     #[test]
