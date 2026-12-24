@@ -12,8 +12,13 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  release:
-    runs-on: windows-latest
+  build:
+    name: Package (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -21,43 +26,44 @@ jobs:
         with:
           python-version: "3.x"
 
+      - name: Install Linux Qt 6, dpkg and Xvfb dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            qt6-base-dev qt6-base-dev-tools libqt6widgets6 libqt6gui6 \
+            qt6-qpa-plugins libxcb-cursor0 libgl1 xvfb fonts-noto-cjk dpkg
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: v1-rust
-          shared-key: omniprog-windows-stable
+          prefix-key: v2-rust
+          shared-key: omniprog-${{ runner.os }}-stable
           add-job-id-key: false
           cache-targets: true
 
-      - uses: actions/cache@v4
-        with:
-          path: ~/AppData/Local/windows-reactor-setup/temp/v1
-          key: ${{ runner.os }}-windows-reactor-setup-v1
-          restore-keys: |
-            ${{ runner.os }}-windows-reactor-setup-
-
       - name: Verify tag matches workspace version
-        shell: pwsh
+        shell: bash
         run: |
-          $version = (Select-String -Path Cargo.toml -Pattern '(?m)^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
-          $tag = $env:GITHUB_REF_NAME
-          if ($tag -ne "v$version") {
-            throw "Tag $tag does not match workspace version v$version"
-          }
-          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Host "Releasing OmniProg-rs $version"
-
-      - name: Prefetch Windows App Runtime
-        run: python -I tools/fetch-reactor-runtime.py --workers 24
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match workspace version v${version}" >&2
+            exit 1
+          fi
+          echo "VERSION=${version}" >> "$GITHUB_ENV"
+          echo "Releasing OmniProg-rs ${version}"
 
       - name: Validate public chip database
         run: python -I tools/build_chip_db.py --check data/chips_imported.tsv
 
       - name: Check dependency licenses
         run: python -I tools/check_licenses.py
+
+      - name: Reject private or firmware files
+        run: python -I tools/check_repo_files.py
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -68,36 +74,88 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
-      - name: Package portable release
+      - name: Package Linux release
+        if: runner.os == 'Linux'
+        run: packaging/linux/package.sh
+
+      - name: Verify Linux release artifacts
+        if: runner.os == 'Linux'
+        run: |
+          python3 -I tools/check_release.py dist/release/*.tar.gz dist/release/*.deb \
+            --exe omniprog-workbench --exe omniprog
+
+      - name: Package Windows release
+        if: runner.os == 'Windows'
         shell: pwsh
-        run: ./tools/package-release.ps1 -SkipPrefetch -Version $env:VERSION
+        run: ./tools/package-windows.ps1 -Version $env:VERSION
+
+      - name: Verify Windows release artifacts
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -I tools/check_release.py dist/release/*.zip `
+            --exe omniprog-workbench.exe --exe omniprog.exe
+
+      - name: Package macOS release
+        if: runner.os == 'macOS'
+        run: packaging/macos/package.sh
+
+      - name: Verify macOS release artifacts
+        if: runner.os == 'macOS'
+        run: |
+          python3 -I tools/check_release.py dist/release/*.zip \
+            --exe omniprog-workbench --exe omniprog
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.os }}
+          path: |
+            dist/release/*.tar.gz
+            dist/release/*.deb
+            dist/release/*.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish draft release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist/release
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Create checksums
+        run: |
+          cd dist/release
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Create draft GitHub Release
-        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $version = $env:VERSION
-          $notes = @"
-          OmniProg-rs $version — Windows x64 portable builds.
+          notes="OmniProg-rs ${GITHUB_REF_NAME} — native cross-platform builds.
 
-          These builds are unsigned; Windows SmartScreen may show a warning.
+          Native Winio GUI backends: WinUI 3 on Windows, Qt 6 on Linux, AppKit on macOS.
+          The CLI uses the same engine on every platform.
 
-          Assets:
-          - OmniProg-rs-v$version-windows-x64-portable.zip: self-contained WinUI 3 app with runtime files.
-          - OmniProg-rs-v$version-windows-x64-cli.zip: standalone omniprog.exe.
-          - SHA256SUMS.txt: SHA-256 checksums.
+          Packages are unsigned (macOS artifacts are ad-hoc signed). Source builds and
+          packages require platform toolchains/dependencies as documented in README.md.
 
-          XTW-5 firmware is not included. Some XTW-5 extended features require compatible device firmware supplied by the user.
+          Windows requires the Microsoft Windows App Runtime for the WinUI 3 backend;
+          WebView2 is not used. Linux packages link Qt 6 dynamically and recommend
+          fonts-noto-cjk for Chinese text.
 
-          Source code for this release: https://github.com/physicsdolphin/OmniProg-rs/tree/$env:GITHUB_REF_NAME
-          "@
-          $notes | Set-Content -Path release-notes.md -Encoding utf8
-          gh release create $env:GITHUB_REF_NAME `
-            "dist/release/OmniProg-rs-v$version-windows-x64-portable.zip" `
-            "dist/release/OmniProg-rs-v$version-windows-x64-cli.zip" `
-            "dist/release/SHA256SUMS.txt" `
-            --draft `
-            --verify-tag `
-            --title "OmniProg-rs $version" `
+          XTW-5 firmware is not included. Obtain firmware from the hardware vendor.
+
+          Source code for this release: https://github.com/physicsdolphin/OmniProg-rs/tree/${GITHUB_REF_NAME}"
+          printf '%s\n' "$notes" > release-notes.md
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/release/* \
+            --draft \
+            --verify-tag \
+            --title "OmniProg-rs ${GITHUB_REF_NAME}" \
             --notes-file release-notes.md

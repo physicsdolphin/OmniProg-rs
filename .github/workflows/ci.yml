@@ -14,7 +14,12 @@ env:
 
 jobs:
   test:
-    runs-on: windows-latest
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -22,24 +27,24 @@ jobs:
         with:
           python-version: "3.x"
 
+      - name: Install Linux Qt 6 and Xvfb dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            qt6-base-dev qt6-base-dev-tools libqt6widgets6 libqt6gui6 \
+            qt6-qpa-plugins libxcb-cursor0 libgl1 xvfb fonts-noto-cjk
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: v1-rust
-          shared-key: omniprog-windows-stable
+          prefix-key: v2-rust
+          shared-key: omniprog-${{ runner.os }}-stable
           add-job-id-key: false
           cache-targets: true
-
-      - uses: actions/cache@v4
-        with:
-          path: ~/AppData/Local/windows-reactor-setup/temp/v1
-          key: ${{ runner.os }}-windows-reactor-setup-v1
-
-      - name: Prefetch Windows App Runtime
-        run: python -I tools/fetch-reactor-runtime.py --workers 24
 
       - name: Validate public chip database
         run: python -I tools/build_chip_db.py --check data/chips_imported.tsv
@@ -47,16 +52,8 @@ jobs:
       - name: Check dependency licenses
         run: python -I tools/check_licenses.py
 
-      - name: Reject private or firmware files in the repository
-        shell: pwsh
-        run: |
-          $pattern = '(^|/)(reference|firmware|docs/re|docs/internal)(/|$)|\.(iap|bin|hex)$|(^|/)tools/import_chip_db\.py$|(^|/)docs/hardware-validation\.md$'
-          $bad = git ls-files | Where-Object { $_ -match $pattern }
-          if ($bad) {
-            Write-Error ("Forbidden files are tracked:`n" + ($bad -join "`n"))
-            exit 1
-          }
-          Write-Host 'No private or firmware files tracked.'
+      - name: Reject private or firmware files
+        run: python -I tools/check_repo_files.py
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -68,4 +65,19 @@ jobs:
         run: cargo test --workspace --locked
 
       - name: Build release binaries
-        run: cargo build --locked --release -p omniprog-app -p omniprog-cli
+        run: cargo build --locked --release -p omniprog-workbench -p omniprog-cli
+
+      - name: GUI smoke test (Linux/Xvfb, Mock simulator)
+        if: runner.os == 'Linux'
+        run: |
+          set +e
+          xvfb-run -a -s "-screen 0 1440x900x24" \
+            timeout 8s ./target/release/omniprog-workbench \
+            --device mock-xtw5f --offline --no-hotplug --lang zh
+          code=$?
+          set -e
+          if [ "$code" -ne 0 ] && [ "$code" -ne 124 ]; then
+            echo "GUI smoke test exited with code $code"
+            exit "$code"
+          fi
+          echo "GUI smoke test passed (exit $code)"

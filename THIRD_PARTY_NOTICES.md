@@ -36,33 +36,53 @@ in turn credits flashrom (GPL-2.0-or-later), SNANDer (GPL-2.0-or-later), CH347
 programmer work (BSD-1-Clause) and QHexEdit2 (LGPL-2.1); their original notices
 remain with their authors.
 
-## windows-reactor (vendored and modified)
+## Winio native UI toolkit
 
-`vendor/windows-reactor` is a locally modified copy of `windows-reactor`
-0.101.0:
+The cross-platform workbench uses Winio 0.13.0-beta.4 and its native backends:
 
-- Upstream: https://github.com/microsoft/windows-rs (crates/libs/reactor)
-- License: MIT OR Apache-2.0
-- License files: `vendor/windows-reactor/license-mit` and
-  `vendor/windows-reactor/license-apache-2.0`
-- Local changes are listed in `vendor/windows-reactor/MODIFICATIONS.md`.
+- Winio and backend crates (`winio`, `winio-ui-qt`, `winio-ui-winui`,
+  `winio-ui-app-kit`, and related support crates):
+  <https://github.com/compio-rs/winio>
+- License: MIT
+- Copyright: Winio contributors
+
+Winio links against the platform UI toolkit rather than bundling one. On
+Windows it links `winio-winui3` (MIT, <https://github.com/compio-rs/winio/tree/main/winio-winui3>),
+which uses Microsoft Windows App SDK / WinUI 3 APIs. On Linux the workbench is
+dynamically linked against the system Qt 6 Widgets, Gui and Core libraries:
+
+- Qt 6: <https://www.qt.io/> — Copyright The Qt Company Ltd. and contributors.
+  Qt is available under LGPL-3.0 (or GPL-3.0 / commercial terms depending on
+  configuration). OmniProg-rs dynamically links to the system-installed Qt 6
+  libraries and does not vendor Qt source code; users may replace compatible
+  Qt libraries as permitted by their license. License texts are provided by the
+  Qt distribution under `/usr/share/doc/qt6*` on Debian/Ubuntu systems.
+- macOS uses the system AppKit framework.
+
+## Microsoft Windows App Runtime
+
+The Windows package targets the WinUI 3 backend and requires Microsoft Windows
+App Runtime at run time. If a `WindowsAppRuntimeInstall.exe` installer is
+included in a release ZIP, it is an unmodified Microsoft redistributable
+governed by Microsoft's applicable license terms, not by this project's GPL
+license. WebView2 is not used or required. See Microsoft's Windows App SDK
+documentation for the current terms and downloads:
+<https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads>.
+
+## Fonts
+
+The Linux packaging recommends the system font package `fonts-noto-cjk`
+(Noto Sans CJK, SIL Open Font License 1.1) for Chinese UI text. Fonts are not
+bundled by this project.
 
 ## Other Rust dependencies
 
 The workspace uses third-party Rust crates as pinned in `Cargo.lock`. Direct
 workspace dependencies are licensed under MIT OR Apache-2.0 (some as
-Apache-2.0 OR MIT). Their copyright and license texts travel with the crates
-and should be included in binary distributions. Run `cargo metadata` or the
-license check in CI to inspect the complete dependency set.
-
-## Microsoft Windows App Runtime and WebView2
-
-The self-contained Windows package produced by `tools/build.ps1` includes
-redistributable Windows App Runtime 2.6.4 and WebView2 Core files staged by
-`windows-reactor-setup`. Those Microsoft files are governed by Microsoft's
-applicable license and redistribution terms, not by this project's GPL license.
-See Microsoft's Windows App SDK and WebView2 documentation for the current
-terms.
+Apache-2.0 OR MIT or other compatible licenses). Their copyright and license
+texts travel with the crates and should be included in binary distributions.
+Run `cargo metadata` or the license check in CI to inspect the complete
+dependency set.
 
 ## XTW-5 firmware
 

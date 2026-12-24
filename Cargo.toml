@@ -5,7 +5,9 @@ members = [
     "crates/omniprog-testkit",
     "crates/omniprog-transport",
     "crates/omniprog-cli",
-    "crates/omniprog-app",
+    "crates/omniprog-engine",
+    "crates/omniprog-platform",
+    "crates/omniprog-workbench",
 ]
 
 [workspace.package]
@@ -24,9 +26,6 @@ proptest = "1.12"
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"
 thiserror = "2"
-windows-pickers = { version = "=0.101.0", features = ["reactor"] }
-windows-reactor = "=0.101.0"
-windows-reactor-setup = "=0.101.0"
 windows-sys = { version = "0.61", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
@@ -50,5 +49,3 @@ lto = false
 codegen-units = 16
 strip = true
 
-[patch.crates-io]
-windows-reactor = { path = "vendor/windows-reactor" }

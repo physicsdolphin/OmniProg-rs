@@ -725,6 +725,78 @@ pub fn list_devices() -> Result<Vec<DeviceEntry>> {
     Ok(out)
 }
 
+/// Result of the read-only XTW-5 diagnostic probe.
+///
+/// Only USB descriptor reads and the firmware/model/serial text queries
+/// (commands 0x10, 0x13, 0x12) are performed. No chip detection, speed,
+/// channel, boost, VCC or BOOT command is sent.
+#[derive(Debug, Clone)]
+pub struct Xtw5Probe {
+    pub bus: String,
+    pub address: u8,
+    pub product: String,
+    pub manufacturer: Option<String>,
+    pub usb_serial: Option<String>,
+    pub firmware: String,
+    pub model: String,
+    pub device_serial: String,
+    pub boot_mode: bool,
+    pub interface_number: u8,
+    pub endpoint_out: u8,
+    pub endpoint_in: u8,
+}
+
+/// Open interface 0 of an XTW-5/XTW-5F and query only its identity strings.
+///
+/// This diagnostic deliberately does not call [`Xtw5Programmer::open`]'
+/// eager channel probe or boost initialization. It never enters BOOT mode and
+/// never reads or modifies the target chip.
+pub fn probe_readonly(index: Option<usize>) -> Result<Xtw5Probe> {
+    let wanted = index.unwrap_or(0);
+    let info = xtw_device_infos()?
+        .into_iter()
+        .nth(wanted)
+        .ok_or_else(|| Error::DeviceNotFound("XTW-5 (1a86:1001) not found".into()))?;
+    let bus = info.bus_id().to_string();
+    let address = info.device_address();
+    let product = info.product_string().unwrap_or("XTW-5").to_string();
+    let manufacturer = info.manufacturer_string().map(str::to_string);
+    let usb_serial = info.serial_number().map(str::to_string);
+
+    let mut raw = raw_open(info)?;
+    let firmware = probe_text(&mut raw, CMD_GET_FIRMWARE, "firmware")?;
+    let model = probe_text(&mut raw, CMD_GET_MODEL, "model")?;
+    let device_serial = probe_text(&mut raw, CMD_GET_SERIAL, "serial")?;
+    let boot_mode = firmware.starts_with("BOOT");
+    Ok(Xtw5Probe {
+        bus,
+        address,
+        product,
+        manufacturer,
+        usb_serial,
+        firmware,
+        model,
+        device_serial,
+        boot_mode,
+        interface_number: 0,
+        endpoint_out: EP_OUT,
+        endpoint_in: EP_IN,
+    })
+}
+
+fn probe_text(raw: &mut RawXtw5, cmd: u8, what: &str) -> Result<String> {
+    raw.write_frame(cmd, &[])?;
+    let response = raw.read_frame(IO_TIMEOUT)?;
+    validate_command_response(cmd, &response)?;
+    let value = trim_nul(&response.payload);
+    if value.is_empty() {
+        return Err(Error::Protocol(format!(
+            "XTW-5 returned an empty {what} string for command 0x{cmd:02X}"
+        )));
+    }
+    Ok(value)
+}
+
 pub fn open(index: Option<usize>) -> Result<Box<dyn Programmer>> {
     let wanted = index.unwrap_or(0);
     let devices = nusb::list_devices().wait().map_err(map_nusb)?;
@@ -739,19 +811,14 @@ pub fn open(index: Option<usize>) -> Result<Box<dyn Programmer>> {
         info.vendor_id(),
         info.product_id()
     );
-    let device = info.open().wait().map_err(|e| Error::DriverUnavailable {
-        device: display.clone(),
-        hint: format!(
-            "WinUSB 打开失败：{e}。请确认 XTW-5 接口 0 已由 WinUSB 驱动接管，且未被其他程序占用。"
-        ),
-    })?;
+    let device = info
+        .open()
+        .wait()
+        .map_err(|e| crate::diag::describe_open_error(&display, "XTW-5 open", &e))?;
     let interface = device
         .claim_interface(0)
         .wait()
-        .map_err(|e| Error::DriverUnavailable {
-            device: display.clone(),
-            hint: format!("无法占用接口 0：{e}。请关闭其他占用 XTW-5 的程序后重试。"),
-        })?;
+        .map_err(|e| crate::diag::describe_open_error(&display, "claim interface 0", &e))?;
     let ep_out = interface
         .endpoint::<Bulk, Out>(EP_OUT)
         .map_err(|e| Error::Usb(format!("missing bulk OUT endpoint 0x{EP_OUT:02x}: {e}")))?;
@@ -795,7 +862,11 @@ pub fn open(index: Option<usize>) -> Result<Box<dyn Programmer>> {
     programmer.read_boost_active = false;
     let serial = programmer.query_text(CMD_GET_SERIAL).unwrap_or_default();
     let model = programmer.query_text(CMD_GET_MODEL).unwrap_or_default();
-    let mut detail = format!("{} via WinUSB · 固件 {firmware}", programmer.info.name);
+    let mut detail = format!(
+        "{} via {} · 固件 {firmware}",
+        programmer.info.name,
+        crate::usb_stack_label()
+    );
     if !model.is_empty() {
         detail.push_str(&format!(" · 型号 {model}"));
     }
@@ -1039,19 +1110,14 @@ fn raw_open(info: nusb::DeviceInfo) -> Result<RawXtw5> {
         info.vendor_id(),
         info.product_id()
     );
-    let device = info.open().wait().map_err(|e| Error::DriverUnavailable {
-        device: display.clone(),
-        hint: format!(
-            "WinUSB 打开失败：{e}。请确认 XTW-5 接口 0 已由 WinUSB 驱动接管，且未被其他程序占用。"
-        ),
-    })?;
+    let device = info
+        .open()
+        .wait()
+        .map_err(|e| crate::diag::describe_open_error(&display, "XTW-5 open", &e))?;
     let interface = device
         .claim_interface(0)
         .wait()
-        .map_err(|e| Error::DriverUnavailable {
-            device: display.clone(),
-            hint: format!("无法占用接口 0：{e}。请关闭其他占用 XTW-5 的程序后重试。"),
-        })?;
+        .map_err(|e| crate::diag::describe_open_error(&display, "claim interface 0", &e))?;
     let ep_out = interface
         .endpoint::<Bulk, Out>(EP_OUT)
         .map_err(|e| Error::Usb(format!("missing bulk OUT endpoint 0x{EP_OUT:02x}: {e}")))?;
@@ -1470,7 +1536,7 @@ impl Xtw5Programmer {
             info: ProgrammerInfo {
                 id: "xtw5".into(),
                 name: "XTW-5".into(),
-                detail: format!("{display} via WinUSB"),
+                detail: format!("{display} via {}", crate::usb_stack_label()),
                 capabilities: ProgrammerCapabilities::XTW5,
             },
             interface,
@@ -3175,8 +3241,8 @@ impl Xtw5Programmer {
                         response.kind
                     )));
                 }
-                if !response.payload.is_empty()
-                    && !(response.payload.len() == 1 && matches!(response.payload[0], 0x00 | 0x55))
+                if !(response.payload.is_empty()
+                    || response.payload.len() == 1 && matches!(response.payload[0], 0x00 | 0x55))
                 {
                     return Err(Error::Protocol(format!(
                         "XTW-5 write failed at 0x{addr:X} with status {:02X?}",

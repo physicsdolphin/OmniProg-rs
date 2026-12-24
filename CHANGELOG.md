@@ -2,13 +2,13 @@
 
 ## [Unreleased]
 
-- Added an original application logo (SVG source, multi-size ICO and title-bar
-  image), embedded Windows icon/version resources in `omniprog-app.exe`, and
-  set the runtime window/taskbar icon.
+- Added the original application logo (SVG source, multi-size ICO, 256 px PNG
+  and macOS ICNS), embedded Windows icon/version resources in
+  `omniprog-workbench.exe`, set the runtime window icon, and bundled the logo
+  in the Linux and macOS packages.
 - Fixed XTW-5 `0x31` no-chip responses being reported as protocol errors; a
   generic ACK now clears cached channel detection state and reports that no SPI
   chip was detected.
-- Removed the extra gap between the custom title bar and the top command bar.
 
 ## [0.1.0] - Unreleased
 
