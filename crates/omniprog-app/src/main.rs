@@ -12,7 +12,6 @@ mod service;
 
 use i18n::Language;
 use omniprog_core::model::ChipFamily;
-use omniprog_core::plan::PlanMode;
 use omniprog_core::range::ByteRange;
 use omniprog_core::security::SecurityRegisterSpec;
 use omniprog_core::{MemoryPattern, SpiChannelSetting, SpiSpeed, SpiVcc, crc32, fmt_size};
@@ -27,7 +26,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
-use windows_pickers::{FolderPicker, OpenFilePicker, SaveFilePicker};
+use windows_pickers::{OpenFilePicker, SaveFilePicker};
 use windows_reactor::*;
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
@@ -62,13 +61,10 @@ const HEX_FONT: &str = "Cascadia Mono, Consolas";
 const DUAL_BUFFER_MIN_WIDTH: f64 = 1128.0;
 /// Wide dual-column layout also shows the ASCII pane on each side.
 const DUAL_BUFFER_FULL_WIDTH: f64 = 1536.0;
-/// Below this client width the top command/connection bar wraps to two rows
-/// (never more than two, even at the minimum window width).
-const TOP_BAR_WRAP_WIDTH: f64 = 1460.0;
-/// Without the XTW-5-only SPI speed / write-boost controls the bar is narrower.
-const TOP_BAR_WRAP_WIDTH_NO_XTW: f64 = 1180.0;
 const TOP_BAR_CONTROL_SPACING: f64 = 4.0;
 const TOP_BAR_GROUP_SPACING: f64 = 6.0;
+/// Unified font size for top-bar labels, dropdown values and buttons.
+const TOP_BAR_FONT_SIZE: f64 = 14.0;
 const LOG_CAP: usize = 300;
 const CHIP_PAGE_LIMIT: usize = 150;
 /// Overlay scrollbars cover the right edge of scroll content; reserve this
@@ -403,15 +399,12 @@ enum Message {
     PatternValueChanged(String),
     PatternDialogClosed(ContentDialogResult),
     Verify,
-    PreviewPlan,
     PickLoadFile,
     LoadFilePicked(Result<Option<PathBuf>, String>),
     PickSaveFile,
     SaveFilePicked(Result<Option<PathBuf>, String>),
     CopyReadToWrite,
     SelectBufferView(BufferView),
-    PickBackupDir,
-    BackupDirPicked(Result<Option<PathBuf>, String>),
     RequestWrite,
     RequestErase,
     ConfirmClosed(ContentDialogResult),
@@ -661,6 +654,53 @@ struct OmniProgApp {
 }
 
 impl OmniProgApp {
+    /// Set of chip model/alias names visible in the UI (chip list, selected
+    /// chip and detection candidates), used to highlight model names in logs.
+    fn chip_model_set(&self) -> std::collections::HashSet<String> {
+        let mut models = std::collections::HashSet::new();
+        for row in &self.chips {
+            push_summary_model_names(&row.summary, &mut models);
+        }
+        if let Some(chip) = &self.selected_chip {
+            push_summary_model_names(&chip.summary, &mut models);
+        }
+        for row in &self.detection_candidates {
+            push_summary_model_names(&row.summary, &mut models);
+        }
+        models
+    }
+
+    /// 检测结果行：芯片族正常显示、ID 黄色；候选数 >0 绿色、=0 红色。
+    fn detection_summary_view(&self, dark: bool) -> RichTextBlock {
+        let summary = i18n::string(&self.detection_summary);
+        let (head, tail) = match summary.split_once('：') {
+            Some(parts) => parts,
+            None => (summary.as_str(), ""),
+        };
+        let status_color = if self.detection_candidates.is_empty() {
+            log_color(LogKind::Error, dark).unwrap_or_else(|| ink_color(dark))
+        } else {
+            log_color(LogKind::Success, dark).unwrap_or_else(|| ink_color(dark))
+        };
+        let mut inlines: Vec<RichTextInline> = Vec::new();
+        for token in log_tokens(head) {
+            inlines.push(RichTextInline::Run(RichTextRun::colored(
+                token.text,
+                log_token_color(token.kind, ink_color(dark), dark),
+            )));
+        }
+        if !tail.is_empty() {
+            inlines.push(RichTextInline::Run(RichTextRun::colored(
+                format!("：{tail}"),
+                status_color,
+            )));
+        }
+        RichTextBlock::new()
+            .paragraphs(RichText::new(vec![RichTextParagraph::new(inlines)]))
+            .font_size(12.5)
+            .text_wrapping(TextWrapping::Wrap)
+    }
+
     fn push_log(&mut self, text: String) {
         self.log_seq = self.log_seq.wrapping_add(1);
         self.logs.push((self.log_seq, text));
@@ -2743,9 +2783,6 @@ impl OmniProgApp {
                     }
                 }
             }
-            Event::Preview { lines } => {
-                self.update_output("计划预览", lines.join("\n"));
-            }
             Event::ConfirmPreview { action, lines } => {
                 if let Some(pending) = self.pending_confirm.take()
                     && pending.action == action
@@ -3387,24 +3424,6 @@ impl Component for OmniProgApp {
                     Err(err) => self.local_error("范围无效", &err),
                 }
             }
-            Message::PreviewPlan => {
-                if self.busy || self.selected_chip.is_none() {
-                    return;
-                }
-                match self.parsed_range() {
-                    Ok(range) => {
-                        self.service.send(Command::Preview {
-                            mode: PlanMode::Write,
-                            range,
-                            preserve_outside: true,
-                            verify: self.verify_enabled,
-                            differential: self.differential_write,
-                            skip_blank: self.skip_blank_write,
-                        });
-                    }
-                    Err(err) => self.local_error("范围无效", &err),
-                }
-            }
             Message::PickLoadFile => {
                 if self.buffer.is_none() || self.busy {
                     return;
@@ -3485,21 +3504,6 @@ impl Component for OmniProgApp {
                 self.pending_save_range = None;
                 self.local_error("文件对话框失败", &err);
             }
-            Message::PickBackupDir => {
-                if !self.has_backup || self.busy {
-                    return;
-                }
-                let _ = FolderPicker::new()
-                    .title(i18n::tr("选择备份输出文件夹"))
-                    .request(context, |result| {
-                        Message::BackupDirPicked(result.map_err(|e| e.to_string()))
-                    });
-            }
-            Message::BackupDirPicked(Ok(Some(dir))) => {
-                self.service.send(Command::SaveBackup { dir });
-            }
-            Message::BackupDirPicked(Ok(None)) => self.push_log("已取消选择备份文件夹".into()),
-            Message::BackupDirPicked(Err(err)) => self.local_error("文件夹对话框失败", &err),
             Message::RequestWrite => {
                 if self.busy
                     || !self.connected
@@ -3776,10 +3780,6 @@ impl Component for OmniProgApp {
         context.on_window_size(size_callback);
         let dark = self.dark;
         let compact_en = self.language == Language::En;
-        let channel_combo_width = if compact_en { 100.0 } else { 118.0 };
-        let speed_combo_width = if compact_en { 110.0 } else { 128.0 };
-        let vcc_combo_width = if compact_en { 78.0 } else { 80.0 };
-        let device_combo_width = if compact_en { 78.0 } else { 114.0 };
         let sidebar_width = if self.language == Language::En {
             316.0
         } else {
@@ -3819,7 +3819,16 @@ impl Component for OmniProgApp {
             None => InfoBar::new().is_open(false).is_closable(true),
         };
 
-        // ---- Top command strip: file actions and connection controls ----
+        // ---- Top command strip ----
+        // Layout logic: stable responsibility bands instead of width-driven
+        // wrapping, so controls never jump rows when the window resizes.
+        //   Band 1 (always):
+        //     [图案检查]                (right)
+        //     [自动探测] │ 接口▼ 板型▼ 设备▼ │ 连接 断开 刷新
+        //   Band 2 (XTW-5 only): device parameters
+        //     XTW-5 参数  通道▼ │ 速率▼ 自动训练 │ 读取翻倍 写入翻倍 │ VCC▼
+        // Parameter selectors follow the operation flow (probe → interface →
+        // profile → device); session actions stay anchored at the far right.
         let profile_names: Vec<String> = profiles_for_transport(self.transport_index)
             .iter()
             .map(|p| i18n::tr(profile_display_name(p.id)).to_string())
@@ -3827,102 +3836,160 @@ impl Component for OmniProgApp {
         let mut device_items = vec![i18n::tr("自动选择").to_string()];
         device_items.extend(self.devices.iter().map(|device| i18n::string(device)));
 
-        let menu_items = StackPanel::new()
-            .orientation(Orientation::Horizontal)
-            .spacing(4.0)
-            .children((
-                menu_button(
-                    "加载文件",
-                    has_buffer && idle,
-                    context.message(Message::PickLoadFile),
-                ),
-                menu_button(
-                    "保存选区",
-                    has_buffer && idle,
-                    context.message(Message::PickSaveFile),
-                ),
-                menu_button(
-                    "导出备份",
-                    self.has_backup && idle,
-                    context.message(Message::PickBackupDir),
-                ),
-                menu_button(
-                    "预览计划",
-                    can_modify,
-                    context.message(Message::PreviewPlan),
-                ),
-                menu_button(
-                    "图案检查",
-                    can_read,
-                    context.message(Message::OpenPatternCheck),
-                ),
-            ));
-        let probe_group = StackPanel::new()
+        let probe_button = action_button(
+            "自动探测",
+            ButtonTone::Green,
+            dark,
+            idle,
+            context.message(Message::AutoProbe),
+        )
+        .height(25.0)
+        .min_height(25.0)
+        .padding(Thickness::xy(12.0, 2.0))
+        .tooltip(i18n::tr(
+            "依次探测 CH341A WinUSB / libusb / WCH 与 XTW-5 并连接一次；无实机时回退到 Mock 模拟器",
+        ));
+        let transport_items: Vec<String> = vec![
+            i18n::tr("Mock 模拟器").to_string(),
+            "CH341A (WinUSB)".to_string(),
+            "CH341A (libusb)".to_string(),
+            i18n::tr("CH341A (WCH 驱动)").to_string(),
+            "XTW-5 (WinUSB)".to_string(),
+        ];
+        let transport_group = StackPanel::new()
             .orientation(Orientation::Horizontal)
             .spacing(TOP_BAR_CONTROL_SPACING)
             .children((
-                action_button(
-                    "自动探测",
-                    ButtonTone::Green,
-                    dark,
+                top_bar_label("接口"),
+                dropdown_button(
+                    context,
+                    "接口",
+                    &transport_items,
+                    Some(self.transport_index),
                     idle,
-                    context.message(Message::AutoProbe),
-                )
-                .tooltip(i18n::tr(
-                    "依次探测 CH341A WinUSB / libusb / WCH 与 XTW-5 并连接一次；无实机时回退到 Mock 模拟器",
-                )),
-                compact_label("接口"),
-                ComboBox::new()
-                    .items_source([
-                        i18n::tr("Mock 模拟器"),
-                        "CH341A (WinUSB)",
-                        "CH341A (libusb)",
-                        i18n::tr("CH341A (WCH 驱动)"),
-                        "XTW-5 (WinUSB)",
-                    ])
-                    .selected_index(self.transport_index)
-                    .width(200.0)
-                    .is_enabled(idle)
-                    .on_selection_changed(context.callback(Message::TransportChanged)),
+                    None,
+                    |index| Message::TransportChanged(Some(index)),
+                ),
             ));
         let profile_group = StackPanel::new()
             .orientation(Orientation::Horizontal)
             .spacing(TOP_BAR_CONTROL_SPACING)
             .children((
-                compact_label("板型"),
-                ComboBox::new()
-                    .items_source(profile_names)
-                    .selected_index(self.profile_index)
-                    .width(200.0)
-                    .is_enabled(idle)
-                    .on_selection_changed(context.callback(Message::ProfileChanged)),
+                top_bar_label("板型"),
+                dropdown_button(
+                    context,
+                    "板型",
+                    &profile_names,
+                    Some(self.profile_index),
+                    idle,
+                    None,
+                    |index| Message::ProfileChanged(Some(index)),
+                ),
             ));
-        // SPI speed and read/write-boost controls belong to the XTW-5
-        // transport only; hide them completely for Mock/CH341A interfaces.
+        let device_selector_group = StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(TOP_BAR_CONTROL_SPACING)
+            .children((
+                top_bar_label("设备"),
+                dropdown_button(
+                    context,
+                    "设备",
+                    &device_items,
+                    self.device_index,
+                    idle && self.transport_index != 0,
+                    None,
+                    |index| Message::DeviceChanged(Some(index)),
+                ),
+            ));
+        let connection_params = StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(TOP_BAR_GROUP_SPACING)
+            .children((transport_group, profile_group, device_selector_group));
+        let session_group = StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(TOP_BAR_CONTROL_SPACING)
+            .children((
+                Button::new()
+                    .content(i18n::tr("连接"))
+                    .style(ButtonStyle::Accent)
+                    .height(25.0)
+                    .min_height(25.0)
+                    .padding(Thickness::xy(14.0, 2.0))
+                    .is_enabled(idle && !self.connected)
+                    .on_click(context.message(Message::Connect)),
+                action_button(
+                    "断开",
+                    ButtonTone::Red,
+                    dark,
+                    idle && self.connected,
+                    context.message(Message::Disconnect),
+                )
+                .height(25.0)
+                .min_height(25.0)
+                .padding(Thickness::xy(14.0, 2.0)),
+                action_button(
+                    "刷新",
+                    ButtonTone::Green,
+                    dark,
+                    idle && self.transport_index != 0,
+                    context.message(Message::RefreshDevices),
+                )
+                .height(25.0)
+                .min_height(25.0)
+                .padding(Thickness::xy(14.0, 2.0)),
+            ));
+        let band1_right = StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(TOP_BAR_GROUP_SPACING)
+            .keyed_children([
+                keyed("top-probe", probe_button),
+                keyed("top-sep-probe", bar_separator(dark)),
+                keyed("top-params", connection_params),
+                keyed("top-sep-session", bar_separator(dark)),
+                keyed("top-session", session_group),
+            ]);
+        // SPI speed / boost / VCC controls belong to the XTW-5 transport only;
+        // they form their own band grouped by function: clock (channel, rate,
+        // train) | boost switches | voltage override.
         let is_xtw5 = self.transport_index == 4;
-        let speed_group: Option<View> = is_xtw5.then(|| {
+        let xtw_params: Option<View> = is_xtw5.then(|| {
             let mut speed_items = vec!["Auto train".to_string()];
             speed_items.extend(SpiSpeed::ALL.iter().map(|speed| speed.label().to_string()));
             let channel_items: Vec<String> = SpiChannelSetting::SELECTOR_LABELS
                 .iter()
                 .map(|label| i18n::string(label))
                 .collect();
-            StackPanel::new()
+            let channel_group = StackPanel::new()
                 .orientation(Orientation::Horizontal)
                 .spacing(TOP_BAR_CONTROL_SPACING)
                 .children((
-                    compact_label(if compact_en { "Ch" } else { "通道" }),
-                    ComboBox::new()
-                        .items_source(channel_items)
-                        .selected_index(self.channel_index.min(2))
-                        .width(channel_combo_width)
-                        .automation_name("XTWSPI通道")
-                        .is_enabled(idle && (!self.connected || self.channel_supported))
-                        .on_selection_changed(context.callback(Message::ChannelChanged))
-                        .tooltip(i18n::tr(
+                    top_bar_label(if compact_en { "Ch" } else { "通道" }),
+                    dropdown_button(
+                        context,
+                        "XTWSPI通道",
+                        &channel_items,
+                        Some(self.channel_index.min(2)),
+                        idle && (!self.connected || self.channel_supported),
+                        Some(i18n::tr(
                             "XTW-5 双 SPI 通道：自动按 0x31 检测标志选择；通道 0 (SPI1) 最高 36 MHz 并支持读写翻倍；通道 1 (SPI2) 固定最高 18 MHz，不支持翻倍",
                         )),
-                    compact_label("速率"),
+                        |index| Message::ChannelChanged(Some(index)),
+                    ),
+                ));
+            let rate_group = StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(TOP_BAR_CONTROL_SPACING)
+                .children((
+                    top_bar_label("速率"),
+                    dropdown_button(
+                        context,
+                        "速率",
+                        &speed_items,
+                        Some(self.spi_speed_selector_index()),
+                        idle,
+                        Some(i18n::tr("XTW-5 SPI 速率（通道 1/SPI2 固定最高 18 MHz）")),
+                        |index| Message::SpiSpeedChanged(Some(index)),
+                    ),
                     action_button(
                         if compact_en { "Train" } else { "自动训练" },
                         ButtonTone::Green,
@@ -3930,15 +3997,16 @@ impl Component for OmniProgApp {
                         idle,
                         context.message(Message::TrainXtwSpi),
                     )
+                    .height(25.0)
+                    .min_height(25.0)
+                    .padding(Thickness::xy(12.0, 2.0))
                     .automation_name("XTWSPI训练")
                     .tooltip(i18n::tr("对 XTW-5 执行 SPI 速率自动训练")),
-                    ComboBox::new()
-                        .items_source(speed_items)
-                        .selected_index(self.spi_speed_selector_index())
-                        .width(speed_combo_width)
-                        .is_enabled(idle)
-                        .on_selection_changed(context.callback(Message::SpiSpeedChanged))
-                        .tooltip(i18n::tr("XTW-5 SPI 速率（通道 1/SPI2 固定最高 18 MHz）")),
+                ));
+            let boost_group = StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(TOP_BAR_CONTROL_SPACING)
+                .children((
                     CheckBox::new()
                         .content(
                             TextBlock::new()
@@ -3946,6 +4014,10 @@ impl Component for OmniProgApp {
                                 .font_size(if compact_en { 11.5 } else { 14.0 }),
                         )
                         .min_width(0.0)
+                        .height(25.0)
+                        .min_height(25.0)
+                        .padding(Thickness::new(8.0, 0.0, 0.0, 0.0))
+                        .vertical_content_alignment(VerticalAlignment::Center)
                         .is_checked(self.read_boost_enabled)
                         .is_enabled(
                             idle && !self.spi_auto_train
@@ -3966,6 +4038,10 @@ impl Component for OmniProgApp {
                                 .font_size(if compact_en { 11.5 } else { 14.0 }),
                         )
                         .min_width(0.0)
+                        .height(25.0)
+                        .min_height(25.0)
+                        .padding(Thickness::new(8.0, 0.0, 0.0, 0.0))
+                        .vertical_content_alignment(VerticalAlignment::Center)
                         .is_checked(self.write_boost_enabled)
                         .is_enabled(
                             idle && !self.spi_auto_train
@@ -3979,126 +4055,66 @@ impl Component for OmniProgApp {
                         } else {
                             "将 SPI1 写入数据阶段时钟升一档（仅通道 0/SPI1 支持；通道 1/SPI2 固定最高 18 MHz）"
                         })),
-                    compact_label("VCC"),
-                    ComboBox::new()
-                        .items_source([i18n::tr("自动"), "1.8 V", "3.3 V"])
-                        .selected_index(self.spi_vcc_index)
-                        .width(vcc_combo_width)
-                        .is_enabled(idle && (!self.connected || self.vcc_override_supported))
-                        .on_selection_changed(context.callback(Message::SpiVccChanged))
-                        .tooltip(i18n::tr(
+                ));
+            let vcc_items: Vec<String> = vec![
+                i18n::tr("自动").to_string(),
+                "1.8 V".to_string(),
+                "3.3 V".to_string(),
+            ];
+            let vcc_group = StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(TOP_BAR_CONTROL_SPACING)
+                .children((
+                    top_bar_label("VCC"),
+                    dropdown_button(
+                        context,
+                        "VCC",
+                        &vcc_items,
+                        Some(self.spi_vcc_index),
+                        idle && (!self.connected || self.vcc_override_supported),
+                        Some(i18n::tr(
                             "通过 0x39 配置覆盖 XTW-5 SPI VCC 电压代码（自动 = 跟随芯片元数据）",
                         )),
-                ))
+                        |index| Message::SpiVccChanged(Some(index)),
+                    ),
+                ));
+            let xtw_band = StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(TOP_BAR_GROUP_SPACING)
+                .children((
+                    TextBlock::new()
+                        .text(i18n::tr("XTW-5 参数"))
+                        .font_size(TOP_BAR_FONT_SIZE)
+                        .vertical_alignment(VerticalAlignment::Center),
+                    bar_separator(dark),
+                    channel_group,
+                    bar_separator(dark),
+                    rate_group,
+                    bar_separator(dark),
+                    boost_group,
+                    bar_separator(dark),
+                    vcc_group,
+                ));
+            Grid::new()
+                .columns([GridLength::STAR, GridLength::Auto])
+                .children((xtw_band
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .horizontal_alignment(HorizontalAlignment::Right)
+                    .grid_column(1),))
                 .into()
         });
-        let device_group = StackPanel::new()
-            .orientation(Orientation::Horizontal)
-            .spacing(TOP_BAR_CONTROL_SPACING)
-            .children((
-                compact_label("设备"),
-                ComboBox::new()
-                    .items_source(device_items)
-                    .selected_index(self.device_index)
-                    .width(device_combo_width)
-                    .is_enabled(idle && self.transport_index != 0)
-                    .on_selection_changed(context.callback(Message::DeviceChanged)),
-                Button::new()
-                    .content(i18n::tr("连接"))
-                    .style(ButtonStyle::Accent)
-                    .padding(Thickness::xy(2.0, 2.0))
-                    .is_enabled(idle && !self.connected)
-                    .on_click(context.message(Message::Connect)),
-                action_button(
-                    "断开",
-                    ButtonTone::Red,
-                    dark,
-                    idle && self.connected,
-                    context.message(Message::Disconnect),
-                )
-                .padding(Thickness::xy(2.0, 2.0)),
-                Button::new()
-                    .content(i18n::tr("刷新"))
-                    .padding(Thickness::xy(2.0, 2.0))
-                    .is_enabled(idle && self.transport_index != 0)
-                    .on_click(context.message(Message::RefreshDevices)),
-            ));
-        let mut connection_children: Vec<KeyedView> = vec![
-            keyed("top-probe", probe_group.clone()),
-            keyed("top-profile", profile_group.clone()),
-        ];
-        if let Some(speed) = &speed_group {
-            connection_children.push(keyed("top-speed", speed.clone()));
-        }
-        connection_children.push(keyed("top-device", device_group.clone()));
-        let connection_items = StackPanel::new()
-            .orientation(Orientation::Horizontal)
-            .spacing(TOP_BAR_GROUP_SPACING)
-            .keyed_children(connection_children);
-        let wrap_width = if is_xtw5 {
-            TOP_BAR_WRAP_WIDTH
-        } else {
-            TOP_BAR_WRAP_WIDTH_NO_XTW
-        };
-        let menu_bar_content: View = if self.window_width < wrap_width {
-            // Exactly two rows: file actions + connection probe/profile on the
-            // first row, XTW speed/boost (when visible) + device controls on
-            // the second. Each row stays within the minimum window width so it
-            // never becomes a third row or clips at the right edge.
-            let primary_row = StackPanel::new()
-                .orientation(Orientation::Horizontal)
-                .spacing(TOP_BAR_GROUP_SPACING)
-                .keyed_children([
-                    keyed("top-probe", probe_group.clone()),
-                    keyed("top-profile", profile_group.clone()),
-                ]);
-            let mut secondary_children: Vec<KeyedView> = Vec::new();
-            if let Some(speed) = &speed_group {
-                secondary_children.push(keyed("top-speed", speed.clone()));
-            }
-            secondary_children.push(keyed("top-device", device_group.clone()));
-            let secondary_row = StackPanel::new()
-                .orientation(Orientation::Horizontal)
-                .spacing(TOP_BAR_GROUP_SPACING)
-                .keyed_children(secondary_children);
-            Grid::new()
-                .rows([GridLength::Auto, GridLength::Auto])
-                .row_spacing(6.0)
-                .children((
-                    Grid::new()
-                        .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
-                        .children((
-                            menu_items
-                                .clone()
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .grid_column(0),
-                            primary_row
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .horizontal_alignment(HorizontalAlignment::Right)
-                                .grid_column(2),
-                        ))
-                        .grid_row(0),
-                    Grid::new()
-                        .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
-                        .children((secondary_row
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .horizontal_alignment(HorizontalAlignment::Right)
-                            .grid_column(2),))
-                        .grid_row(1),
-                ))
-                .into()
-        } else {
-            Grid::new()
-                .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
-                .children((
-                    menu_items
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .grid_column(0),
-                    connection_items
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .grid_column(2),
-                ))
-                .into()
+        let band1 = Grid::new()
+            .columns([GridLength::STAR, GridLength::Auto])
+            .children((band1_right
+                .vertical_alignment(VerticalAlignment::Center)
+                .horizontal_alignment(HorizontalAlignment::Right)
+                .grid_column(1),));
+        let menu_bar_content: View = match xtw_params {
+            Some(params) => StackPanel::new()
+                .spacing(6.0)
+                .children((band1, params))
+                .into(),
+            None => band1.into(),
         };
         let menu_bar = bar_card(menu_bar_content);
 
@@ -4111,9 +4127,11 @@ impl Component for OmniProgApp {
                 context.message(Message::PickLoadFile),
             )
             .into(),
-            tool_button(
+            colored_tool_button(
                 Symbol::Save,
                 "保存",
+                ButtonTone::Yellow,
+                dark,
                 has_buffer && idle,
                 context.message(Message::PickSaveFile),
             )
@@ -4142,12 +4160,31 @@ impl Component for OmniProgApp {
                 context.message(Message::BlankCheck),
             )
             .into(),
-            tool_button(
-                Symbol::Accept,
-                "校验",
-                can_read && has_buffer,
-                context.message(Message::Verify),
-            )
+            {
+                // Right-click on 校验 opens the pattern check (the standalone
+                // top-bar button was removed to keep the strip clean).
+                let pattern_menu = Menu::new(
+                    [MenuItem::item("pattern", i18n::tr("图案检查"))],
+                    context.callback(|key: Key| {
+                        if key.as_str() == Some("pattern") {
+                            Message::OpenPatternCheck
+                        } else {
+                            Message::DismissInfo
+                        }
+                    }),
+                );
+                Border::new()
+                    .content(
+                        tool_button(
+                            Symbol::Accept,
+                            "校验",
+                            can_read && has_buffer,
+                            context.message(Message::Verify),
+                        )
+                        .tooltip(i18n::tr("左键执行校验；右键打开图案检查")),
+                    )
+                    .menu(pattern_menu)
+            }
             .into(),
             tool_button(
                 Symbol::Upload,
@@ -4215,9 +4252,11 @@ impl Component for OmniProgApp {
             )
             .into(),
             tool_separator(dark).into(),
-            tool_button(
+            tinted_tool_button(
                 Symbol::Upload,
                 "固件更新",
+                ButtonTone::Red,
+                dark,
                 idle && self.transport_index == 4,
                 context.message(Message::PickXtwFirmware),
             )
@@ -4346,12 +4385,7 @@ impl Component for OmniProgApp {
                 .into(),
         ];
         if !self.detection_summary.is_empty() {
-            chip_children.push(
-                small_text(self.detection_summary.clone())
-                    .font_size(10.5)
-                    .line_height(14.0)
-                    .into(),
-            );
+            chip_children.push(self.detection_summary_view(dark).into());
         }
         if self.detection_candidates.len() > 1 {
             chip_children.push(
@@ -4553,17 +4587,45 @@ impl Component for OmniProgApp {
                     HexTab::Main => String::new(),
                 };
                 let crc_text = if len > 0 && len <= 4096 {
-                    active
-                        .as_ref()
-                        .and_then(|data| {
-                            if start < data.len() {
-                                Some(crc32(&data[start..end.min(data.len())]))
-                            } else {
-                                None
+                    let side_crc = |side: &BufferSideSnapshot| -> Option<u32> {
+                        let data = match self.hex_tab {
+                            HexTab::Spare => &side.spare,
+                            HexTab::Main | HexTab::Security(_) => &side.data,
+                        };
+                        if start < data.len() {
+                            Some(crc32(&data[start..end.min(data.len())]))
+                        } else {
+                            None
+                        }
+                    };
+                    if self.dual_buffer_layout()
+                        && let Some(snapshot) = self.buffer.as_ref()
+                    {
+                        match (side_crc(&snapshot.read), side_crc(&snapshot.write)) {
+                            (Some(read), Some(write)) => i18n::string(&format!(
+                                " · 读取 CRC32=0x{read:08X} · 写入 CRC32=0x{write:08X}"
+                            )),
+                            (Some(read), None) => {
+                                i18n::string(&format!(" · 读取 CRC32=0x{read:08X}"))
                             }
-                        })
-                        .map(|crc| format!(" · CRC32=0x{crc:08X}"))
-                        .unwrap_or_default()
+                            (None, Some(write)) => {
+                                i18n::string(&format!(" · 写入 CRC32=0x{write:08X}"))
+                            }
+                            (None, None) => String::new(),
+                        }
+                    } else {
+                        active
+                            .as_ref()
+                            .and_then(|data| {
+                                if start < data.len() {
+                                    Some(crc32(&data[start..end.min(data.len())]))
+                                } else {
+                                    None
+                                }
+                            })
+                            .map(|crc| format!(" · CRC32=0x{crc:08X}"))
+                            .unwrap_or_default()
+                    }
                 } else {
                     String::new()
                 };
@@ -4594,6 +4656,10 @@ impl Component for OmniProgApp {
                 TextBox::new()
                     .text(self.offset_text.clone())
                     .width(100.0)
+                    .height(24.0)
+                    .min_height(24.0)
+                    .padding(Thickness::new(8.0, 0.0, 8.0, 0.0))
+                    .font_size(12.0)
                     .automation_name("偏移")
                     .is_enabled(idle)
                     .on_text_changed(
@@ -4602,6 +4668,10 @@ impl Component for OmniProgApp {
                 TextBox::new()
                     .text(self.length_text.clone())
                     .width(100.0)
+                    .height(24.0)
+                    .min_height(24.0)
+                    .padding(Thickness::new(8.0, 0.0, 8.0, 0.0))
+                    .font_size(12.0)
                     .automation_name("长度")
                     .is_enabled(idle)
                     .on_text_changed(
@@ -4614,6 +4684,10 @@ impl Component for OmniProgApp {
                 TextBox::new()
                     .text(self.start_text.clone())
                     .width(100.0)
+                    .height(24.0)
+                    .min_height(24.0)
+                    .padding(Thickness::new(8.0, 0.0, 8.0, 0.0))
+                    .font_size(12.0)
                     .automation_name("起点")
                     .is_enabled(idle)
                     .on_text_changed(
@@ -4622,6 +4696,10 @@ impl Component for OmniProgApp {
                 TextBox::new()
                     .text(self.end_text.clone())
                     .width(100.0)
+                    .height(24.0)
+                    .min_height(24.0)
+                    .padding(Thickness::new(8.0, 0.0, 8.0, 0.0))
+                    .font_size(12.0)
                     .automation_name("终点")
                     .is_enabled(idle)
                     .on_text_changed(
@@ -4633,16 +4711,15 @@ impl Component for OmniProgApp {
         };
         let mut range_children: Vec<View> = vec![
             Button::new()
-                .style(ButtonStyle::Subtle)
                 .automation_name("切换范围模式")
                 .content(
                     TextBlock::new()
                         .text(i18n::tr(mode_label))
-                        .font_size(10.5)
+                        .font_size(12.0)
                         .text_trimming(TextTrimming::CharacterEllipsis),
                 )
-                .height(28.0)
-                .padding(Thickness::xy(6.0, 2.0))
+                .height(24.0)
+                .padding(Thickness::xy(8.0, 2.0))
                 .is_enabled(idle)
                 .on_click(context.message(Message::ToggleRangeMode))
                 .grid_column(0)
@@ -4650,13 +4727,17 @@ impl Component for OmniProgApp {
             first_box.grid_column(1).into(),
             second_box.grid_column(2).into(),
             Button::new()
-                .content(i18n::tr("整片"))
+                .content(TextBlock::new().text(i18n::tr("整片")).font_size(12.0))
+                .height(24.0)
+                .padding(Thickness::xy(10.0, 1.0))
                 .is_enabled(has_chip && idle)
                 .on_click(context.message(Message::SetFullRange))
                 .grid_column(3)
                 .into(),
             Button::new()
-                .content(i18n::tr("跳转视图"))
+                .content(TextBlock::new().text(i18n::tr("跳转视图")).font_size(12.0))
+                .height(24.0)
+                .padding(Thickness::xy(10.0, 1.0))
                 .is_enabled(has_buffer && idle)
                 .on_click(context.message(Message::JumpHexView))
                 .grid_column(4)
@@ -4680,33 +4761,42 @@ impl Component for OmniProgApp {
             range_children.push(
                 Button::new()
                     .automation_name("切换缓冲区")
-                    .content(i18n::string(&format!(
+                    .content(TextBlock::new().text(i18n::string(&format!(
                         "当前: {} ⇄",
                         self.active_buffer_label()
-                    )))
+                    ))).font_size(12.0))
+                    .height(24.0)
+                    .padding(Thickness::xy(10.0, 1.0))
                     .is_enabled(has_buffer && idle)
                     .on_click(context.message(Message::SelectBufferView(next_view)))
                     .grid_column(6)
                     .into(),
             );
         }
-        let range_bar = bar_card(
-            Grid::new()
-                .columns(range_columns)
-                .column_spacing(6.0)
-                .children(range_children),
-        );
+        let range_bar = Border::new()
+            .background(ThemeBrush::CardBackground)
+            .border_brush(ThemeBrush::CardStroke)
+            .border_thickness(Thickness::uniform(1.0))
+            .corner_radius(6.0)
+            .padding(Thickness::xy(6.0, 2.0))
+            .content(
+                Grid::new()
+                    .columns(range_columns)
+                    .column_spacing(6.0)
+                    .children(range_children),
+            );
 
         let output_title = i18n::string(&self.output_title);
         let output_body = i18n::translated_block(&self.output_text);
         let output_text = if self.output_text.is_empty() {
-            i18n::tr("暂无输出：执行计划预览、SFDP、坏块扫描或读写操作后在此显示详情。").to_string()
+            i18n::tr("暂无输出：执行 SFDP、坏块扫描或读写操作后在此显示详情。").to_string()
         } else if self.output_title.is_empty() {
             output_body
         } else {
             format!("[{output_title}]\n{output_body}")
         };
         let footer_height: f64 = 92.0;
+        let chip_models = self.chip_model_set();
         let log_paragraphs: Vec<RichTextParagraph> = if self.logs.is_empty() {
             vec![RichTextParagraph::new([RichTextInline::Run(
                 RichTextRun::colored(i18n::tr("暂无日志"), muted_color(dark)),
@@ -4714,10 +4804,10 @@ impl Component for OmniProgApp {
         } else {
             self.logs
                 .iter()
-                .flat_map(|(_, text)| colored_log_paragraphs(text, dark))
+                .flat_map(|(_, text)| colored_log_paragraphs(text, dark, &chip_models))
                 .collect()
         };
-        let detail_paragraphs = colored_log_paragraphs(&output_text, dark);
+        let detail_paragraphs = colored_log_paragraphs(&output_text, dark, &chip_models);
         let log_scroll_view = ScrollView::new()
             .height(footer_height)
             .content_orientation(ScrollingContentOrientation::Vertical)
@@ -5083,6 +5173,7 @@ impl Component for OmniProgApp {
             .margin(Thickness::new(8.0, 0.0, 8.0, 8.0))
             .children(root_children);
 
+        let dialog_tones = dialog_button_overrides(dark);
         let with_dialog = if let Some(path) = &self.xtw_firmware_confirm {
             let message = format!(
                 "将通过 XTW-5 BOOT 模式刷写固件包：\n\n{}\n\n刷写期间请勿断电或拔出 USB；完成后设备会自动重启并重新连接。\n若刷写中断或设备停留在 BOOT 模式，可再次点击“XTW固件更新”选择官方 .iap 固件包恢复。",
@@ -5094,7 +5185,8 @@ impl Component for OmniProgApp {
                 .title(i18n::tr("确认 XTW-5 固件更新"))
                 .primary_button_text(i18n::tr("开始刷写"))
                 .close_button_text(i18n::tr("取消"))
-                .default_button(ContentDialogButton::Close)
+                .default_button(ContentDialogButton::None)
+                .resource_overrides(dialog_tones.clone())
                 .content(
                     ScrollViewer::new()
                         .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
@@ -5132,7 +5224,8 @@ impl Component for OmniProgApp {
                 .title(i18n::tr(title))
                 .primary_button_text(i18n::tr(primary))
                 .close_button_text(i18n::tr("取消"))
-                .default_button(ContentDialogButton::Close)
+                .default_button(ContentDialogButton::None)
+                .resource_overrides(dialog_tones.clone())
                 .content(
                     ScrollViewer::new()
                         .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
@@ -5248,7 +5341,8 @@ impl Component for OmniProgApp {
                 .title(i18n::tr("图案检查"))
                 .primary_button_text(i18n::tr("检查"))
                 .close_button_text(i18n::tr("取消"))
-                .default_button(ContentDialogButton::Close)
+                .default_button(ContentDialogButton::None)
+                .resource_overrides(dialog_tones.clone())
                 .is_primary_button_enabled(valid)
                 .content(
                     StackPanel::new()
@@ -5313,7 +5407,7 @@ impl Component for OmniProgApp {
                     .automation_name("切换填充范围模式")
                     .content(TextBlock::new().text(i18n::tr(mode_label)).font_size(11.0))
                     .height(28.0)
-                    .padding(Thickness::xy(8.0, 2.0))
+                    .padding(Thickness::xy(8.0, 3.0))
                     .on_click(context.message(Message::ToggleFillRangeMode))
                     .into(),
             );
@@ -5406,7 +5500,8 @@ impl Component for OmniProgApp {
                 .title(i18n::tr("填充写入缓冲"))
                 .primary_button_text(i18n::tr("填充"))
                 .close_button_text(i18n::tr("取消"))
-                .default_button(ContentDialogButton::Close)
+                .default_button(ContentDialogButton::None)
+                .resource_overrides(dialog_tones.clone())
                 .is_primary_button_enabled(valid)
                 .content(
                     StackPanel::new()
@@ -5434,7 +5529,8 @@ impl Component for OmniProgApp {
                 .title(i18n::tr("接近硬件时序极限"))
                 .primary_button_text(i18n::tr("接受风险并继续"))
                 .close_button_text(i18n::tr("取消"))
-                .default_button(ContentDialogButton::Close)
+                .default_button(ContentDialogButton::None)
+                .resource_overrides(dialog_tones.clone())
                 .content(
                     ScrollViewer::new()
                         .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
@@ -6076,7 +6172,14 @@ impl OmniProgApp {
                 let row_grid = Grid::new()
                     .columns(columns)
                     .height(HEX_ROW_HEIGHT)
-                    .children(children);
+                    .children({
+                        children.push(
+                            hex_dual_separator(dark)
+                                .grid_column(if show_ascii { 3 } else { 2 })
+                                .into(),
+                        );
+                        children
+                    });
                 Border::new()
                     .height(HEX_ROW_HEIGHT)
                     .horizontal_alignment(HorizontalAlignment::Stretch)
@@ -6319,10 +6422,13 @@ impl OmniProgApp {
             tab_row_children.push(
                 Button::new()
                     .style(ButtonStyle::Subtle)
+                    .resource_overrides(
+                        ResourceOverrides::new().set("ButtonBackground", Color::transparent()),
+                    )
                     .automation_name("从读出缓冲复制")
-                    .content(TextBlock::new().text(i18n::tr("读出→写入")).font_size(11.0))
-                    .height(26.0)
-                    .padding(Thickness::xy(8.0, 2.0))
+                    .content(TextBlock::new().text(i18n::tr("读出 → 写入")).font_size(11.5))
+                    .height(28.0)
+                    .padding(Thickness::xy(10.0, 2.0))
                     .is_enabled(self.buffer.is_some() && idle)
                     .on_click(context.message(Message::CopyReadToWrite))
                     .vertical_alignment(VerticalAlignment::Center)
@@ -6542,28 +6648,34 @@ fn hex_ascii_line(data: &[u8], row_start: usize) -> String {
     ascii
 }
 
-fn hex_byte_header_text() -> String {
-    let mut text = String::with_capacity(HEX_ROW_BYTES * 3);
+/// Column-offset header built from per-byte cells sized exactly like the data
+/// row cells (`cell_width`), so every offset label sits precisely above its
+/// byte column instead of drifting with font advance widths.
+fn hex_byte_header_cells(dark: bool, cell_width: f64) -> Grid {
+    let mut cells: Vec<View> = Vec::with_capacity(HEX_ROW_BYTES);
     for column in 0..HEX_ROW_BYTES {
-        if column > 0 {
-            text.push(' ');
-        }
+        let mut text = String::with_capacity(2);
         push_hex_byte_text(&mut text, Some(column as u8));
+        cells.push(
+            TextBlock::new()
+                .text(text)
+                .font_family(HEX_FONT)
+                .font_size(12.0)
+                .font_weight(FontWeight::SEMI_BOLD)
+                .line_height(17.0)
+                .foreground(hex_blue(dark))
+                .width(cell_width)
+                .text_wrapping(TextWrapping::NoWrap)
+                .vertical_alignment(VerticalAlignment::Center)
+                .grid_column(column as i32)
+                .into(),
+        );
     }
-    text
-}
-
-fn hex_byte_header(dark: bool) -> TextBlock {
-    TextBlock::new()
-        .text(hex_byte_header_text())
-        .font_family(HEX_FONT)
-        .font_size(12.0)
-        .font_weight(FontWeight::SEMI_BOLD)
-        .line_height(17.0)
-        .foreground(hex_blue(dark))
+    Grid::new()
+        .columns(vec![GridLength::Pixel(cell_width); HEX_ROW_BYTES])
+        .width(cell_width * HEX_ROW_BYTES as f64)
         .margin(Thickness::new(4.0, 0.0, 0.0, 0.0))
-        .text_wrapping(TextWrapping::NoWrap)
-        .vertical_alignment(VerticalAlignment::Center)
+        .children(cells)
 }
 
 fn hex_pointer_offset(row_start: usize, info: &PointerEventInfo, cell_width: f64) -> usize {
@@ -6755,6 +6867,19 @@ fn hex_header_label(text: &str, dark: bool) -> TextBlock {
         .vertical_alignment(VerticalAlignment::Center)
 }
 
+/// Vertical divider between the dual-buffer read and write panes.
+fn hex_dual_separator(dark: bool) -> Border {
+    Border::new()
+        .width(1.0)
+        .background(if dark {
+            Color::rgb(70, 73, 80)
+        } else {
+            Color::rgb(205, 208, 214)
+        })
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .vertical_alignment(VerticalAlignment::Stretch)
+}
+
 fn hex_grid_header(dark: bool) -> Grid {
     Grid::new()
         .columns([
@@ -6769,7 +6894,7 @@ fn hex_grid_header(dark: bool) -> Grid {
             hex_header_label("地址", dark)
                 .padding(Thickness::xy(6.0, 0.0))
                 .grid_column(0),
-            hex_byte_header(dark).grid_column(1),
+            hex_byte_header_cells(dark, HEX_CELL_WIDTH).grid_column(1),
             hex_header_label("ASCII", dark)
                 .padding(Thickness::xy(5.0, 0.0))
                 .grid_column(2),
@@ -6848,7 +6973,12 @@ fn hex_dual_grid_header(dark: bool, show_ascii: bool) -> Grid {
             .grid_column(0)
             .into(),
     );
-    children.push(hex_byte_header(dark).grid_row(1).grid_column(1).into());
+    children.push(
+        hex_byte_header_cells(dark, cell_width)
+            .grid_row(1)
+            .grid_column(1)
+            .into(),
+    );
     if show_ascii {
         children.push(
             hex_header_label("ASCII", dark)
@@ -6866,11 +6996,12 @@ fn hex_dual_grid_header(dark: bool, show_ascii: bool) -> Grid {
         );
     }
     children.push(
-        hex_byte_header(dark)
+        hex_byte_header_cells(dark, cell_width)
             .grid_row(1)
             .grid_column(if show_ascii { 5 } else { 3 })
             .into(),
     );
+    children.push(hex_dual_separator(dark).grid_row_span(2).grid_column(if show_ascii { 3 } else { 2 }).into());
     if show_ascii {
         children.push(
             hex_header_label("ASCII", dark)
@@ -6999,10 +7130,100 @@ fn card(content: impl Into<View>) -> Border {
         .content(content)
 }
 
+/// Estimated display width of the widest item at `font_size` (CJK glyphs are
+/// near-square, Latin/digits a bit over half the em).
+fn fit_text_width(items: &[String], font_size: f64) -> f64 {
+    let wide = font_size * 1.05;
+    let narrow = font_size * 0.585;
+    items
+        .iter()
+        .map(|item| {
+            item.chars()
+                .map(|ch| if (ch as u32) >= 0x2E80 { wide } else { narrow })
+                .sum::<f64>()
+        })
+        .fold(0.0_f64, f64::max)
+}
+
+/// Width for a unified dropdown button: widest candidate plus label/chevron
+/// chrome, so switching candidates never resizes the button.
+fn dropdown_fit_width(items: &[String], font_size: f64) -> f64 {
+    (fit_text_width(items, font_size) + 38.0).max(80.0)
+}
+
+/// Unified top-bar dropdown: a compact 25-DIP button, exactly the same height
+/// as every other top-bar control (so rows align strictly), opening a native
+/// menu flyout with the candidate items. Native flyouts provide light-dismiss,
+/// keyboard navigation and auto-close on pick. This replaces stock ComboBoxes,
+/// whose template chrome ignores explicit Height/MaxHeight and breaks row
+/// alignment.
+fn dropdown_button(
+    context: &mut ViewContext<OmniProgApp>,
+    automation: &str,
+    items: &[String],
+    selected: Option<usize>,
+    enabled: bool,
+    tooltip: Option<&str>,
+    on_pick: impl Fn(usize) -> Message + 'static,
+) -> View {
+    let label = selected
+        .and_then(|index| items.get(index))
+        .cloned()
+        .unwrap_or_default();
+    let menu = Menu::new(
+        items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| MenuItem::item(index.to_string(), item.as_str())),
+        context.callback(move |key: Key| {
+            let index = key
+                .as_str()
+                .and_then(|key| key.parse::<usize>().ok())
+                .unwrap_or(usize::MAX);
+            on_pick(index)
+        }),
+    );
+    let button = Button::new()
+        .automation_name(automation)
+        .height(25.0)
+        .min_height(25.0)
+        .width(dropdown_fit_width(items, TOP_BAR_FONT_SIZE))
+        .padding(Thickness::xy(10.0, 2.0))
+        .content(
+            Grid::new()
+                .columns([GridLength::STAR, GridLength::Pixel(14.0)])
+                .children((
+                    TextBlock::new()
+                        .text(label)
+                        .font_size(TOP_BAR_FONT_SIZE)
+                        .text_trimming(TextTrimming::CharacterEllipsis)
+                        .vertical_alignment(VerticalAlignment::Center),
+                    FontIcon::new()
+                        .glyph("\u{E70D}")
+                        .font_size(10.0)
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .grid_column(1),
+                )),
+        )
+        .is_enabled(enabled);
+    match tooltip {
+        Some(tooltip) => button.tooltip(tooltip).menu(menu),
+        None => View::from(button).menu(menu),
+    }
+}
+
+fn top_bar_label(text: &str) -> TextBlock {
+    TextBlock::new()
+        .text(i18n::tr(text))
+        .font_size(TOP_BAR_FONT_SIZE)
+        .vertical_alignment(VerticalAlignment::Center)
+}
+
 fn compact_label(text: &str) -> TextBlock {
     TextBlock::new()
         .text(i18n::tr(text))
-        .font_size(11.5)
+        .font_size(12.5)
         .vertical_alignment(VerticalAlignment::Center)
 }
 
@@ -7016,21 +7237,11 @@ fn bar_card(content: impl Into<View>) -> Border {
         .content(content)
 }
 
-fn menu_button(label: &str, enabled: bool, callback: impl IntoUnitCallback) -> Button {
-    Button::new()
-        .style(ButtonStyle::Subtle)
-        .automation_name(label)
-        .content(TextBlock::new().text(i18n::tr(label)).font_size(12.0))
-        .height(28.0)
-        .padding(Thickness::xy(4.0, 2.0))
-        .is_enabled(enabled)
-        .on_click(callback)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ButtonTone {
     Green,
     Red,
+    Yellow,
 }
 
 #[derive(Clone, Copy)]
@@ -7054,49 +7265,73 @@ impl ButtonTone {
                 background: Color::rgb(24, 132, 56),
                 hover: Color::rgb(32, 150, 66),
                 pressed: Color::rgb(16, 110, 44),
-                disabled_background: Color::rgb(52, 76, 58),
+                disabled_background: Color::rgb(30, 84, 40),
                 foreground: Color::rgb(255, 255, 255),
-                disabled_foreground: Color::rgb(170, 196, 176),
+                disabled_foreground: Color::rgb(150, 200, 158),
                 border: Color::rgb(18, 108, 45),
                 border_hover: Color::rgb(40, 164, 78),
                 border_pressed: Color::rgb(12, 90, 34),
-                border_disabled: Color::rgb(64, 88, 70),
+                border_disabled: Color::rgb(40, 100, 50),
             },
             (Self::Green, false) => TonePalette {
                 background: Color::rgb(16, 124, 16),
                 hover: Color::rgb(24, 140, 24),
                 pressed: Color::rgb(12, 104, 12),
-                disabled_background: Color::rgb(204, 228, 204),
+                disabled_background: Color::rgb(150, 182, 150),
                 foreground: Color::rgb(255, 255, 255),
-                disabled_foreground: Color::rgb(68, 110, 68),
+                disabled_foreground: Color::rgb(245, 250, 245),
                 border: Color::rgb(13, 102, 13),
                 border_hover: Color::rgb(24, 140, 24),
                 border_pressed: Color::rgb(10, 86, 10),
-                border_disabled: Color::rgb(150, 190, 150),
+                border_disabled: Color::rgb(134, 166, 134),
             },
             (Self::Red, true) => TonePalette {
                 background: Color::rgb(196, 43, 28),
                 hover: Color::rgb(214, 58, 42),
                 pressed: Color::rgb(164, 32, 20),
-                disabled_background: Color::rgb(94, 50, 45),
+                disabled_background: Color::rgb(120, 34, 24),
                 foreground: Color::rgb(255, 255, 255),
-                disabled_foreground: Color::rgb(214, 172, 166),
+                disabled_foreground: Color::rgb(222, 166, 158),
                 border: Color::rgb(160, 34, 22),
                 border_hover: Color::rgb(226, 82, 66),
                 border_pressed: Color::rgb(132, 24, 14),
-                border_disabled: Color::rgb(106, 62, 56),
+                border_disabled: Color::rgb(140, 44, 32),
             },
             (Self::Red, false) => TonePalette {
                 background: Color::rgb(196, 43, 28),
                 hover: Color::rgb(214, 58, 42),
                 pressed: Color::rgb(164, 32, 20),
-                disabled_background: Color::rgb(232, 204, 200),
+                disabled_background: Color::rgb(214, 122, 112),
                 foreground: Color::rgb(255, 255, 255),
-                disabled_foreground: Color::rgb(132, 62, 54),
+                disabled_foreground: Color::rgb(255, 246, 244),
                 border: Color::rgb(160, 34, 22),
                 border_hover: Color::rgb(226, 82, 66),
                 border_pressed: Color::rgb(132, 24, 14),
-                border_disabled: Color::rgb(206, 154, 148),
+                border_disabled: Color::rgb(196, 106, 96),
+            },
+            (Self::Yellow, true) => TonePalette {
+                background: Color::rgb(224, 152, 8),
+                hover: Color::rgb(238, 168, 30),
+                pressed: Color::rgb(196, 130, 4),
+                disabled_background: Color::rgb(134, 92, 12),
+                foreground: Color::rgb(60, 44, 0),
+                disabled_foreground: Color::rgb(226, 198, 128),
+                border: Color::rgb(190, 128, 6),
+                border_hover: Color::rgb(238, 168, 30),
+                border_pressed: Color::rgb(168, 110, 0),
+                border_disabled: Color::rgb(150, 106, 16),
+            },
+            (Self::Yellow, false) => TonePalette {
+                background: Color::rgb(255, 184, 0),
+                hover: Color::rgb(255, 195, 38),
+                pressed: Color::rgb(219, 152, 0),
+                disabled_background: Color::rgb(226, 172, 52),
+                foreground: Color::rgb(60, 44, 0),
+                disabled_foreground: Color::rgb(90, 66, 4),
+                border: Color::rgb(214, 152, 0),
+                border_hover: Color::rgb(255, 195, 38),
+                border_pressed: Color::rgb(184, 128, 0),
+                border_disabled: Color::rgb(206, 152, 42),
             },
         }
     }
@@ -7107,6 +7342,8 @@ impl ButtonTone {
             (Self::Green, false) => Color::rgb(16, 124, 16),
             (Self::Red, true) => Color::rgb(255, 110, 110),
             (Self::Red, false) => Color::rgb(196, 43, 28),
+            (Self::Yellow, true) => Color::rgb(255, 199, 82),
+            (Self::Yellow, false) => Color::rgb(158, 104, 0),
         }
     }
 
@@ -7116,6 +7353,8 @@ impl ButtonTone {
             (Self::Green, false) => Color::rgb(100, 130, 100),
             (Self::Red, true) => Color::rgb(180, 118, 118),
             (Self::Red, false) => Color::rgb(165, 100, 94),
+            (Self::Yellow, true) => Color::rgb(170, 144, 96),
+            (Self::Yellow, false) => Color::rgb(160, 130, 82),
         }
     }
 
@@ -7137,6 +7376,44 @@ impl ButtonTone {
     }
 }
 
+/// Uniform ContentDialog button tones: the confirm (primary) button renders in
+/// the green action tone and the cancel (close) button in the red danger tone,
+/// matching the main action buttons. Dialogs set `DefaultButton::None` because
+/// WinUI's default-button accent style otherwise overrides the close style.
+fn dialog_button_overrides(dark: bool) -> ResourceOverrides {
+    let green = ButtonTone::Green.palette(dark);
+    let red = ButtonTone::Red.palette(dark);
+    let mut overrides = ResourceOverrides::new();
+    for (prefix, palette) in [
+        ("ContentDialogPrimaryButton", green),
+        ("ContentDialogCloseButton", red),
+    ] {
+        overrides = overrides
+            .set(format!("{prefix}Background"), palette.background)
+            .set(format!("{prefix}BackgroundPointerOver"), palette.hover)
+            .set(format!("{prefix}BackgroundPressed"), palette.pressed)
+            .set(
+                format!("{prefix}BackgroundDisabled"),
+                palette.disabled_background,
+            )
+            .set(format!("{prefix}Foreground"), palette.foreground)
+            .set(format!("{prefix}ForegroundPointerOver"), palette.foreground)
+            .set(format!("{prefix}ForegroundPressed"), palette.foreground)
+            .set(
+                format!("{prefix}ForegroundDisabled"),
+                palette.disabled_foreground,
+            )
+            .set(format!("{prefix}BorderBrush"), palette.border)
+            .set(format!("{prefix}BorderBrushPointerOver"), palette.border_hover)
+            .set(format!("{prefix}BorderBrushPressed"), palette.border_pressed)
+            .set(
+                format!("{prefix}BorderBrushDisabled"),
+                palette.border_disabled,
+            );
+    }
+    overrides
+}
+
 fn action_button(
     label: &str,
     tone: ButtonTone,
@@ -7155,8 +7432,12 @@ fn action_button(
     } else {
         palette.disabled_foreground
     };
+    // Resource overrides keep the tone's solid fill across hover/pressed/disabled
+    // visual states; a bare `background` would be replaced by default theme
+    // resources in the disabled state, leaving only tinted text.
     Button::new()
         .automation_name(label)
+        .resource_overrides(tone.resource_overrides(dark))
         .background(background)
         .content(
             TextBlock::new()
@@ -7284,6 +7565,20 @@ fn tool_button_base(
             .vertical_alignment(VerticalAlignment::Center)
             .children((icon, text)),
     )
+}
+
+/// Thin vertical divider for the compact 25-DIP top-bar bands.
+fn bar_separator(dark: bool) -> Border {
+    Border::new()
+        .width(1.0)
+        .height(16.0)
+        .background(if dark {
+            Color::rgb(70, 73, 80)
+        } else {
+            Color::rgb(205, 208, 214)
+        })
+        .margin(Thickness::xy(2.0, 0.0))
+        .vertical_alignment(VerticalAlignment::Center)
 }
 
 fn tool_separator(dark: bool) -> Border {
@@ -7448,7 +7743,7 @@ fn hex_info_bar(text: TextBlock, dark: bool) -> Border {
             Color::rgb(222, 226, 232)
         })
         .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
-        .padding(Thickness::xy(8.0, 3.0))
+        .padding(Thickness::xy(8.0, 2.0))
         .content(text)
 }
 
@@ -7543,6 +7838,8 @@ enum LogTokenKind {
     Capacity,
     Duration,
     Hex,
+    /// A chip model name from the database, highlighted yellow.
+    ChipModel,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -7555,7 +7852,7 @@ fn log_token_color(kind: LogTokenKind, base: Color, dark: bool) -> Color {
     match kind {
         LogTokenKind::Normal => base,
         LogTokenKind::Capacity | LogTokenKind::Duration => hex_blue(dark),
-        LogTokenKind::Hex => {
+        LogTokenKind::Hex | LogTokenKind::ChipModel => {
             if dark {
                 Color::rgb(255, 214, 102)
             } else {
@@ -7627,7 +7924,85 @@ fn log_tokens(text: &str) -> Vec<LogToken> {
     out
 }
 
-fn colored_log_paragraphs(text: &str, dark: bool) -> Vec<RichTextParagraph> {
+/// Extracts every model/alias name from a candidate-row summary
+/// ("{name} / {alias} · family · size · voltage") into the highlight set.
+fn push_summary_model_names(summary: &str, models: &mut std::collections::HashSet<String>) {
+    let Some(first_segment) = summary.split(" · ").next() else {
+        return;
+    };
+    for part in first_segment.split(" / ") {
+        let mut name = part.trim();
+        // Grouped summaries append the alias count: "W25Q64BV 等6款".
+        if let Some((base, rest)) = name.rsplit_once(" 等")
+            && rest.ends_with('款')
+        {
+            name = base.trim();
+        }
+        if !name.is_empty() {
+            models.insert(name.to_ascii_uppercase());
+        }
+    }
+}
+
+/// Splits `Normal` log tokens at word boundaries and marks database chip model
+/// names (e.g. W25Q64BV) with the `ChipModel` token kind for yellow coloring.
+fn expand_chip_models(
+    tokens: Vec<LogToken>,
+    models: &std::collections::HashSet<String>,
+) -> Vec<LogToken> {
+    if models.is_empty() {
+        return tokens;
+    }
+    let mut out: Vec<LogToken> = Vec::new();
+    for token in tokens {
+        if token.kind != LogTokenKind::Normal {
+            push_log_token(&mut out, token.kind, &token.text);
+            continue;
+        }
+        let mut separator = String::new();
+        let mut word = String::new();
+        for ch in token.text.chars() {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                word.push(ch);
+            } else {
+                let is_model = !word.is_empty() && models.contains(&word.to_ascii_uppercase());
+                if is_model {
+                    // Attach the preceding separator to the colored run so
+                    // WinUI's whitespace trimming does not collapse the gap.
+                    let mut text = std::mem::take(&mut separator);
+                    text.push_str(&word);
+                    push_log_token(&mut out, LogTokenKind::ChipModel, &text);
+                } else if !word.is_empty() {
+                    push_log_token(&mut out, LogTokenKind::Normal, &separator);
+                    push_log_token(&mut out, LogTokenKind::Normal, &word);
+                } else {
+                    push_log_token(&mut out, LogTokenKind::Normal, &separator);
+                }
+                separator.clear();
+                word.clear();
+                separator.push(ch);
+            }
+        }
+        let is_model = !word.is_empty() && models.contains(&word.to_ascii_uppercase());
+        if is_model {
+            let mut text = std::mem::take(&mut separator);
+            text.push_str(&word);
+            push_log_token(&mut out, LogTokenKind::ChipModel, &text);
+        } else if !word.is_empty() {
+            push_log_token(&mut out, LogTokenKind::Normal, &separator);
+            push_log_token(&mut out, LogTokenKind::Normal, &word);
+        } else if !separator.is_empty() {
+            push_log_token(&mut out, LogTokenKind::Normal, &separator);
+        }
+    }
+    out
+}
+
+fn colored_log_paragraphs(
+    text: &str,
+    dark: bool,
+    models: &std::collections::HashSet<String>,
+) -> Vec<RichTextParagraph> {
     let canonical_lines: Vec<&str> = text.split('\n').collect();
     let translated = i18n::translated_block(text);
     let display_lines: Vec<&str> = translated.split('\n').collect();
@@ -7638,7 +8013,7 @@ fn colored_log_paragraphs(text: &str, dark: bool) -> Vec<RichTextParagraph> {
             let line = display_lines.get(index).copied().unwrap_or(canonical_line);
             let kind = classify_log(canonical_line);
             let base_color = log_color(kind, dark).unwrap_or_else(|| ink_color(dark));
-            let inlines: Vec<RichTextInline> = log_tokens(line)
+            let inlines: Vec<RichTextInline> = expand_chip_models(log_tokens(line), models)
                 .into_iter()
                 .map(|token| {
                     RichTextInline::Run(RichTextRun::colored(
@@ -7886,6 +8261,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hex_byte_header_text() -> String {
+        let mut text = String::with_capacity(HEX_ROW_BYTES * 3);
+        for column in 0..HEX_ROW_BYTES {
+            if column > 0 {
+                text.push(' ');
+            }
+            push_hex_byte_text(&mut text, Some(column as u8));
+        }
+        text
+    }
 
     #[test]
     fn chip_selection_updates_or_inserts_row_in_candidate_list() {

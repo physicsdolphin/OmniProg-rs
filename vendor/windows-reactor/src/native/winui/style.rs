@@ -66,6 +66,35 @@ impl WinUiAdapter {
         } else {
             self.resource_override_keys.insert(object, desired);
         }
+        if self.kind(object)? == ObjectType::ContentDialog {
+            self.apply_content_dialog_button_styles(object, resources)?;
+        }
+        Ok(())
+    }
+
+    /// ContentDialog's template-owned Primary/Close buttons do not resolve
+    /// per-dialog resource overrides, so build explicit button styles from the
+    /// palette keys and assign them to the dialog's button style properties.
+    fn apply_content_dialog_button_styles(
+        &mut self,
+        object: ObjectId,
+        resources: &ResourceOverrides,
+    ) -> Result<(), WinUiError> {
+        let dialog = self.ui_element(object)?.cast::<native::ContentDialog>()?;
+        for (prefix, is_primary) in [
+            ("ContentDialogPrimaryButton", true),
+            ("ContentDialogCloseButton", false),
+        ] {
+            let Some(xaml) = content_dialog_button_style_xaml(prefix, resources) else {
+                continue;
+            };
+            let style = native::XamlReader::Load(&xaml)?.cast::<native::Style>()?;
+            if is_primary {
+                dialog.SetPrimaryButtonStyle(&style)?;
+            } else {
+                dialog.SetCloseButtonStyle(&style)?;
+            }
+        }
         Ok(())
     }
 
@@ -175,4 +204,80 @@ fn button_style_resource(style: ButtonStyle) -> &'static str {
         ButtonStyle::Subtle => "SubtleButtonStyle",
         ButtonStyle::TextLink => "TextBlockButtonStyle",
     }
+}
+
+fn content_dialog_button_style_xaml(prefix: &str, resources: &ResourceOverrides) -> Option<String> {
+    let color = |suffix: &str| -> Option<Color> {
+        let key = format!("{prefix}{suffix}");
+        resources
+            .values()
+            .find(|(candidate, _)| *candidate == key)
+            .and_then(|(_, value)| match value {
+                ResourceValue::Color(color) => Some(*color),
+                _ => None,
+            })
+    };
+    let hex = |color: Color| {
+        format!(
+            "#{:02X}{:02X}{:02X}{:02X}",
+            color.a, color.r, color.g, color.b
+        )
+    };
+    let background = color("Background")?;
+    let hover = color("BackgroundPointerOver").unwrap_or(background);
+    let pressed = color("BackgroundPressed").unwrap_or(background);
+    let disabled_background = color("BackgroundDisabled").unwrap_or(background);
+    let foreground = color("Foreground").unwrap_or(Color::rgb(255, 255, 255));
+    let disabled_foreground = color("ForegroundDisabled").unwrap_or(foreground);
+    let border = color("BorderBrush").unwrap_or(background);
+    let template = r#"<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='Button'>
+  <Setter Property='Background' Value='$BG$'/>
+  <Setter Property='Foreground' Value='$FG$'/>
+  <Setter Property='BorderBrush' Value='$BORDER$'/>
+  <Setter Property='BorderThickness' Value='1'/>
+  <Setter Property='CornerRadius' Value='4'/>
+  <Setter Property='Padding' Value='16,5'/>
+  <Setter Property='MinWidth' Value='96'/>
+  <Setter Property='MinHeight' Value='32'/>
+  <Setter Property='Template'>
+    <Setter.Value>
+      <ControlTemplate TargetType='Button'>
+        <Border x:Name='Root' Background='{TemplateBinding Background}' BorderBrush='{TemplateBinding BorderBrush}' BorderThickness='{TemplateBinding BorderThickness}' CornerRadius='{TemplateBinding CornerRadius}'>
+          <VisualStateManager.VisualStateGroups>
+            <VisualStateGroup x:Name='CommonStates'>
+              <VisualState x:Name='Normal'/>
+              <VisualState x:Name='PointerOver'>
+                <VisualState.Setters>
+                  <Setter Target='Root.Background' Value='$HOVER$'/>
+                </VisualState.Setters>
+              </VisualState>
+              <VisualState x:Name='Pressed'>
+                <VisualState.Setters>
+                  <Setter Target='Root.Background' Value='$PRESSED$'/>
+                </VisualState.Setters>
+              </VisualState>
+              <VisualState x:Name='Disabled'>
+                <VisualState.Setters>
+                  <Setter Target='Root.Background' Value='$DISABLED_BG$'/>
+                  <Setter Target='ContentPresenter.Foreground' Value='$DISABLED_FG$'/>
+                </VisualState.Setters>
+              </VisualState>
+            </VisualStateGroup>
+          </VisualStateManager.VisualStateGroups>
+          <ContentPresenter x:Name='ContentPresenter' Content='{TemplateBinding Content}' Foreground='{TemplateBinding Foreground}' HorizontalAlignment='Center' VerticalAlignment='Center' Padding='{TemplateBinding Padding}'/>
+        </Border>
+      </ControlTemplate>
+    </Setter.Value>
+  </Setter>
+</Style>"#;
+    Some(
+        template
+            .replace("$BG$", &hex(background))
+            .replace("$FG$", &hex(foreground))
+            .replace("$BORDER$", &hex(border))
+            .replace("$HOVER$", &hex(hover))
+            .replace("$PRESSED$", &hex(pressed))
+            .replace("$DISABLED_BG$", &hex(disabled_background))
+            .replace("$DISABLED_FG$", &hex(disabled_foreground)),
+    )
 }

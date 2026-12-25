@@ -71,5 +71,34 @@ pub(super) fn install_xaml_controls_resources(application: &Application) -> Resu
     application
         .Resources()?
         .MergedDictionaries()?
-        .Append(&resources)
+        .Append(&resources)?;
+    install_combo_item_density(application)
+}
+
+/// Compact dropdown item density: WinUI resolves ComboBoxItem MinHeight and
+/// Padding through these theme resources; direct Application.Resources entries
+/// take precedence over the merged XamlControlsResources dictionary, so every
+/// ComboBox popup (including items hosted in popups that do not see per-element
+/// resource overrides) renders with tighter rows.
+fn install_combo_item_density(application: &Application) -> Result<()> {
+    let map = application
+        .Resources()?
+        .cast::<IMap<IInspectable, IInspectable>>()?;
+    let min_height: IInspectable = windows_reference::IReference::from(26.0_f64).into();
+    map.Insert(
+        &windows_reference::IReference::from("ComboBoxItemMinHeight"),
+        &min_height,
+    )?;
+    let padding: IInspectable = windows_reference::IReference::from(bindings::Thickness {
+        left: 10.0,
+        top: 2.0,
+        right: 10.0,
+        bottom: 2.0,
+    })
+    .into();
+    map.Insert(
+        &windows_reference::IReference::from("ComboBoxItemThemePadding"),
+        &padding,
+    )?;
+    Ok(())
 }

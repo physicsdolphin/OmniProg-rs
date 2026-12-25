@@ -1301,6 +1301,10 @@ pub fn property_contract(kind: ObjectType, id: PropertyId) -> Option<PropertyCon
             id,
             value: ValueType::CornerRadius,
         }),
+        (ObjectType::TextBox, PropertyId::FontSize) => Some(PropertyContract {
+            id,
+            value: ValueType::F64,
+        }),
         (ObjectType::Button, PropertyId::Padding) => Some(PropertyContract {
             id,
             value: ValueType::Thickness,
@@ -1339,6 +1343,19 @@ pub fn property_contract(kind: ObjectType, id: PropertyId) -> Option<PropertyCon
             id,
             value: ValueType::OptionalBool,
         }),
+        (ObjectType::CheckBox, PropertyId::Padding) => Some(PropertyContract {
+            id,
+            value: ValueType::Thickness,
+        }),
+        (ObjectType::CheckBox, PropertyId::VerticalContentAlignment) => {
+            Some(PropertyContract {
+                id,
+                value: ValueType::Enum {
+                    kind: "VerticalAlignment",
+                    variants: &["Top", "Center", "Bottom", "Stretch"],
+                },
+            })
+        }
         (ObjectType::Border, PropertyId::ChildTransitions) => Some(PropertyContract {
             id,
             value: ValueType::ThemeTransitions,
@@ -2269,6 +2286,14 @@ pub fn property_contract(kind: ObjectType, id: PropertyId) -> Option<PropertyCon
             id,
             value: ValueType::Bool,
         }),
+        (ObjectType::ComboBox, PropertyId::FontSize) => Some(PropertyContract {
+            id,
+            value: ValueType::F64,
+        }),
+        (ObjectType::ComboBox, PropertyId::Padding) => Some(PropertyContract {
+            id,
+            value: ValueType::Thickness,
+        }),
         (ObjectType::Pivot, PropertyId::Title) => Some(PropertyContract {
             id,
             value: ValueType::String,
@@ -2480,6 +2505,10 @@ pub fn property_contract(kind: ObjectType, id: PropertyId) -> Option<PropertyCon
                 variants: &["None", "Primary", "Secondary", "Close"],
             },
         }),
+        (ObjectType::ContentDialog, PropertyId::Resources) => Some(PropertyContract {
+            id,
+            value: ValueType::ResourceOverrides,
+        }),
         (ObjectType::CalendarView, PropertyId::IsTodayHighlighted) => Some(PropertyContract {
             id,
             value: ValueType::Bool,
@@ -2624,6 +2653,7 @@ pub(crate) fn property_order(kind: ObjectType, id: PropertyId) -> usize {
         (ObjectType::TextBox, PropertyId::Padding) => 39,
         (ObjectType::TextBox, PropertyId::CornerRadius) => 40,
         (ObjectType::TextBox, PropertyId::IsEnabled) => 41,
+        (ObjectType::TextBox, PropertyId::FontSize) => 42,
         (ObjectType::Button, PropertyId::Padding) => 30,
         (ObjectType::Button, PropertyId::Background) => 31,
         (ObjectType::Button, PropertyId::HorizontalContentAlignment) => 32,
@@ -2634,6 +2664,8 @@ pub(crate) fn property_order(kind: ObjectType, id: PropertyId) -> usize {
         (ObjectType::Button, PropertyId::IsEnabled) => 37,
         (ObjectType::CheckBox, PropertyId::IsChecked) => 30,
         (ObjectType::CheckBox, PropertyId::IsEnabled) => 31,
+        (ObjectType::CheckBox, PropertyId::Padding) => 32,
+        (ObjectType::CheckBox, PropertyId::VerticalContentAlignment) => 33,
         (ObjectType::Border, PropertyId::ChildTransitions) => 30,
         (ObjectType::Border, PropertyId::Background) => 31,
         (ObjectType::Border, PropertyId::BorderBrush) => 32,
@@ -2811,6 +2843,8 @@ pub(crate) fn property_order(kind: ObjectType, id: PropertyId) -> usize {
         (ObjectType::ComboBox, PropertyId::SelectedIndex) => 33,
         (ObjectType::ComboBox, PropertyId::IsDropDownOpen) => 34,
         (ObjectType::ComboBox, PropertyId::IsEnabled) => 35,
+        (ObjectType::ComboBox, PropertyId::FontSize) => 36,
+        (ObjectType::ComboBox, PropertyId::Padding) => 37,
         (ObjectType::Pivot, PropertyId::Title) => 30,
         (ObjectType::Pivot, PropertyId::SelectedIndex) => 31,
         (ObjectType::PivotItem, PropertyId::Header) => 30,
@@ -2864,6 +2898,7 @@ pub(crate) fn property_order(kind: ObjectType, id: PropertyId) -> usize {
         (ObjectType::ContentDialog, PropertyId::IsSecondaryButtonEnabled) => 34,
         (ObjectType::ContentDialog, PropertyId::Title) => 35,
         (ObjectType::ContentDialog, PropertyId::DefaultButton) => 36,
+        (ObjectType::ContentDialog, PropertyId::Resources) => 37,
         (ObjectType::CalendarView, PropertyId::IsTodayHighlighted) => 30,
         (ObjectType::CalendarView, PropertyId::IsGroupLabelVisible) => 31,
         (ObjectType::CalendarView, PropertyId::IsEnabled) => 32,

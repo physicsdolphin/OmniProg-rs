@@ -2942,6 +2942,9 @@ impl GeneratedHandle {
             (ObjectType::TextBox, PropertyId::Padding) => {
                 (native::Control::PaddingProperty, Conversion::Value)
             }
+            (ObjectType::TextBox, PropertyId::FontSize) => {
+                (native::Control::FontSizeProperty, Conversion::Value)
+            }
             (ObjectType::TextBox, PropertyId::CornerRadius) => {
                 (native::Control::CornerRadiusProperty, Conversion::Value)
             }
@@ -2962,6 +2965,13 @@ impl GeneratedHandle {
             (ObjectType::CheckBox, PropertyId::IsChecked) => {
                 (native::ToggleButton::IsCheckedProperty, Conversion::Value)
             }
+            (ObjectType::CheckBox, PropertyId::Padding) => {
+                (native::Control::PaddingProperty, Conversion::Value)
+            }
+            (ObjectType::CheckBox, PropertyId::VerticalContentAlignment) => (
+                native::Control::VerticalContentAlignmentProperty,
+                Conversion::Value,
+            ),
             (ObjectType::Border, PropertyId::ChildTransitions) => {
                 (native::Border::ChildTransitionsProperty, Conversion::Value)
             }
@@ -3419,6 +3429,12 @@ impl GeneratedHandle {
             }
             (ObjectType::ComboBox, PropertyId::IsDropDownOpen) => {
                 (native::ComboBox::IsDropDownOpenProperty, Conversion::Value)
+            }
+            (ObjectType::ComboBox, PropertyId::FontSize) => {
+                (native::Control::FontSizeProperty, Conversion::Value)
+            }
+            (ObjectType::ComboBox, PropertyId::Padding) => {
+                (native::Control::PaddingProperty, Conversion::Value)
             }
             (ObjectType::Pivot, PropertyId::Title) => {
                 (native::Pivot::TitleProperty, Conversion::Value)

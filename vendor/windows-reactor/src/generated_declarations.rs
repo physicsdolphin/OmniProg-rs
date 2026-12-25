@@ -2235,6 +2235,16 @@ impl TextBox {
         );
         self
     }
+    pub fn font_size(mut self, font_size: f64) -> Self {
+        assert!(
+            font_size.is_finite() && font_size > 0.0,
+            "TextBox.FontSize requires positive finite"
+        );
+        self.0 = self
+            .0
+            .property(PropertyId::FontSize, PropertyValue::F64(font_size));
+        self
+    }
     enabled_methods!();
     reference_methods!(TextBox);
     visual_methods!();
@@ -2383,6 +2393,27 @@ impl CheckBox {
         self.0 = self.0.property(
             PropertyId::IsChecked,
             PropertyValue::OptionalBool(is_checked.into()),
+        );
+        self
+    }
+    pub fn padding(mut self, padding: impl Into<Thickness>) -> Self {
+        let padding = padding.into();
+        assert!(
+            padding.is_finite_non_negative(),
+            "CheckBox.Padding requires finite_non_negative"
+        );
+        self.0 = self
+            .0
+            .property(PropertyId::Padding, PropertyValue::Thickness(padding));
+        self
+    }
+    pub fn vertical_content_alignment(
+        mut self,
+        vertical_content_alignment: VerticalAlignment,
+    ) -> Self {
+        self.0 = self.0.property(
+            PropertyId::VerticalContentAlignment,
+            vertical_content_alignment.property_value(),
         );
         self
     }
@@ -5549,6 +5580,22 @@ impl ComboBox {
         );
         self
     }
+    pub fn font_size(mut self, font_size: f64) -> Self {
+        assert!(
+            font_size.is_finite() && font_size > 0.0,
+            "ComboBox.FontSize requires positive finite"
+        );
+        self.0 = self
+            .0
+            .property(PropertyId::FontSize, PropertyValue::F64(font_size));
+        self
+    }
+    pub fn padding(mut self, padding: impl Into<Thickness>) -> Self {
+        self.0 = self
+            .0
+            .property(PropertyId::Padding, PropertyValue::Thickness(padding.into()));
+        self
+    }
     enabled_methods!();
     reference_methods!(ComboBox);
     visual_methods!();
@@ -6680,6 +6727,13 @@ impl ContentDialog {
         self.0 = self
             .0
             .property(PropertyId::DefaultButton, default_button.property_value());
+        self
+    }
+    pub fn resource_overrides(mut self, resource_overrides: ResourceOverrides) -> Self {
+        self.0 = self.0.property(
+            PropertyId::Resources,
+            PropertyValue::ResourceOverrides(resource_overrides),
+        );
         self
     }
     /// Rejects values outside this relation's generated type contract.

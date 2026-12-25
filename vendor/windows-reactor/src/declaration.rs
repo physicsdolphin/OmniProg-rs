@@ -715,7 +715,14 @@ pub struct Tooltip {
 
 impl Tooltip {
     pub fn text(value: impl AsRef<str>) -> Self {
-        Self::rich(TextBlock::new().text(value))
+        // Wrap long hints at a bounded width so tooltips never run past the
+        // screen edge on either side.
+        Self::rich(
+            TextBlock::new()
+                .text(value)
+                .text_wrapping(TextWrapping::Wrap)
+                .max_width(460.0),
+        )
     }
 
     pub fn rich(content: impl Into<View>) -> Self {

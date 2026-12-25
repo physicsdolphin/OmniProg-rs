@@ -177,14 +177,6 @@ pub enum Command {
         range: ByteRange,
         pattern: MemoryPattern,
     },
-    Preview {
-        mode: PlanMode,
-        range: ByteRange,
-        preserve_outside: bool,
-        verify: bool,
-        differential: bool,
-        skip_blank: bool,
-    },
     ConfirmRequest {
         action: ConfirmAction,
         range: ByteRange,
@@ -208,9 +200,6 @@ pub enum Command {
     ReadSfdp,
     ScanBadBlocks,
     Benchmark,
-    SaveBackup {
-        dir: PathBuf,
-    },
 }
 
 #[derive(Debug, Clone)]
@@ -585,9 +574,6 @@ pub enum Event {
         has_backup: bool,
         elapsed_ms: u64,
         rate_bytes_per_sec: Option<f64>,
-    },
-    Preview {
-        lines: Vec<String>,
     },
     ConfirmPreview {
         action: ConfirmAction,
@@ -994,21 +980,6 @@ impl Worker {
             Command::VerifyChipId => self.cmd_verify_chip_id(),
             Command::BlankCheck { range } => self.cmd_blank_check(range),
             Command::PatternCheck { range, pattern } => self.cmd_pattern_check(range, pattern),
-            Command::Preview {
-                mode,
-                range,
-                preserve_outside,
-                verify,
-                differential,
-                skip_blank,
-            } => self.cmd_preview(
-                mode,
-                range,
-                preserve_outside,
-                verify,
-                differential,
-                skip_blank,
-            ),
             Command::ConfirmRequest {
                 action,
                 range,
@@ -1039,7 +1010,6 @@ impl Worker {
             Command::ReadSfdp => self.cmd_read_sfdp(),
             Command::ScanBadBlocks => self.cmd_scan_bad_blocks(),
             Command::Benchmark => self.cmd_benchmark(),
-            Command::SaveBackup { dir } => self.cmd_save_backup(&dir),
         }
     }
 
@@ -3259,38 +3229,6 @@ impl Worker {
         Ok(lines)
     }
 
-    fn cmd_preview(
-        &self,
-        mode: PlanMode,
-        range: ByteRange,
-        preserve_outside: bool,
-        verify: bool,
-        differential: bool,
-        skip_blank: bool,
-    ) {
-        let Some(chip) = &self.chip else {
-            self.error("计划预览失败", "尚未选择芯片");
-            return;
-        };
-        match self.preview_lines(
-            chip,
-            mode,
-            range,
-            preserve_outside,
-            verify,
-            differential,
-            skip_blank,
-        ) {
-            Ok(lines) => {
-                for line in &lines {
-                    self.log(format!("计划: {line}"));
-                }
-                self.emit(Event::Preview { lines });
-            }
-            Err(err) => self.error("计划预览失败", &err.to_string()),
-        }
-    }
-
     fn cmd_confirm_request(
         &self,
         action: ConfirmAction,
@@ -3438,22 +3376,6 @@ impl Worker {
         self.finish_operation("测速完成", "测速失败", outcome);
     }
 
-    fn cmd_save_backup(&mut self, dir: &Path) {
-        let Some(backup) = &self.last_backup else {
-            self.error("保存备份失败", "还没有可保存的备份");
-            return;
-        };
-        match save_backup(backup, dir) {
-            Ok(files) => {
-                self.log(format!(
-                    "已保存备份到 {}（{} 个文件）",
-                    dir.display(),
-                    files
-                ));
-            }
-            Err(err) => self.error("保存备份失败", &err.to_string()),
-        }
-    }
 }
 
 #[cfg(windows)]
@@ -3613,22 +3535,6 @@ fn progress_callback(sink: EventSink, chip: &ChipSpec) -> impl FnMut(Progress) {
             chip_size,
         });
     }
-}
-
-fn save_backup(backup: &Backup, dir: &Path) -> std::io::Result<usize> {
-    std::fs::create_dir_all(dir)?;
-    let mut count = 0;
-    for block in &backup.blocks {
-        let main_path = dir.join(format!("block-{:08X}.bin", block.offset));
-        std::fs::write(main_path, &block.main)?;
-        count += 1;
-        if let Some(spare) = &block.spare {
-            let spare_path = dir.join(format!("block-{:08X}.spare.bin", block.offset));
-            std::fs::write(spare_path, spare)?;
-            count += 1;
-        }
-    }
-    Ok(count)
 }
 
 fn kind_label(kind: OperationKind) -> &'static str {

@@ -2882,6 +2882,20 @@ impl Control {
             .and_then(|| windows_core::imp::from_abi(result__))
         })
     }
+    // `FontSizeProperty` sits in an unimplemented vtable slot of `IControlStatics`, so the
+    // generated binding keeps it as a raw `usize`; call it through a transmuted signature.
+    pub(crate) fn FontSizeProperty() -> windows_core::Result<DependencyProperty> {
+        Self::IControlStatics(|this| unsafe {
+            let mut result__ = core::mem::zeroed();
+            let getter: unsafe extern "system" fn(
+                *mut core::ffi::c_void,
+                *mut *mut core::ffi::c_void,
+            ) -> windows_core::HRESULT =
+                core::mem::transmute(windows_core::Interface::vtable(this).FontSizeProperty);
+            getter(windows_core::Interface::as_raw(this), &mut result__)
+                .and_then(|| windows_core::imp::from_abi(result__))
+        })
+    }
     pub(crate) fn HorizontalContentAlignmentProperty() -> windows_core::Result<DependencyProperty> {
         Self::IControlStatics(|this| unsafe {
             let mut result__ = core::mem::zeroed();
@@ -8423,6 +8437,34 @@ windows_core::imp::define_winrt_interface!(
     0xac2145a3_4a32_5305_a81d_47509515bfce
 );
 impl IContentDialog {
+    pub(crate) fn SetPrimaryButtonStyle(&self, value: &Style) -> windows_core::Result<()> {
+        unsafe {
+            let slot = windows_core::Interface::vtable(self).SetPrimaryButtonStyle;
+            let setter: unsafe extern "system" fn(
+                *mut core::ffi::c_void,
+                *mut core::ffi::c_void,
+            ) -> windows_core::HRESULT = core::mem::transmute(slot);
+            setter(
+                windows_core::Interface::as_raw(self),
+                windows_core::Interface::as_raw(value),
+            )
+            .ok()
+        }
+    }
+    pub(crate) fn SetCloseButtonStyle(&self, value: &Style) -> windows_core::Result<()> {
+        unsafe {
+            let slot = windows_core::Interface::vtable(self).SetCloseButtonStyle;
+            let setter: unsafe extern "system" fn(
+                *mut core::ffi::c_void,
+                *mut core::ffi::c_void,
+            ) -> windows_core::HRESULT = core::mem::transmute(slot);
+            setter(
+                windows_core::Interface::as_raw(self),
+                windows_core::Interface::as_raw(value),
+            )
+            .ok()
+        }
+    }
     pub(crate) fn Closed<F>(&self, handler: F) -> windows_core::Result<windows_core::EventRevoker>
     where
         F: Fn(windows_core::Ref<ContentDialog>, windows_core::Ref<ContentDialogClosedEventArgs>)

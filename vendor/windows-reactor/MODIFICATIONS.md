@@ -12,5 +12,18 @@ Changes made for OmniProg-rs:
 - Added `SymbolIcon.foreground` for colored toolbar icons.
 - Added `ComboBox.is_drop_down_open` so search candidates can be opened
   programmatically.
+- Added `ContentDialog.resource_overrides` so the application can restyle the
+  dialog's own confirm/cancel buttons via theme resource overrides.
+- Added `TextBox.font_size` and `ComboBox.font_size`/`ComboBox.padding` (via
+  `Control.FontSizeProperty`/`Control.PaddingProperty`) so compact rows can shrink
+  control height and text size together without clipping.
+- Added `CheckBox.padding` and `CheckBox.vertical_content_alignment` (via
+  `Control.PaddingProperty`/`Control.VerticalContentAlignmentProperty`) so compact
+  top-bar checkboxes vertically center their label.
+- Application resources now include compact `ComboBoxItemMinHeight` (26) and
+  `ComboBoxItemThemePadding` (10,2,10,2) overrides so dropdown candidate rows are
+  tighter everywhere.
+- `Tooltip::text` wraps at a bounded width (460 DIP) so long hints never clip
+  horizontally at the screen edge.
 - Changed `VirtualSource` equality to use only `key_revision + len`, allowing the
   application to encode full row render state in `key_revision`.

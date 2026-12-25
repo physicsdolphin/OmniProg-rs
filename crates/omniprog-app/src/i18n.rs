@@ -636,6 +636,7 @@ const ENTRIES: &[(&str, &str)] = &[
         "XTW-5 准备原始 SPI 命令缓冲区失败（响应类型 0x{:02X}，{} 字节）",
         "XTW-5 failed to prepare raw SPI command buffer (response type 0x{:02X}, {} bytes)",
     ),
+    ("XTW-5 参数", "XTW-5 Settings"),
     (
         "XTW-5 双 SPI 通道：自动按 0x31 检测标志选择；通道 0 (SPI1) 最高 36 MHz 并支持读写翻倍；通道 1 (SPI2) 固定最高 18 MHz，不支持翻倍",
         "XTW-5 dual SPI channels: selected from 0x31 flags; channel 0 (SPI1) supports up to 36 MHz with boost, channel 1 (SPI2) is limited to 18 MHz",
@@ -1349,6 +1350,10 @@ const ENTRIES: &[(&str, &str)] = &[
         "差分: {} 字节不同 / {} 段",
         "Diff: {} bytes differ / {} runs",
     ),
+    (
+        "左键执行校验；右键打开图案检查",
+        "Left-click to verify; right-click opens Pattern Check",
+    ),
     ("差分写入", "Differential"),
     ("差分模式: {}", "Differential mode: {}"),
     ("已保存", "Saved"),
@@ -1798,8 +1803,8 @@ const ENTRIES: &[(&str, &str)] = &[
     ("是", "Yes"),
     ("暂无日志", "No logs"),
     (
-        "暂无输出：执行计划预览、SFDP、坏块扫描或读写操作后在此显示详情。",
-        "No output yet. Run Preview, SFDP, Bad Blocks, or a read/write operation to see details here.",
+        "暂无输出：执行 SFDP、坏块扫描或读写操作后在此显示详情。",
+        "No output yet. Run SFDP, Bad Blocks, or a read/write operation to see details here.",
     ),
     (
         "最高稳定速率: {}（已自动选择）",
@@ -2205,9 +2210,6 @@ const ENTRIES: &[(&str, &str)] = &[
     ("覆盖", "Overwrite"),
     ("覆盖粘贴到", "Paste overwrite at"),
     ("警告", "Warning"),
-    ("计划: {line}", "Plan: {line}"),
-    ("计划预览", "Plan Preview"),
-    ("计划预览失败", "Plan preview failed"),
     ("设备", "Device"),
     ("设备内容已擦除", "Device erased"),
     (
@@ -2244,6 +2246,10 @@ const ENTRIES: &[(&str, &str)] = &[
     ("请选择芯片", "Select a chip"),
     ("读写范围", "Range"),
     ("读出", "Read"),
+    (
+        "读出 → 写入",
+        "Read → Write",
+    ),
     ("读出→写入", "Read→Write"),
     ("读出缓冲", "Read Buffer"),
     ("读出缓冲 · 只读", "Read Buffer · Read-only"),
@@ -3687,8 +3693,8 @@ const PHRASES: &[(&str, &str)] = &[
         "Realtime differential complete; no differences in any segment, chip not modified; read buffer updated",
     ),
     (
-        "暂无输出：执行计划预览、SFDP、坏块扫描或读写操作后在此显示详情。",
-        "No output yet. Run Preview, SFDP, Bad Blocks, or a read/write operation to see details here.",
+        "暂无输出：执行 SFDP、坏块扫描或读写操作后在此显示详情。",
+        "No output yet. Run SFDP, Bad Blocks, or a read/write operation to see details here.",
     ),
     (
         "自动操作（顺序：ID 校验 → 擦除 → 查空 → 写入 → 校验）",
@@ -4362,7 +4368,6 @@ const PHRASES: &[(&str, &str)] = &[
     ("自动探测完成", "Auto detection complete"),
     ("自动操作完成", "Auto sequence complete"),
     ("芯片检测失败", "Chip detection failed"),
-    ("计划预览失败", "Plan preview failed"),
     ("设备地址掩码", "Device address mask"),
     ("详情回到底部", "Scroll details to bottom"),
     ("请先选择芯片", "Select a chip first"),
@@ -4484,7 +4489,6 @@ const PHRASES: &[(&str, &str)] = &[
     ("芯片型号", "Chip Model"),
     ("芯片检测", "Detect Chip"),
     ("范围无效", "Invalid range"),
-    ("计划预览", "Plan Preview"),
     ("读写范围", "Range"),
     ("读出缓冲", "Read Buffer"),
     ("读取失败", "Read failed"),
