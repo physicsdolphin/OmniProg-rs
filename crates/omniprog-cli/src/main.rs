@@ -4,9 +4,10 @@ use clap::{Parser, Subcommand};
 use omniprog_core::image::ImageLayout;
 use omniprog_core::plan::PlanMode;
 use omniprog_core::{
-    BufferVerifyStatus, ByteRange, ChipDatabase, ChipFamily, ChipSpec, DifferentialMode,
-    DualBuffer, MemoryPattern, OperationOptions, OperationReport, ProgrammerSession, Progress,
-    SpiChannelSetting, SpiSpeed, SpiVcc, WriteMode, crc32,
+    BufferVerifyStatus, ByteRange, CancelToken, ChipDatabase, ChipFamily, ChipSpec,
+    DifferentialMode, DualBuffer, MemoryPattern, OperationOptions, OperationReport,
+    ProgrammerSession, Progress, SocketMode, SpiChannelSetting, SpiSpeed, SpiVcc, WriteMode, crc32,
+    spi_channel_label,
 };
 use omniprog_testkit::MockProgrammer;
 use omniprog_testkit::samples::{i2c_chip, microwire_chip, spi_nand_chip, spi_nor_chip};
@@ -48,7 +49,7 @@ fn parse_num(s: &str) -> std::result::Result<u64, String> {
 #[command(
     name = "omniprog",
     version,
-    about = "OmniProg-rs command line programmer (CH341A, XTW-5 and mock)"
+    about = "OmniProg-rs command line programmer (CH341A, XTW-5, XTW100, Minpro-I, EZP2025, CH347, XTW-3 and mock)"
 )]
 struct Cli {
     /// Use an in-memory chip simulator instead of programmer hardware.
@@ -60,21 +61,28 @@ struct Cli {
     /// Programmer board profile (for example ch341a_3v3 for CH341A).
     #[arg(long, global = true, default_value = "ch341a_3v3")]
     profile: String,
-    /// Programmer backend: winusb (CH341A/Zadig), libusb (CH341A libusb-win32), wch (CH341A WCH driver) or xtw5 (XTW-5 WinUSB).
+    /// Programmer backend: winusb (CH341A/Zadig), libusb (CH341A libusb-win32), wch (CH341A WCH driver), xtw5 (XTW-5 WinUSB), xtw100 (XTW100 libusb-win32), minproi (Minpro-I libusb-win32), ezp2025 (EZP2025 HID), ch347 (CH347 WCH driver) or xtw3 (XTW-3 USB mass-storage mode).
     #[arg(long, global = true, value_enum, default_value = "winusb")]
     driver: DriverArg,
     /// Zero-based USB device index for the selected backend.
     #[arg(long, global = true)]
     device: Option<usize>,
-    /// XTW-5 SPI clock in MHz: 18, 9, 4.5, 2.25 or 1.125.
+    /// XTW-5/XTW100/CH347 SPI clock (for example 60, 36, 18, 9, 4.5, 2.25 or 1.125 MHz, or 562.5/281.25 kHz).
+    /// XTW100 and CH347 accept all eight steps of their own series; XTW-5 offers 18 MHz down to 1.125 MHz, and its two kHz steps need firmware whose 0x3A handler accepts speed codes 6 and 7.
     #[arg(long, global = true)]
     spi_speed: Option<String>,
+    /// EZP2025 vendor programming speed index (0..7) or label (12MHz, 6MHz, 3MHz, 1.5MHz, 750KHz, 375KHz, 185KHz, 95KHz).
+    #[arg(long, global = true)]
+    ezp_speed: Option<String>,
     /// XTW-5 SPI channel: auto, 0 (SPI1), 1 (SPI2), or SPI1/SPI2.
     #[arg(long, global = true)]
     channel: Option<String>,
     /// XTW-5 SPI VCC override via 0x39: auto, 1.8 or 3.3.
     #[arg(long, global = true)]
     vcc: Option<String>,
+    /// XTW-3 socket mode: normal (CH1) or dual (CH1&CH2).
+    #[arg(long, global = true)]
+    xtw3_mode: Option<String>,
     /// Chip selector: database index, exact model name, or mock alias (nor, i2c, microwire, nand).
     #[arg(long, global = true)]
     chip: Option<String>,
@@ -95,6 +103,16 @@ enum DriverArg {
     Wch,
     #[value(name = "xtw5")]
     Xtw5,
+    #[value(name = "xtw100")]
+    Xtw100,
+    #[value(name = "minproi")]
+    MinproI,
+    #[value(name = "ezp2025")]
+    Ezp2025,
+    #[value(name = "ch347")]
+    Ch347,
+    #[value(name = "xtw3")]
+    Xtw3,
 }
 
 impl From<DriverArg> for DriverBackend {
@@ -104,6 +122,11 @@ impl From<DriverArg> for DriverBackend {
             DriverArg::Libusb => DriverBackend::Libusb,
             DriverArg::Wch => DriverBackend::Wch,
             DriverArg::Xtw5 => DriverBackend::Xtw5,
+            DriverArg::Xtw100 => DriverBackend::Xtw100,
+            DriverArg::MinproI => DriverBackend::MinproI,
+            DriverArg::Ezp2025 => DriverBackend::Ezp2025,
+            DriverArg::Ch347 => DriverBackend::Ch347,
+            DriverArg::Xtw3 => DriverBackend::Xtw3,
         }
     }
 }
@@ -112,6 +135,9 @@ impl From<DriverArg> for DriverBackend {
 enum Command {
     /// List connected programmer devices for the selected backend.
     Devices,
+    /// Open the programmer and print its info (for Minpro-I this includes
+    /// hardware/firmware/serial from command 0x0C).
+    Info,
     /// Search the chip database.
     Chips {
         query: Option<String>,
@@ -125,6 +151,11 @@ enum Command {
         #[arg(long, default_value = "nor")]
         kind: String,
     },
+    /// Read the selected chip's raw ID via the programmer read-ID command
+    /// (EZP2025 command 0x01, three bytes; the chip must be selected).
+    ReadId,
+    /// Query per-channel chip presence (XTW-3/XTW-5 command 0x38) and print the state.
+    Sockets,
     /// Read a range into a BIN or Intel HEX file.
     Read {
         #[arg(long)]
@@ -170,6 +201,13 @@ enum Command {
         /// Save a per-block backup here before modifying the chip.
         #[arg(long)]
         backup_dir: Option<PathBuf>,
+        /// Patch a 32-bit serial number into the write buffer before programming
+        /// (decimal or 0x-prefixed; stored 4 bytes little-endian).
+        #[arg(long)]
+        serial_number: Option<String>,
+        /// Byte offset for --serial-number (default 0, matching vendor START=0).
+        #[arg(long, value_parser = parse_num, default_value = "0")]
+        serial_offset: u64,
     },
     /// Production copy the full chip between XTW-5 SPI channels with a
     /// differential RMW write and post-copy verification.
@@ -247,8 +285,9 @@ enum Command {
         #[arg(long, value_parser = parse_num, default_value = "0")]
         offset: u64,
     },
-    /// Train the XTW-5 target SPI clock on a 4 KiB non-FF reference segment
-    /// and select the highest stable rate for the current wiring/adapter.
+    /// Train the target SPI clock / programming speed (XTW-5 / XTW100 / CH347 /
+    /// EZP2025) on a 4 KiB non-FF reference segment and select the highest
+    /// stable rate for the current wiring/adapter.
     SpiTrain,
     /// Compute CRC-32 (IEEE) of a raw file, or read a chip range and hash it.
     Crc32 {
@@ -264,6 +303,33 @@ enum Command {
     Security {
         #[command(subcommand)]
         action: SecurityAction,
+    },
+    /// Read/write EZP2025 fuse and lock bytes (commands 0x03/0x04/0x06; max 43 bytes).
+    Fuse {
+        #[command(subcommand)]
+        action: FuseAction,
+    },
+    /// Read bytes from the XTW-3 onboard (offline-project) storage image.
+    Xtw3OnboardRead {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, value_parser = parse_num)]
+        length: u64,
+    },
+    /// Write an image to the XTW-3 onboard (offline-project) storage.
+    Xtw3OnboardWrite {
+        #[arg(long)]
+        input: PathBuf,
+    },
+    /// Read back and compare the XTW-3 onboard storage image with a file.
+    Xtw3OnboardVerify {
+        #[arg(long)]
+        input: PathBuf,
+    },
+    /// Upload an offline-project configuration blob (max 512 bytes) via XTW-3 command 0x44.
+    Xtw3ConfigUpload {
+        #[arg(long)]
+        input: PathBuf,
     },
 }
 
@@ -292,6 +358,37 @@ enum SecurityAction {
         /// 1-based security register number (matching the App tabs).
         #[arg(long, default_value_t = 1)]
         register: usize,
+    },
+}
+
+#[derive(Subcommand, Clone)]
+enum FuseAction {
+    /// Read fuse bytes (command 0x03); length 1 also reads a lock byte.
+    Read {
+        #[arg(long, default_value_t = 1)]
+        length: u8,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Write fuse bytes (command 0x04).
+    Write {
+        #[arg(long, conflicts_with = "input")]
+        data: Option<String>,
+        #[arg(long, conflicts_with = "data")]
+        input: Option<PathBuf>,
+    },
+    /// Read one lock byte (command 0x03 with length 1).
+    LockRead {
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Write lock bytes (command 0x06).
+    #[command(alias = "lock")]
+    LockWrite {
+        #[arg(long, conflicts_with = "input")]
+        data: Option<String>,
+        #[arg(long, conflicts_with = "data")]
+        input: Option<PathBuf>,
     },
 }
 
@@ -390,16 +487,50 @@ fn parse_pattern(raw: &str) -> Result<MemoryPattern> {
     }
 }
 
+/// Parse an XTW-5 / XTW100 / CH347 SPI clock. A bare number is MHz; `mhz`/`m`,
+/// `khz`/`k` and `hz` suffixes are accepted case-insensitively, so `1.125`,
+/// `1.125mhz`, `562.5k`, `281.25 kHz`, `60` and `468.75` all resolve. The
+/// value must equal one of the XTW100 or CH347 clock steps exactly (XTW-5
+/// offers the subset in [`SpiSpeed::ALL`]).
 fn parse_spi_speed(raw: &str) -> Result<SpiSpeed> {
-    let normalized = raw.trim().to_ascii_lowercase().replace("mhz", "");
-    match normalized.trim() {
-        "18" => Ok(SpiSpeed::Mhz18),
-        "9" => Ok(SpiSpeed::Mhz9),
-        "4.5" => Ok(SpiSpeed::Mhz4_5),
-        "2.25" => Ok(SpiSpeed::Mhz2_25),
-        "1.125" => Ok(SpiSpeed::Mhz1_125),
-        _ => bail!("invalid --spi-speed '{raw}' (use 18, 9, 4.5, 2.25 or 1.125)"),
-    }
+    let text = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let (number, unit) = if let Some(rest) = text.strip_suffix("mhz").or(text.strip_suffix('m')) {
+        (rest, Some(1_000_000.0))
+    } else if let Some(rest) = text.strip_suffix("khz").or(text.strip_suffix('k')) {
+        (rest, Some(1_000.0))
+    } else if let Some(rest) = text.strip_suffix("hz") {
+        (rest, Some(1.0))
+    } else {
+        (text.as_str(), None)
+    };
+    let value = number.parse::<f64>().ok().filter(|value| value.is_finite());
+    // Bare numbers are MHz, falling back to kHz so `562.5`, `281.25` and
+    // `468.75` name the slow steps directly.
+    let units: &[f64] = match unit {
+        Some(unit) => &[unit],
+        None => &[1_000_000.0, 1_000.0],
+    };
+    let speed = value.and_then(|value| {
+        units.iter().find_map(|unit| {
+            let hz = value * unit;
+            SpiSpeed::XTW100_STEPS
+                .into_iter()
+                .chain(SpiSpeed::CH347_STEPS)
+                .find(|speed| f64::from(speed.hz()) == hz)
+        })
+    });
+    speed.ok_or_else(|| {
+        anyhow!(
+            "invalid --spi-speed '{raw}' (XTW100: 36, 18, 9, 4.5, 2.25, 1.125 MHz, \
+             562.5 or 281.25 kHz; CH347: 60, 30, 15, 7.5, 3.75, 1.875 MHz, 937.5 or 468.75 kHz; \
+             XTW-5: 18 MHz down to 281.25 kHz, e.g. 562.5k)"
+        )
+    })
 }
 
 fn parse_channel(raw: &str) -> Result<SpiChannelSetting> {
@@ -484,13 +615,131 @@ fn apply_cli_spi_speed(cli: &Cli, session: &mut ProgrammerSession) -> Result<()>
     };
     let speed = parse_spi_speed(raw)?;
     if !session.supports_spi_speed() {
-        bail!("--spi-speed is only supported by the XTW-5 backend");
+        bail!("--spi-speed is only supported by the XTW-5, XTW100 and CH347 backends");
+    }
+    let label = match session.info().id.as_str() {
+        "xtw100" => "XTW100",
+        "minproi" => "Minpro-I",
+        "ch347" => "CH347",
+        _ => "XTW-5",
+    };
+    if !session.programmer_mut().spi_speed_steps().contains(&speed) {
+        if label == "XTW100" {
+            bail!(
+                "--spi-speed {}: XTW100 takes 36, 18, 9, 4.5, 2.25, 1.125 MHz or 562.5/281.25 kHz",
+                speed.label()
+            );
+        }
+        if label == "CH347" {
+            bail!(
+                "--spi-speed {}: CH347 takes 60, 30, 15, 7.5, 3.75, 1.875 MHz or 937.5/468.75 kHz",
+                speed.label()
+            );
+        }
+        bail!(
+            "--spi-speed {}: the connected XTW-5 firmware does not take 0x3A speed codes 6/7 \
+             (stock and .8B-.8N builds accept 1..5 only; .8L accepts 1..7); \
+             use 18, 9, 4.5, 2.25 or 1.125 MHz, or flash the .8L build for 562.5/281.25 kHz",
+            speed.label()
+        );
     }
     session
         .set_spi_speed(speed)
-        .with_context(|| format!("set XTW-5 SPI speed {}", speed.label()))?;
-    println!("XTW-5 SPI speed set to {}", speed.label());
+        .with_context(|| format!("set SPI speed {}", speed.label()))?;
+    println!("{} SPI speed set to {}", label, speed.label());
     Ok(())
+}
+
+fn parse_xtw3_mode(raw: &str) -> Result<SocketMode> {
+    let normalized = raw.trim().to_ascii_lowercase().replace(['_', '-', ' '], "");
+    match normalized.as_str() {
+        "normal" | "ch1" | "0" | "普通" | "普通模式" => Ok(SocketMode::Normal),
+        "dual" | "both" | "ch1ch2" | "2" | "一拖二" | "一拖二模式" => Ok(SocketMode::Dual),
+        _ => bail!("invalid --xtw3-mode '{raw}' (use normal or dual; 普通模式/一拖二模式)"),
+    }
+}
+
+fn apply_cli_xtw3_mode(cli: &Cli, session: &mut ProgrammerSession) -> Result<()> {
+    let Some(raw) = cli.xtw3_mode.as_deref() else {
+        return Ok(());
+    };
+    let mode = parse_xtw3_mode(raw)?;
+    if !session.supports_socket_mode() {
+        bail!("--xtw3-mode is only supported by the XTW-3 backend");
+    }
+    session
+        .set_socket_mode(mode)
+        .with_context(|| format!("set XTW-3 socket mode {}", mode.label()))?;
+    println!("XTW-3 socket mode set to {}", mode.label());
+    Ok(())
+}
+
+fn parse_speed_index(raw: &str) -> Result<u8> {
+    let normalized = raw.trim().to_ascii_lowercase().replace([' ', '_', '-'], "");
+    const LABELS: [&str; 8] = [
+        "12mhz", "6mhz", "3mhz", "1.5mhz", "750khz", "375khz", "185khz", "95khz",
+    ];
+    if let Some(index) = LABELS.iter().position(|label| *label == normalized) {
+        return Ok(index as u8);
+    }
+    if let Ok(index) = normalized.parse::<u8>()
+        && index < 8
+    {
+        return Ok(index);
+    }
+    bail!(
+        "invalid --ezp-speed '{raw}' (use index 0..7 or one of 12MHz, 6MHz, 3MHz, 1.5MHz, 750KHz, 375KHz, 185KHz, 95KHz)"
+    )
+}
+
+fn apply_cli_speed_index(cli: &Cli, session: &mut ProgrammerSession) -> Result<()> {
+    let Some(raw) = cli.ezp_speed.as_deref() else {
+        return Ok(());
+    };
+    if !session.supports_speed_index() {
+        bail!("--ezp-speed is only supported by the EZP2025 backend");
+    }
+    let index = parse_speed_index(raw)?;
+    let label = session
+        .speed_index_labels()
+        .get(index as usize)
+        .copied()
+        .unwrap_or("?");
+    session
+        .set_speed_index(index)
+        .with_context(|| format!("set EZP2025 programming speed '{raw}'"))?;
+    println!("EZP2025 programming speed set to {label} (index {index})");
+    Ok(())
+}
+
+fn parse_hex_bytes(raw: &str) -> Result<Vec<u8>> {
+    let cleaned: String = raw
+        .trim()
+        .replace("0x", "")
+        .replace("0X", "")
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && *ch != ',' && *ch != '_')
+        .collect();
+    if cleaned.is_empty() || !cleaned.len().is_multiple_of(2) {
+        bail!("hex byte data must contain an even number of hex digits");
+    }
+    if !cleaned.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        bail!("hex byte data contains non-hex characters");
+    }
+    let mut out = Vec::with_capacity(cleaned.len() / 2);
+    for chunk in cleaned.as_bytes().chunks(2) {
+        let text = std::str::from_utf8(chunk).map_err(|_| anyhow!("hex byte data is not ASCII"))?;
+        out.push(u8::from_str_radix(text, 16).map_err(|_| anyhow!("invalid hex byte '{text}'"))?);
+    }
+    Ok(out)
+}
+
+fn resolve_fuse_data(data: Option<String>, input: Option<PathBuf>) -> Result<Vec<u8>> {
+    match (data, input) {
+        (Some(text), None) => parse_hex_bytes(&text),
+        (None, Some(path)) => fs::read(&path).with_context(|| format!("read {}", path.display())),
+        _ => bail!("specify exactly one of --data <HEX> or --input <FILE>"),
+    }
 }
 
 fn open_session(cli: &Cli, chip: &ChipSpec) -> Result<ProgrammerSession> {
@@ -508,6 +757,8 @@ fn open_session(cli: &Cli, chip: &ChipSpec) -> Result<ProgrammerSession> {
     apply_cli_channel(cli, &mut session)?;
     apply_cli_vcc(cli, &mut session, Some(chip))?;
     apply_cli_spi_speed(cli, &mut session)?;
+    apply_cli_speed_index(cli, &mut session)?;
+    apply_cli_xtw3_mode(cli, &mut session)?;
     Ok(session)
 }
 
@@ -690,6 +941,21 @@ fn progress_printer() -> impl FnMut(Progress) {
     }
 }
 
+fn require_xtw3_cli(cli: &Cli) -> Result<()> {
+    if cli.mock {
+        bail!("this command requires a real XTW-3 programmer");
+    }
+    if !matches!(cli.driver, DriverArg::Xtw3) {
+        bail!("this command requires --driver xtw3");
+    }
+    Ok(())
+}
+
+fn open_xtw3_device(cli: &Cli) -> Result<omniprog_transport::xtw3::Xtw3Programmer> {
+    require_xtw3_cli(cli)?;
+    Ok(omniprog_transport::xtw3::open_device(cli.device)?)
+}
+
 fn run(cli: &Cli) -> Result<()> {
     let db = load_db(cli)?;
     match cli.command.clone() {
@@ -704,6 +970,20 @@ fn run(cli: &Cli) -> Result<()> {
             }
             Ok(())
         }
+        Command::Info => {
+            if cli.mock {
+                bail!("info requires a real programmer");
+            }
+            let session = ProgrammerSession::new(omniprog_transport::open_with(
+                cli.driver.into(),
+                cli.device,
+                &cli.profile,
+            )?);
+            let info = session.info();
+            println!("{} — {}", info.name, info.detail);
+            println!("id={}", info.id);
+            Ok(())
+        }
         Command::Chips {
             query,
             family,
@@ -716,6 +996,10 @@ fn run(cli: &Cli) -> Result<()> {
                     "i2c" | "24xx" => Ok(ChipFamily::I2cEeprom),
                     "mw" | "microwire" | "93xx" => Ok(ChipFamily::Microwire),
                     "nand" | "spi_nand" => Ok(ChipFamily::SpiNand),
+                    "spieeprom25" | "25eeprom" | "25xx" => Ok(ChipFamily::SpiEeprom25),
+                    "spieeprom95" | "95eeprom" | "95xx" => Ok(ChipFamily::SpiEeprom95),
+                    "dataflash45" | "dataflash" | "45xx" => Ok(ChipFamily::DataFlash45),
+                    "swd" | "swd_arm" | "swdarm" | "arm" => Ok(ChipFamily::SwdArm),
                     other => Err(anyhow!("unknown family '{other}'")),
                 })
                 .transpose()?;
@@ -759,6 +1043,8 @@ fn run(cli: &Cli) -> Result<()> {
             apply_cli_channel(cli, &mut session)?;
             apply_cli_vcc(cli, &mut session, None)?;
             apply_cli_spi_speed(cli, &mut session)?;
+            apply_cli_speed_index(cli, &mut session)?;
+            apply_cli_xtw3_mode(cli, &mut session)?;
             let result = match kind.to_ascii_lowercase().as_str() {
                 "nand" | "spi-nand" => session.detect_nand(&db)?,
                 _ => session.detect_nor(&db)?,
@@ -790,6 +1076,94 @@ fn run(cli: &Cli) -> Result<()> {
                 println!("note: {note}");
             }
             Ok(())
+        }
+        Command::ReadId => {
+            let chip = select_chip(cli, &db)?;
+            let mut session = open_session(cli, &chip)?;
+            let bytes = session
+                .read_chip_id(&chip)
+                .with_context(|| format!("read ID of {}", chip.name))?;
+            println!(
+                "chip ID: {} ({} bytes)",
+                bytes
+                    .iter()
+                    .map(|b| format!("{b:02X}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                bytes.len()
+            );
+            if bytes.len() >= 3 {
+                println!("ID = 0x{:02X}{:02X}{:02X}", bytes[0], bytes[1], bytes[2]);
+            }
+            Ok(())
+        }
+        Command::Sockets => {
+            if cli.mock {
+                bail!("sockets requires a real programmer (XTW-3 or XTW-5)");
+            }
+            let chip = match cli.chip.as_deref() {
+                Some(_) => Some(select_chip(cli, &db)?),
+                None => None,
+            };
+            let mut session = ProgrammerSession::new(omniprog_transport::open_with(
+                cli.driver.into(),
+                cli.device,
+                &cli.profile,
+            )?);
+            let info = session.info();
+            println!("{} — {}", info.name, info.detail);
+            if session.supports_socket_mode() {
+                apply_cli_xtw3_mode(cli, &mut session)?;
+                let state = session.refresh_socket_status(chip.as_ref())?;
+                if state.presence_known {
+                    println!(
+                        "mode={} ch1={} ch2={}",
+                        state.mode.label(),
+                        if state.available[0] {
+                            "present"
+                        } else {
+                            "absent"
+                        },
+                        if state.available[1] {
+                            "present"
+                        } else {
+                            "absent"
+                        }
+                    );
+                } else {
+                    println!(
+                        "mode={} ch1=unknown ch2=unknown (0x38 returned an empty status; no chip or unsupported firmware)",
+                        state.mode.label()
+                    );
+                }
+                return Ok(());
+            }
+            if session.supports_spi_channel_selection() {
+                let state = session.refresh_spi_channel_presence(chip.as_ref())?;
+                if let Some(state) = state {
+                    println!(
+                        "setting={} active={} ch1={} ch2={}",
+                        state.setting.label(),
+                        spi_channel_label(state.active),
+                        if state.available[0] {
+                            "present"
+                        } else {
+                            "absent"
+                        },
+                        if state.available[1] {
+                            "present"
+                        } else {
+                            "absent"
+                        }
+                    );
+                } else {
+                    println!(
+                        "ch1=unknown ch2=unknown (0x38 returned a generic ACK; no chip, channels disagree, or unsupported firmware)"
+                    );
+                }
+                return Ok(());
+            }
+            bail!("socket/channel status query is only supported by the XTW-3 and XTW-5 backends");
         }
         Command::Read {
             out,
@@ -831,12 +1205,38 @@ fn run(cli: &Cli) -> Result<()> {
             differential,
             skip_blank,
             backup_dir,
+            serial_number,
+            serial_offset,
         } => {
             let chip = select_chip(cli, &db)?;
             let layout = ImageLayout::for_chip(&chip)?;
             let mut buffers = DualBuffer::new(layout)?;
-            let segments = buffers.write_buffer_mut().load_file(&input, offset)?;
-            if segments.is_empty() {
+            let mut segments = buffers.write_buffer_mut().load_file(&input, offset)?;
+            if let Some(raw) = serial_number {
+                let value = parse_num(&raw).map_err(|err| anyhow!(err))?;
+                let value = u32::try_from(value)
+                    .map_err(|_| anyhow!("--serial-number {raw} exceeds 32 bits"))?;
+                let end = serial_offset
+                    .checked_add(4)
+                    .ok_or_else(|| anyhow!("--serial-offset overflow"))?;
+                if end > chip.size_bytes {
+                    bail!(
+                        "--serial-number range 0x{:X}..0x{:X} exceeds chip size 0x{:X}",
+                        serial_offset,
+                        end,
+                        chip.size_bytes
+                    );
+                }
+                buffers
+                    .write_buffer_mut()
+                    .write_range(serial_offset, &value.to_le_bytes())?;
+                segments.push(ByteRange::new(serial_offset, 4));
+                segments = ByteRange::merge(segments);
+                println!(
+                    "serial number {value} (0x{value:08X}) patched at 0x{serial_offset:X} (4 bytes little-endian)"
+                );
+            }
+            if segments.is_empty() || segments.iter().all(|segment| segment.len == 0) {
                 bail!("input file contains no data");
             }
             let differential = !full || differential;
@@ -1061,11 +1461,42 @@ fn run(cli: &Cli) -> Result<()> {
         Command::SpiTrain => {
             let chip = select_chip(cli, &db)?;
             let mut session = open_session(cli, &chip)?;
-            if !session.supports_spi_training() {
-                bail!("spi-train is only supported by the XTW-5 backend");
+            let supports_speed = session.supports_spi_training();
+            let supports_index = session.supports_spi_speed_index_training();
+            if !supports_speed && !supports_index {
+                bail!("spi-train is supported by the XTW-5, XTW100, CH347 and EZP2025 backends");
             }
             let mut progress = progress_printer();
             let mut log = |line: String| println!("{line}");
+            if supports_index {
+                let result = session.train_spi_speed_index(&chip, &mut log, &mut progress)?;
+                println!(
+                    "training reference: 0x{:X}..0x{:X} ({} bytes), CRC32=0x{:08X}",
+                    result.reference_offset,
+                    result.reference_offset + result.reference_len,
+                    result.reference_len,
+                    result.reference_crc32
+                );
+                for attempt in &result.attempts {
+                    println!(
+                        "  {}: {} ({}/{} reads{})",
+                        attempt.label,
+                        if attempt.passed { "PASS" } else { "FAIL" },
+                        attempt.matched_reads,
+                        attempt.total_reads,
+                        attempt
+                            .error
+                            .as_deref()
+                            .map(|err| format!(", {err}"))
+                            .unwrap_or_default()
+                    );
+                }
+                println!(
+                    "selected EZP2025 programming speed: {} (index {})",
+                    result.best_label, result.best_index
+                );
+                return Ok(());
+            }
             let result = session.train_spi_speed(&chip, &mut log, &mut progress)?;
             println!(
                 "training reference: 0x{:X}..0x{:X} ({} bytes), CRC32=0x{:08X}",
@@ -1134,6 +1565,122 @@ fn run(cli: &Cli) -> Result<()> {
                 range.len
             );
             Ok(())
+        }
+        Command::Xtw3OnboardRead { out, length } => {
+            let len = u32::try_from(length)
+                .map_err(|_| anyhow!("onboard read length exceeds 32-bit range"))?;
+            if len > omniprog_transport::xtw3::OFFLINE_MAX_BYTES {
+                bail!(
+                    "onboard read length 0x{len:X} exceeds {} MiB limit",
+                    omniprog_transport::xtw3::OFFLINE_MAX_BYTES / (1024 * 1024)
+                );
+            }
+            let mut device = open_xtw3_device(cli)?;
+            let cancel = CancelToken::new();
+            let mut progress = progress_printer();
+            let data = device.read_offline_image(len, &cancel, &mut progress)?;
+            fs::write(&out, &data).with_context(|| format!("write {}", out.display()))?;
+            let crc = crc32(&data);
+            println!(
+                "XTW-3 onboard read 0x{len:X} bytes, CRC32=0x{crc:08X} -> {}",
+                out.display()
+            );
+            Ok(())
+        }
+        Command::Xtw3OnboardWrite { input } => {
+            let data = fs::read(&input).with_context(|| format!("read {}", input.display()))?;
+            let mut device = open_xtw3_device(cli)?;
+            let cancel = CancelToken::new();
+            let mut progress = progress_printer();
+            device.write_offline_image(&data, &cancel, &mut progress)?;
+            println!(
+                "XTW-3 onboard wrote {} bytes from {}",
+                data.len(),
+                input.display()
+            );
+            Ok(())
+        }
+        Command::Xtw3OnboardVerify { input } => {
+            let data = fs::read(&input).with_context(|| format!("read {}", input.display()))?;
+            let mut device = open_xtw3_device(cli)?;
+            let cancel = CancelToken::new();
+            let mut progress = progress_printer();
+            device.verify_offline_image(&data, &cancel, &mut progress)?;
+            println!(
+                "XTW-3 onboard verify passed: {} bytes match {}",
+                data.len(),
+                input.display()
+            );
+            Ok(())
+        }
+        Command::Xtw3ConfigUpload { input } => {
+            let data = fs::read(&input).with_context(|| format!("read {}", input.display()))?;
+            if data.len() > omniprog_transport::xtw3::OFFLINE_CONFIG_MAX_BYTES {
+                bail!(
+                    "configuration blob is {} bytes; XTW-3 command 0x44 accepts at most {} bytes",
+                    data.len(),
+                    omniprog_transport::xtw3::OFFLINE_CONFIG_MAX_BYTES
+                );
+            }
+            let mut device = open_xtw3_device(cli)?;
+            device.upload_offline_config(&data)?;
+            println!(
+                "XTW-3 offline project configuration uploaded ({} bytes)",
+                data.len()
+            );
+            Ok(())
+        }
+        Command::Fuse { action } => {
+            let chip = select_chip(cli, &db)?;
+            let mut session = open_session(cli, &chip)?;
+            if !session.supports_fuse_lock() {
+                bail!("fuse operations are only supported by the EZP2025 backend");
+            }
+            let read_report = |session: &mut ProgrammerSession,
+                               len: u8,
+                               out: Option<PathBuf>,
+                               label: &str|
+             -> Result<()> {
+                let data = session
+                    .read_fuse_bytes(&chip, len)
+                    .with_context(|| format!("read {label} bytes of {}", chip.name))?;
+                if let Some(path) = out {
+                    fs::write(&path, &data).with_context(|| format!("write {}", path.display()))?;
+                }
+                println!(
+                    "{label}: {} bytes, CRC32=0x{:08X}",
+                    data.len(),
+                    crc32(&data)
+                );
+                println!(
+                    "data: {}",
+                    data.iter()
+                        .map(|b| format!("{b:02X}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
+                Ok(())
+            };
+            match action {
+                FuseAction::Read { length, out } => read_report(&mut session, length, out, "fuse"),
+                FuseAction::LockRead { out } => read_report(&mut session, 1, out, "lock"),
+                FuseAction::Write { data, input } => {
+                    let bytes = resolve_fuse_data(data, input)?;
+                    session
+                        .write_fuse_bytes(&chip, &bytes)
+                        .with_context(|| format!("write fuse bytes of {}", chip.name))?;
+                    println!("fuse bytes written: {} byte(s)", bytes.len());
+                    Ok(())
+                }
+                FuseAction::LockWrite { data, input } => {
+                    let bytes = resolve_fuse_data(data, input)?;
+                    session
+                        .write_lock_bytes(&chip, &bytes)
+                        .with_context(|| format!("write lock bytes of {}", chip.name))?;
+                    println!("lock bytes written: {} byte(s)", bytes.len());
+                    Ok(())
+                }
+            }
         }
         Command::Security { action } => {
             let chip = select_chip(cli, &db)?;
@@ -1213,5 +1760,91 @@ fn main() {
     if let Err(err) = run(&cli) {
         eprintln!("error: {err:#}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spi_speed_accepts_every_step_and_unit_spelling() {
+        for speed in SpiSpeed::XTW100_STEPS
+            .into_iter()
+            .chain(SpiSpeed::CH347_STEPS)
+        {
+            let label = speed.label();
+            assert_eq!(parse_spi_speed(label).unwrap(), speed, "{label}");
+            // Label without the space, e.g. "1.125MHz" / "562.5kHz".
+            assert_eq!(parse_spi_speed(&label.replace(' ', "")).unwrap(), speed);
+        }
+        for (raw, expected) in [
+            ("36", SpiSpeed::Mhz36),
+            ("36 mhz", SpiSpeed::Mhz36),
+            ("36M", SpiSpeed::Mhz36),
+            ("18", SpiSpeed::Mhz18),
+            ("18 mhz", SpiSpeed::Mhz18),
+            ("18M", SpiSpeed::Mhz18),
+            ("1.125", SpiSpeed::Mhz1_125),
+            ("562.5", SpiSpeed::Khz562_5),
+            ("562.5k", SpiSpeed::Khz562_5),
+            ("562.5KHZ", SpiSpeed::Khz562_5),
+            (" 562.5 kHz ", SpiSpeed::Khz562_5),
+            ("0.5625 MHz", SpiSpeed::Khz562_5),
+            ("562500 hz", SpiSpeed::Khz562_5),
+            ("281.25", SpiSpeed::Khz281_25),
+            ("281.25k", SpiSpeed::Khz281_25),
+            ("281.25kHz", SpiSpeed::Khz281_25),
+            ("0.28125Mhz", SpiSpeed::Khz281_25),
+            ("281250Hz", SpiSpeed::Khz281_25),
+            ("60", SpiSpeed::Mhz60),
+            ("60 mhz", SpiSpeed::Mhz60),
+            ("30M", SpiSpeed::Mhz30),
+            ("15", SpiSpeed::Mhz15),
+            ("7.5", SpiSpeed::Mhz7_5),
+            ("3.75M", SpiSpeed::Mhz3_75),
+            ("1.875", SpiSpeed::Mhz1_875),
+            ("937.5", SpiSpeed::Khz937_5),
+            ("937.5k", SpiSpeed::Khz937_5),
+            ("468.75", SpiSpeed::Khz468_75),
+            ("468.75kHz", SpiSpeed::Khz468_75),
+        ] {
+            assert_eq!(parse_spi_speed(raw).unwrap(), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn xtw3_mode_names_parse() {
+        assert_eq!(parse_xtw3_mode("normal").unwrap(), SocketMode::Normal);
+        assert_eq!(parse_xtw3_mode("普通模式").unwrap(), SocketMode::Normal);
+        assert_eq!(parse_xtw3_mode("dual").unwrap(), SocketMode::Dual);
+        assert_eq!(parse_xtw3_mode("一拖二模式").unwrap(), SocketMode::Dual);
+        assert!(parse_xtw3_mode("sop16").is_err());
+        assert!(parse_xtw3_mode("fast").is_err());
+    }
+
+    #[test]
+    fn ezp_speed_and_fuse_hex_inputs_parse() {
+        assert_eq!(parse_speed_index("12MHz").unwrap(), 0);
+        assert_eq!(parse_speed_index(" 375khz ").unwrap(), 5);
+        assert_eq!(parse_speed_index("95KHz").unwrap(), 7);
+        assert_eq!(parse_speed_index("3").unwrap(), 3);
+        assert!(parse_speed_index("8").is_err());
+        assert!(parse_speed_index("24MHz").is_err());
+        assert_eq!(
+            parse_hex_bytes("0x01 0A, ff_10").unwrap(),
+            vec![0x01, 0x0A, 0xFF, 0x10]
+        );
+        assert!(parse_hex_bytes("123").is_err());
+        assert!(parse_hex_bytes("zz").is_err());
+    }
+
+    #[test]
+    fn spi_speed_rejects_unknown_values() {
+        for raw in [
+            "", "12", "0", "562", "281", "140.625", "562.5m", "1_125", "abc", "18 kHz",
+        ] {
+            assert!(parse_spi_speed(raw).is_err(), "{raw:?}");
+        }
     }
 }
