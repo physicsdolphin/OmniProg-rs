@@ -9,23 +9,29 @@
 mod clipboard;
 mod i18n;
 mod service;
+mod windows_shell;
 
 use i18n::Language;
+use omniprog_core::image::{ImageFile, read_image_file};
 use omniprog_core::model::ChipFamily;
 use omniprog_core::range::ByteRange;
 use omniprog_core::security::SecurityRegisterSpec;
-use omniprog_core::{MemoryPattern, SpiChannelSetting, SpiSpeed, SpiVcc, crc32, fmt_size};
-use omniprog_transport::{CH341A_PROFILES, DriverBackend, XTW5_PROFILES};
+use omniprog_core::{
+    FillPattern, MemoryPattern, PAUSE_ACK_TIMEOUT, SocketMode, SocketState, SpiChannelSetting,
+    SpiSpeed, SpiVcc, Voltage, crc32, fill_pattern_bytes, fmt_size,
+};
+use omniprog_transport::{DriverBackend, profiles_for_backend};
 use service::{
-    BufferRegion, BufferSideSnapshot, BufferSnapshot, BufferSource, ChipRow, Command,
-    ConfirmAction, Event, EventSink, ServiceHandle,
+    AutoProbeDevice, BufferRegion, BufferSideSnapshot, BufferSnapshot, BufferSource, ChipRow,
+    Command, ConfirmAction, Event, EventSink, FuseKind, PROGRAMMER_TAB_COUNT, ServiceHandle,
+    WriteNotice, backend_transport_index,
 };
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows_pickers::{OpenFilePicker, SaveFilePicker};
 use windows_reactor::*;
 use windows_sys::Win32::Foundation::{HWND, POINT};
@@ -42,6 +48,40 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const APP_ICON_RESOURCE_ID: u32 = 1;
 /// Small RGBA PNG used for the in-window title-bar logo.
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/omniprog-256.png");
+/// Reference photo from the NeoProgrammer adapter folder and the clean-room
+/// schematic shown together in the CH341A 1.8 V adapter warning dialog.
+const CH341A_1V8_ADAPTER_ORIGINAL: &[u8] =
+    include_bytes!("../../../assets/ch341a-1v8-adapter-original.jpg");
+const CH341A_1V8_ADAPTER_PNG: &[u8] = include_bytes!("../../../assets/ch341a-1v8-adapter.png");
+const EZP_SPEED_LABELS: [&str; 8] = [
+    "12MHz", "6MHz", "3MHz", "1.5MHz", "750KHz", "375Khz", "185KHz", "95KHz",
+];
+
+fn ezp_speed_selector_index(spi_auto_train: bool, speed_index: usize) -> usize {
+    if spi_auto_train {
+        0
+    } else {
+        speed_index.min(EZP_SPEED_LABELS.len() - 1) + 1
+    }
+}
+
+fn ezp_speed_index_from_selector(ui_index: usize) -> Option<usize> {
+    if ui_index == 0 {
+        None
+    } else {
+        Some((ui_index - 1).min(EZP_SPEED_LABELS.len() - 1))
+    }
+}
+/// EZP2025 batch burn-on-insert polling cadence (vendor Timer1 polls presence).
+const BATCH_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Poll cadence while waiting for the worker to acknowledge a pause request.
+const PAUSE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Give the worker's chip-selection/buffer events time to reach the UI before
+/// starting the auto sequence after a batch insertion.
+const BATCH_AUTO_START_DELAY: Duration = Duration::from_millis(200);
+const LOAD_FILE_EXTENSIONS: [&str; 12] = [
+    "bin", "rom", "img", "hex", "ihex", "eep", "cap", "srec", "s19", "s28", "s37", "mot",
+];
 const HEX_ROW_BYTES: usize = 16;
 const HEX_WINDOW_ROWS: usize = 512; // rows kept realized at once around the viewport
 const HEX_PREFETCH_ROWS: usize = 128;
@@ -65,8 +105,107 @@ const TOP_BAR_CONTROL_SPACING: f64 = 4.0;
 const TOP_BAR_GROUP_SPACING: f64 = 6.0;
 /// Unified font size for top-bar labels, dropdown values and buttons.
 const TOP_BAR_FONT_SIZE: f64 = 14.0;
+/// Fixed-width programmer tab strip in the left part of top-bar band 1.
+const PROGRAMMER_TAB_WIDTH: f64 = 27.0;
+const PROGRAMMER_TAB_SPACING: f64 = 3.0;
+// 4 x 27 + 3 x 3 DIP boxes plus 5 DIP slack for 150% layout rounding.
+const PROGRAMMER_TAB_STRIP_WIDTH: f64 = 122.0;
+/// Font family for the compact range inputs so their Latin digits match the
+/// surrounding Chinese labels instead of TextBox's default Segoe UI metrics.
+const RANGE_INPUT_FONT: &str = "Microsoft YaHei UI";
+/// Chip candidate popup rows: 23-DIP rows with 13.5-DIP text, tighter than the
+/// stock ComboBox item density the other sidebar ComboBoxes keep.
+const CHIP_ROW_HEIGHT: f64 = 23.0;
+const CHIP_ROW_FONT_SIZE: f64 = 13.5;
+/// Height cap of the candidate list (7 rows). The popup is a windowed flyout
+/// (not clipped to the window) placed below the button, so WinUI only falls
+/// back to opening above when the monitor work area below the button is
+/// smaller than the popup. Even with the minimum window height and the taller
+/// XTW-5 top bar the candidate field sits ~390 DIP below the window top, and
+/// the window cannot be dragged past the work area bottom, leaving > 190 DIP
+/// below it: the cap keeps the popup (plus presenter chrome) under that, so
+/// the below placement always fits and the query box is never covered.
+const CHIP_VISIBLE_ROWS: usize = 7;
+const CHIP_LIST_MAX_HEIGHT: f64 = CHIP_ROW_HEIGHT * CHIP_VISIBLE_ROWS as f64;
+/// Candidate rows realized at once around the viewport. The popup keeps the
+/// full scroll extent with spacer panels so all database matches appear in the
+/// scrollbar without creating thousands of WinUI row controls.
+const CHIP_LIST_WINDOW_ROWS: usize = 32;
+const CHIP_LIST_WINDOW_PREFETCH: usize = 6;
+/// WinUI's FlyoutPresenter caps the popup at 456 DIP and adds 16 DIP of
+/// content padding plus a 1 DIP border per side. The flyout content cancels
+/// that padding with a negative margin, so the rendered list width must stay
+/// below 452 DIP; the popup is `list_width + 2` DIP. Shorter lists shrink to
+/// their longest row, and this cap avoids the presenter's horizontal scrollbar
+/// (which would otherwise overlap/clip the last row of a short list).
+const CHIP_LIST_MAX_WIDTH: f64 = 452.0;
+/// Defensive floor for empty/tiny candidate lists; normal chip summaries are
+/// wider than this.
+const CHIP_LIST_MIN_WIDTH: f64 = 140.0;
+const CHIP_ROW_RIGHT_PADDING: f64 = 10.0;
+/// Covers rounded glyph overhang and the Button border so the longest row
+/// does not trigger an ellipsis when the list is sized to its text.
+const CHIP_LIST_TEXT_SLACK: f64 = 2.0;
+/// Segoe UI advances in DIP for ASCII U+0020..U+007E at the 13.5-DIP row font,
+/// measured with the same DirectWrite-compatible metrics the row TextBlock
+/// uses. Used to size the candidate popup to its longest visible row.
+const CHIP_ROW_ASCII_WIDTHS: [f64; 95] = [
+    3.70, 3.84, 5.29, 7.98, 7.28, 11.05, 10.80, 3.10, 4.07, 4.07, 5.63, 9.24, 2.93, 5.40, 2.93,
+    5.26, 7.28, 7.28, 7.28, 7.28, 7.28, 7.28, 7.28, 7.28, 7.28, 7.28, 2.93, 2.93, 9.24, 9.24, 9.24,
+    6.05, 12.89, 8.71, 7.74, 8.36, 9.47, 6.83, 6.59, 9.26, 9.58, 3.59, 4.82, 7.83, 6.35, 12.12,
+    10.10, 10.18, 7.56, 10.18, 8.07, 7.17, 7.07, 9.27, 8.38, 12.61, 7.96, 7.46, 7.70, 4.07, 5.12,
+    4.07, 9.24, 5.60, 3.62, 6.87, 7.94, 6.24, 7.95, 7.06, 4.23, 7.95, 7.64, 3.27, 3.27, 6.71, 3.27,
+    11.63, 7.64, 7.91, 7.94, 7.95, 4.69, 5.73, 4.57, 7.64, 6.47, 9.76, 6.20, 6.53, 6.10, 4.07,
+    3.23, 4.07, 9.24,
+];
+
+fn chip_row_text_width(text: &str) -> f64 {
+    text.chars()
+        .map(|ch| {
+            let code = ch as u32;
+            if (32..=126).contains(&code) {
+                CHIP_ROW_ASCII_WIDTHS[(code - 32) as usize]
+            } else if ch == '\u{00B7}' {
+                2.93
+            } else if ch == '\u{2192}' {
+                11.65
+            } else {
+                // CJK and full-width fallback glyphs occupy one em at this size.
+                CHIP_ROW_FONT_SIZE
+            }
+        })
+        .sum()
+}
+
+fn chip_candidate_list_width(chips: &[ChipRow]) -> f64 {
+    let text_width = chips
+        .iter()
+        .map(|row| chip_row_text_width(&i18n::string(&row.summary)))
+        .fold(0.0_f64, f64::max);
+    let scrollbar = if chips.len() > CHIP_VISIBLE_ROWS {
+        SCROLLBAR_GUTTER
+    } else {
+        0.0
+    };
+    (text_width + CHIP_ROW_RIGHT_PADDING + CHIP_LIST_TEXT_SLACK + scrollbar)
+        .clamp(CHIP_LIST_MIN_WIDTH, CHIP_LIST_MAX_WIDTH)
+}
+/// Sidebar chip dropdown height: the compact selector density used elsewhere in
+/// the app (26-DIP sidebar action buttons, 25-DIP top-bar dropdowns), not the
+/// ~40-DIP stock WinUI ComboBox box.
+const CHIP_DROPDOWN_HEIGHT: f64 = 26.0;
+/// Live search starts at this many characters and waits for a pause before
+/// querying, so fast typing does not spam searches.
+const LIVE_CHIP_SEARCH_MIN_CHARS: usize = 3;
+const LIVE_CHIP_SEARCH_DEBOUNCE: Duration = Duration::from_millis(180);
+/// Lets Reactor render the list (and bind the row reference) before that row
+/// receives keyboard focus.
+const CHIP_LIST_FOCUS_DELAY: Duration = Duration::from_millis(20);
 const LOG_CAP: usize = 300;
-const CHIP_PAGE_LIMIT: usize = 150;
+/// Return every matching chip. The candidate list is row-windowed, so only a
+/// small slice of row controls exists even when the database has thousands of
+/// entries; the service-side search across all chips costs a few milliseconds.
+const CHIP_PAGE_LIMIT: usize = usize::MAX;
 /// Overlay scrollbars cover the right edge of scroll content; reserve this
 /// gutter in every scroll container so wrapped text is never obscured.
 const SCROLLBAR_GUTTER: f64 = 14.0;
@@ -96,6 +235,20 @@ struct ConfirmState {
     lines: Vec<String>,
 }
 
+/// What the next `Event::Chips` is for. Requests and results travel in order,
+/// so a live search result can never be mistaken for the result of 查找/Enter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChipSearchIntent {
+    /// Startup list or type-filter change: update items only.
+    Passive,
+    /// 查找 button / Enter: auto-select a sole match, otherwise open the list
+    /// with keyboard focus in it.
+    Manual,
+    /// Live typing (>= 3 characters): refresh and open the list below the
+    /// field, keeping keyboard focus in the query box and never auto-selecting.
+    Live,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReadBoostRiskAction {
     EnableReadBoost,
@@ -115,20 +268,56 @@ struct PendingConfirm {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AutoStep {
     IdCheck,
+    SerialNumber,
     Erase,
     BlankCheck,
     Write,
     Verify,
+    FuseLock,
 }
 
 impl AutoStep {
     fn label(self) -> &'static str {
         match self {
             Self::IdCheck => "ID 校验",
+            Self::SerialNumber => "序列号",
             Self::Erase => "擦除",
             Self::BlankCheck => "查空",
             Self::Write => "写入",
             Self::Verify => "校验",
+            Self::FuseLock => "熔丝/加密位",
+        }
+    }
+}
+
+type FuseLockData = (Option<Vec<u8>>, Option<Vec<u8>>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FillMode {
+    Byte,
+    Word,
+    Random,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExtActionKind {
+    WriteSn,
+    ReadFuse,
+    WriteFuse,
+    ReadLock,
+    WriteLock,
+    ReadChipId,
+}
+
+impl ExtActionKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::WriteSn => "写入序列号",
+            Self::ReadFuse => "读取熔丝",
+            Self::WriteFuse => "写入熔丝",
+            Self::ReadLock => "读取加密位",
+            Self::WriteLock => "写入加密位",
+            Self::ReadChipId => "读取芯片 ID",
         }
     }
 }
@@ -219,11 +408,44 @@ enum FillField {
 struct FillDialogState {
     target: HexEditTarget,
     mode: RangeInputMode,
+    fill_mode: FillMode,
     offset_text: String,
     length_text: String,
     start_text: String,
     end_text: String,
     value_text: String,
+    word_text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveRangeField {
+    Offset,
+    Length,
+    Start,
+    End,
+}
+
+#[derive(Clone, Debug)]
+struct SaveRangeDialogState {
+    source: BufferSource,
+    mode: RangeInputMode,
+    offset_text: String,
+    length_text: String,
+    start_text: String,
+    end_text: String,
+    full_length_ff: bool,
+}
+
+#[derive(Clone, Debug)]
+struct LoadAtOffsetDialogState {
+    path: PathBuf,
+    file_name: String,
+    data_bytes: u64,
+    span_len: u64,
+    segment_count: usize,
+    addressed: bool,
+    offset_text: String,
+    insert: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -231,6 +453,13 @@ struct PatternCheckDialogState {
     range: ByteRange,
     dword: bool,
     value_text: String,
+}
+
+#[derive(Clone, Debug)]
+struct BufferShrinkState {
+    chip_name: String,
+    old_size: u64,
+    new_size: u64,
 }
 
 /// Window-space anchor captured when a byte row is pressed. Rows are refreshed
@@ -287,6 +516,56 @@ struct HexScrollBridge {
     latest: Option<ScrollViewMetrics>,
     pending: bool,
     cooldown: bool,
+}
+
+/// Window bounds for the row-windowed chip candidate list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ChipWindowBounds {
+    start_row: usize,
+    window_rows: usize,
+    total_rows: usize,
+}
+
+impl ChipWindowBounds {
+    fn new(start_row: usize, total_rows: usize) -> Self {
+        Self {
+            start_row,
+            window_rows: total_rows.min(CHIP_LIST_WINDOW_ROWS),
+            total_rows,
+        }
+    }
+
+    fn needs_shift(self, metrics: ScrollViewMetrics) -> bool {
+        if self.total_rows == 0 || self.window_rows == 0 {
+            return false;
+        }
+        let (first_visible, visible_end) = chip_visible_row_span(metrics);
+        let first_visible = first_visible.min(self.total_rows - 1);
+        let visible_end = visible_end.min(self.total_rows);
+        first_visible < self.start_row
+            || visible_end > self.start_row.saturating_add(self.window_rows)
+    }
+}
+
+/// Shared between the native candidate ScrollView observer and the component.
+/// Most scroll events stay inside the realized row window and must not wake the
+/// component (which re-renders the whole app view).
+#[derive(Default)]
+struct ChipScrollBridge {
+    bounds: ChipWindowBounds,
+    last_first_row: usize,
+    pending: bool,
+}
+
+fn chip_visible_row_span(metrics: ScrollViewMetrics) -> (usize, usize) {
+    let first_visible = (metrics.vertical_offset / CHIP_ROW_HEIGHT).floor().max(0.0) as usize;
+    let viewport_rows = ((metrics.viewport_height / CHIP_ROW_HEIGHT).ceil() as usize).max(1);
+    (
+        first_visible,
+        first_visible
+            .saturating_add(viewport_rows)
+            .saturating_add(1),
+    )
 }
 
 fn hex_visible_row_span(metrics: ScrollViewMetrics) -> (usize, usize) {
@@ -353,18 +632,25 @@ struct SecurityTabData {
 #[derive(Clone)]
 enum Message {
     Service(Event),
+    // Programmer tabs
+    TabSelected(usize),
     // Connection
     TransportChanged(Option<usize>),
     ProfileChanged(Option<usize>),
     SpiSpeedChanged(Option<usize>),
+    ProgrammerSpeedChanged(Option<usize>),
     ChannelChanged(Option<usize>),
+    Xtw3ModeChanged(Option<usize>),
+    RefreshXtw3Sockets,
+    RefreshXtw5Channels,
     SpiVccChanged(Option<usize>),
-    TrainXtwSpi,
+    TrainSpi,
     ReadBoostChanged(Option<bool>),
     WriteBoostChanged(Option<bool>),
     PickXtwFirmware,
     XtwFirmwarePicked(Result<Option<PathBuf>, String>),
     XtwFirmwareConfirmClosed(ContentDialogResult),
+    Xtw3FirmwareConfirmClosed(ContentDialogResult),
     XtwReadBoostRiskClosed(ContentDialogResult),
     ToggleXtwCopyDirection,
     RunXtwCopy,
@@ -380,6 +666,19 @@ enum Message {
     SearchChips,
     ChipPicked(Option<usize>),
     CandidatePicked(Option<usize>),
+    /// The chip-name dropdown button was clicked (its flyout opens natively).
+    ChipDropdownClicked,
+    /// The candidate flyout closed: light dismiss, pick, toggle, or programmatic hide.
+    ChipListClosed,
+    /// Keyboard navigation while the candidate list is open.
+    ChipListKey(VirtualKey),
+    /// Enter in the query box or candidate list: pick the highlighted row when
+    /// the list is open, otherwise run the 查找 flow.
+    ChipEnter,
+    /// Debounce elapsed for live search from the query box.
+    LiveChipSearch,
+    /// Focus the highlighted candidate row after the list has rendered.
+    FocusChipRow,
     DetectChip,
     DetectNor,
     DetectNand,
@@ -398,11 +697,23 @@ enum Message {
     PatternDwordChanged(Option<bool>),
     PatternValueChanged(String),
     PatternDialogClosed(ContentDialogResult),
+    Ch341a1v8WarningClosed(ContentDialogResult),
     Verify,
     PickLoadFile,
     LoadFilePicked(Result<Option<PathBuf>, String>),
+    PickLoadFileAtOffset,
+    LoadFileAtOffsetPicked(Result<Option<PathBuf>, String>),
+    LoadAtOffsetChanged(String),
+    LoadAtOffsetModeChanged(bool),
+    LoadAtOffsetDialogClosed(ContentDialogResult),
     PickSaveFile,
     SaveFilePicked(Result<Option<PathBuf>, String>),
+    OpenSaveRangeDialog,
+    SaveRangeFieldChanged(SaveRangeField, String),
+    SaveRangeSourceChanged(BufferSource),
+    ToggleSaveRangeMode,
+    SaveRangeFullLengthChanged(Option<bool>),
+    SaveRangeDialogClosed(ContentDialogResult),
     CopyReadToWrite,
     SelectBufferView(BufferView),
     RequestWrite,
@@ -440,16 +751,42 @@ enum Message {
     FillStartChanged(String),
     FillEndChanged(String),
     FillValueChanged(String),
+    FillModeChanged(FillMode),
+    FillWordChanged(String),
     ToggleFillRangeMode,
     FillDialogClosed(ContentDialogResult),
+    OpenExtDialog,
+    ExtDialogClosed,
+    ExtSnOffsetChanged(String),
+    ExtSnValueChanged(String),
+    ExtSnModeToggled,
+    ExtWriteSn,
+    ExtLoadFile,
+    ExtFuseLengthChanged(String),
+    ExtFuseTextChanged(String),
+    ExtLockTextChanged(String),
+    ExtFuseDefault,
+    ExtReadFuse,
+    ExtWriteFuse,
+    ExtReadLock,
+    ExtWriteLock,
+    ExtReadChipId,
+    ToggleBatchBurn,
+    BatchPoll,
+    BatchAutoStart,
+    BufferShrinkClosed(ContentDialogResult),
     CancelOperation,
+    TogglePauseOperation,
+    PausePoll,
     // Auto sequence
     ToggleAutoPanel,
     AutoIdChanged(Option<bool>),
+    AutoSnChanged(Option<bool>),
     AutoEraseChanged(Option<bool>),
     AutoBlankChanged(Option<bool>),
     AutoWriteChanged(Option<bool>),
     AutoVerifyChanged(Option<bool>),
+    AutoFuseChanged(Option<bool>),
     RunAuto,
     // Misc
     ReadSfdp,
@@ -463,6 +800,7 @@ enum Message {
     DetailScroll(ScrollViewMetrics),
     HexScroll,
     HexScrollTick,
+    ChipListScroll,
     ScrollLogsToBottom,
     ScrollDetailsToBottom,
     // UI environment
@@ -521,8 +859,200 @@ impl Default for ChannelUiState {
     }
 }
 
+/// Full per-tab UI state for an independent programmer session. Switching
+/// tabs swaps this snapshot with the live fields so no connection, chip,
+/// buffer, range, option, log or channel configuration is discarded.
+struct ProgrammerTabUiState {
+    connected: bool,
+    connection_summary: String,
+    transport_index: usize,
+    profile_index: usize,
+    spi_speed_index: usize,
+    spi_speed_applied_index: usize,
+    spi_speed_dirty: bool,
+    spi_speed_step_count: usize,
+    spi_auto_train: bool,
+    channel_supported: bool,
+    channel_index: usize,
+    channel_applied_index: usize,
+    channel_active: Option<u8>,
+    channel_available: [bool; 2],
+    xtw3_mode_index: usize,
+    xtw3_mode_applied_index: usize,
+    xtw3_socket_state: Option<SocketState>,
+    spi_vcc_index: usize,
+    spi_vcc_applied_index: usize,
+    vcc_override_supported: bool,
+    read_boost_enabled: bool,
+    read_boost_applied: bool,
+    read_boost_supported: bool,
+    write_boost_enabled: bool,
+    write_boost_applied: bool,
+    write_boost_supported: bool,
+    fast_verify_supported: bool,
+    devices: Vec<String>,
+    device_index: Option<usize>,
+    chip_query: String,
+    family_index: usize,
+    chips: Vec<ChipRow>,
+    chips_total: usize,
+    chip_index: Option<usize>,
+    detection_candidates: Vec<ChipRow>,
+    candidate_index: Option<usize>,
+    detection_summary: String,
+    selected_chip: Option<ChipRow>,
+    source_details_open: bool,
+    channel_ui: [ChannelUiState; 2],
+    ui_channel: usize,
+    buffer: Option<BufferSnapshot>,
+    buffer_view: BufferView,
+    range_mode: RangeInputMode,
+    offset_text: String,
+    length_text: String,
+    start_text: String,
+    end_text: String,
+    hex_window_start_row: usize,
+    hex_selection: Option<HexSelection>,
+    hex_pending_nibble: Option<(usize, u8)>,
+    hex_tab: HexTab,
+    security_data: Vec<Option<SecurityTabData>>,
+    security_loading: Option<usize>,
+    verify_enabled: bool,
+    differential_write: bool,
+    skip_blank_write: bool,
+    xtw_copy_direction: usize,
+    output_title: String,
+    output_text: String,
+    has_backup: bool,
+    logs: Vec<(u64, String)>,
+    log_seq: u64,
+    auto_panel_open: bool,
+    auto_id_check: bool,
+    auto_sn_check: bool,
+    auto_erase: bool,
+    auto_blank_check: bool,
+    auto_write: bool,
+    auto_verify: bool,
+    auto_fuse_lock: bool,
+    ext_sn_offset_text: String,
+    ext_sn_value_text: String,
+    ext_sn_decrement: bool,
+    ext_fuse_length_text: String,
+    ext_fuse_text: String,
+    ext_lock_text: String,
+    ext_status: String,
+}
+
+impl Default for ProgrammerTabUiState {
+    fn default() -> Self {
+        Self {
+            connected: false,
+            connection_summary: "未连接".into(),
+            transport_index: 0,
+            profile_index: 0,
+            spi_speed_index: 0,
+            spi_speed_applied_index: 0,
+            spi_speed_dirty: false,
+            spi_speed_step_count: SpiSpeed::XTW5_UNIVERSAL_STEPS,
+            spi_auto_train: false,
+            channel_supported: false,
+            channel_index: 0,
+            channel_applied_index: 0,
+            channel_active: None,
+            channel_available: [false; 2],
+            xtw3_mode_index: 0,
+            xtw3_mode_applied_index: 0,
+            xtw3_socket_state: None,
+            spi_vcc_index: 0,
+            spi_vcc_applied_index: 0,
+            vcc_override_supported: false,
+            read_boost_enabled: false,
+            read_boost_applied: false,
+            read_boost_supported: false,
+            write_boost_enabled: false,
+            write_boost_applied: false,
+            write_boost_supported: false,
+            fast_verify_supported: false,
+            devices: Vec::new(),
+            device_index: Some(0),
+            chip_query: String::new(),
+            family_index: 0,
+            chips: Vec::new(),
+            chips_total: 0,
+            chip_index: None,
+            detection_candidates: Vec::new(),
+            candidate_index: None,
+            detection_summary: String::new(),
+            selected_chip: None,
+            source_details_open: false,
+            channel_ui: std::array::from_fn(|_| ChannelUiState::default()),
+            ui_channel: 0,
+            buffer: None,
+            buffer_view: BufferView::Write,
+            range_mode: RangeInputMode::OffsetLength,
+            offset_text: "0x0".into(),
+            length_text: "0x100".into(),
+            start_text: "0x0".into(),
+            end_text: "0x100".into(),
+            hex_window_start_row: 0,
+            hex_selection: None,
+            hex_pending_nibble: None,
+            hex_tab: HexTab::Main,
+            security_data: Vec::new(),
+            security_loading: None,
+            verify_enabled: true,
+            differential_write: true,
+            skip_blank_write: false,
+            xtw_copy_direction: 0,
+            output_title: String::new(),
+            output_text: String::new(),
+            has_backup: false,
+            logs: Vec::new(),
+            log_seq: 0,
+            auto_panel_open: false,
+            auto_id_check: true,
+            auto_sn_check: false,
+            auto_erase: true,
+            auto_blank_check: true,
+            auto_write: true,
+            auto_verify: true,
+            auto_fuse_lock: false,
+            ext_sn_offset_text: "0".into(),
+            ext_sn_value_text: "1".into(),
+            ext_sn_decrement: false,
+            ext_fuse_length_text: "1".into(),
+            ext_fuse_text: String::new(),
+            ext_lock_text: String::new(),
+            ext_status: String::new(),
+        }
+    }
+}
+
 struct OmniProgApp {
     service: ServiceHandle,
+    /// Saved UI state for the four programmer tabs; the active tab's live
+    /// state stays in the fields below.
+    programmer_tabs: [ProgrammerTabUiState; PROGRAMMER_TAB_COUNT],
+    active_tab: usize,
+    tab_switch_pending: Option<usize>,
+    /// Multi-device auto probe orchestration: the worker scans devices once
+    /// and the UI connects them sequentially into tabs 1..4 in order.
+    auto_probe_active: bool,
+    auto_probe_queue: VecDeque<AutoProbeDevice>,
+    auto_probe_total: usize,
+    auto_probe_single: bool,
+    auto_probe_target_tab: usize,
+    auto_probe_successes: usize,
+    auto_probe_step_success: Option<bool>,
+    auto_probe_advance_pending: bool,
+    auto_probe_waiting_tab: Option<usize>,
+    auto_probe_finish_after_switch: bool,
+    /// Device summary for the in-flight auto-probe connection attempt.
+    auto_probe_current_summary: String,
+    /// Successful `(tab_number, device_summary)` assignments from the current probe.
+    auto_probe_assignments: Vec<(usize, String)>,
+    /// Run one automatic multi-device probe after the initial chip list loads.
+    startup_auto_probe_pending: bool,
     // Connection state
     connected: bool,
     connection_summary: String,
@@ -531,8 +1061,13 @@ struct OmniProgApp {
     spi_speed_index: usize,
     spi_speed_applied_index: usize,
     spi_speed_dirty: bool,
-    /// XTW-5 selector top entry "Auto train": run SPI training and let it
-    /// choose the base speed plus the optional 36 MHz read-boost mode.
+    /// Leading [`SpiSpeed::ALL`] entries offered by the rate selector.
+    /// Indices stay `SpiSpeed::ALL` indices; the 562.5/281.25 kHz tail is
+    /// only offered while connected to firmware that takes 0x3A codes 6/7.
+    spi_speed_step_count: usize,
+    /// Speed-selector top entry "Auto train" for XTW-5/XTW100/CH347: run
+    /// host-side SPI training and select the highest stable rate (XTW-5 also
+    /// considers the optional 36 MHz read-boost mode).
     spi_auto_train: bool,
     channel_supported: bool,
     /// XTW-5 SPI channel selector index: 0=auto, 1=channel 0 (SPI1), 2=channel 1 (SPI2).
@@ -540,6 +1075,9 @@ struct OmniProgApp {
     channel_applied_index: usize,
     channel_active: Option<u8>,
     channel_available: [bool; 2],
+    xtw3_mode_index: usize,
+    xtw3_mode_applied_index: usize,
+    xtw3_socket_state: Option<SocketState>,
     spi_vcc_index: usize,
     spi_vcc_applied_index: usize,
     vcc_override_supported: bool,
@@ -558,10 +1096,34 @@ struct OmniProgApp {
     chips: Vec<ChipRow>,
     chips_total: usize,
     chip_index: Option<usize>,
-    chip_combo: ElementRef<ComboBox>,
+    /// Pending chip searches in send order (see [`ChipSearchIntent`]).
+    chip_searches: VecDeque<ChipSearchIntent>,
+    /// The candidate list flyout is open.
     chip_dropdown_open: bool,
-    search_open_pending: bool,
-    focus_chip_combo: bool,
+    /// Row highlighted by Up/Down in the open candidate list. The open list
+    /// lives in a transient flyout; until the highlight moves it is also the
+    /// row holding `chip_list_focus`.
+    chip_list_highlight: Option<usize>,
+    /// First candidate row visible in the 7-row viewport; arrow navigation
+    /// scrolls in whole-row steps so the highlighted row stays in range.
+    chip_list_view_start: usize,
+    /// True while keyboard focus is on a candidate row inside the flyout (so
+    /// the focus follows the highlight); false while typing in the query box.
+    chip_list_focus_within: bool,
+    chip_list_focus: ElementRef<Button>,
+    chip_list_scroll: ElementRef<ScrollView>,
+    /// First candidate row materialized in the row window; spacer panels keep
+    /// the scroll extent and scrollbar thumb proportional to `chips.len()`.
+    chip_list_window_start: usize,
+    chip_list_width: f64,
+    chip_list_scroll_bridge: Rc<RefCell<ChipScrollBridge>>,
+    _chip_list_scroll_obs: ElementObservation,
+    chip_list_focus_pending: bool,
+    chip_list_focus_timer: Option<ComponentTimer>,
+    /// Debounce timer for live search from the query box.
+    chip_search_timer: Option<ComponentTimer>,
+    /// The open candidate list is owned by live typing (closes below 3 chars).
+    chip_live_open: bool,
     detection_candidates: Vec<ChipRow>,
     candidate_index: Option<usize>,
     detection_summary: String,
@@ -606,6 +1168,19 @@ struct OmniProgApp {
     progress_elapsed_ms: u64,
     progress_eta_ms: Option<u64>,
     progress_rate_bytes_per_sec: Option<f64>,
+    progress_read_rate: Option<f64>,
+    progress_write_rate: Option<f64>,
+    progress_read_active: bool,
+    progress_write_active: bool,
+    progress_status_word: String,
+    /// True only after the worker acknowledged reaching a safe pause point.
+    operation_paused: bool,
+    /// True while waiting for the worker to finish the in-flight command and
+    /// enter a safe checkpoint.
+    pause_pending: bool,
+    pause_requested_at: Option<Instant>,
+    pause_poll_timer: Option<ComponentTimer>,
+    paused_status_word: Option<String>,
     progress_offset: Option<u64>,
     progress_segment: Option<ByteRange>,
     progress_chip_size: Option<u64>,
@@ -613,11 +1188,18 @@ struct OmniProgApp {
     // Confirmation and output
     pending_confirm: Option<PendingConfirm>,
     pending_save_range: Option<ByteRange>,
+    pending_save_source: Option<BufferSource>,
+    pending_save_full_length: bool,
     confirm: Option<ConfirmState>,
     xtw_firmware_confirm: Option<PathBuf>,
+    xtw3_firmware_confirm: Option<PathBuf>,
     xtw_read_boost_risk: Option<ReadBoostRiskAction>,
     fill_dialog: Option<FillDialogState>,
+    save_range_dialog: Option<SaveRangeDialogState>,
+    load_at_offset_dialog: Option<LoadAtOffsetDialogState>,
     pattern_check_dialog: Option<PatternCheckDialogState>,
+    buffer_shrink: Option<BufferShrinkState>,
+    ch341a_1v8_warning: Option<usize>,
     /// Production copy direction: 0 = SPI1(ch0) -> SPI2(ch1), 1 = reverse.
     xtw_copy_direction: usize,
     output_title: String,
@@ -642,15 +1224,40 @@ struct OmniProgApp {
     language: Language,
     window_width: f64,
     always_on_top: bool,
+    // EZP2025 host-extension dialog (serial number / file fill / fuse-lock)
+    ext_dialog_open: bool,
+    ext_sn_offset_text: String,
+    ext_sn_value_text: String,
+    ext_sn_decrement: bool,
+    ext_fuse_length_text: String,
+    ext_fuse_text: String,
+    ext_lock_text: String,
+    ext_status: String,
+    ext_pending_action: Option<ExtActionKind>,
     // Auto sequence
     auto_panel_open: bool,
     auto_id_check: bool,
+    auto_sn_check: bool,
     auto_erase: bool,
     auto_blank_check: bool,
     auto_write: bool,
     auto_verify: bool,
+    auto_fuse_lock: bool,
     auto_queue: VecDeque<AutoStep>,
     auto_range: Option<ByteRange>,
+    auto_current: Option<AutoStep>,
+    /// Write summary captured during an auto sequence; notification is sent
+    /// once the whole sequence (including a separate verify step) finishes.
+    pending_auto_write_notice: Option<WriteNotice>,
+    auto_started_at: Option<Instant>,
+    // EZP2025 batch burn-on-insert (vendor Panel8 + Timer1 flow)
+    batch_burn_enabled: bool,
+    batch_cycle_active: bool,
+    batch_probe_pending: bool,
+    batch_auto_pending: bool,
+    batch_auto_schedule: bool,
+    batch_poll_timer: Option<ComponentTimer>,
+    batch_auto_timer: Option<ComponentTimer>,
 }
 
 impl OmniProgApp {
@@ -734,17 +1341,100 @@ impl OmniProgApp {
         self.push_log(format!("{title}: {message}"));
     }
 
+    /// Clear pause request/acknowledgment state and drop any poll timer.
+    fn clear_pause_tracking(&mut self) {
+        self.operation_paused = false;
+        self.pause_pending = false;
+        self.pause_requested_at = None;
+        self.pause_poll_timer = None;
+        self.paused_status_word = None;
+    }
+
     fn reset_overall_progress(&mut self) {
         self.progress_offset = None;
         self.progress_segment = None;
         self.progress_chip_size = self.selected_chip.as_ref().map(|chip| chip.size);
+        self.progress_status_word = "就绪".into();
+        self.clear_pause_tracking();
+        self.progress_read_rate = None;
+        self.progress_write_rate = None;
+        self.progress_read_active = false;
+        self.progress_write_active = false;
+        windows_shell::clear_taskbar_progress(self.window_hwnd);
     }
 
     fn start_overall_progress(&mut self) {
         self.progress_offset = Some(0);
         self.progress_segment = None;
+        self.progress_read_rate = None;
+        self.progress_write_rate = None;
+        self.progress_read_active = false;
+        self.progress_write_active = false;
         if let Some(chip) = &self.selected_chip {
             self.progress_chip_size = Some(chip.size);
+        }
+        self.sync_taskbar_progress();
+    }
+
+    /// Mirror the whole-chip (offset-based) progress bar onto the taskbar
+    /// button. The small in-window bar stays driven by per-phase done/total.
+    fn sync_taskbar_progress(&self) {
+        if !self.busy {
+            windows_shell::clear_taskbar_progress(self.window_hwnd);
+            return;
+        }
+        let Some(total) = self.progress_chip_size.filter(|total| *total > 0) else {
+            windows_shell::clear_taskbar_progress(self.window_hwnd);
+            return;
+        };
+        let completed = self.progress_offset.unwrap_or(0).min(total);
+        windows_shell::set_taskbar_progress(self.window_hwnd, completed, total);
+    }
+
+    fn notify_background_write(&self, notice: &WriteNotice, elapsed_ms: u64) {
+        if self.window_hwnd == 0 || windows_shell::app_is_foreground(self.window_hwnd) {
+            return;
+        }
+        windows_shell::flash_taskbar(self.window_hwnd);
+        let title = if notice.ok {
+            format!("刷写完成 · {}", notice.chip_name)
+        } else {
+            format!("刷写失败 · {}", notice.chip_name)
+        };
+        let crc = notice
+            .crc32
+            .map(|value| format!("0x{value:08X}"))
+            .unwrap_or_else(|| "--".to_string());
+        let verify = match notice.verify_pass {
+            Some(true) => "校验通过",
+            Some(false) => "校验失败",
+            None => "未校验",
+        };
+        let body = format!(
+            "芯片: {} · {}\n镜像: {}\nCRC32={}\n{}\n总耗时: {}",
+            notice.chip_name,
+            fmt_size(notice.chip_size),
+            notice.image_name,
+            crc,
+            verify,
+            format_progress_duration(elapsed_ms)
+        );
+        let _ = windows_shell::show_notification(
+            self.window_hwnd,
+            &i18n::string(&title),
+            &i18n::string(&body),
+        );
+    }
+
+    fn flush_pending_auto_write_notice(&mut self) {
+        let notice = self.pending_auto_write_notice.take();
+        let elapsed_ms = self
+            .auto_started_at
+            .take()
+            .map(|started| started.elapsed().as_millis() as u64);
+        if let Some(notice) = notice {
+            let elapsed_ms = elapsed_ms.unwrap_or(notice.elapsed_ms);
+            self.notify_background_write(&notice, elapsed_ms);
         }
     }
 
@@ -756,11 +1446,85 @@ impl OmniProgApp {
         self.progress_elapsed_ms = 0;
         self.progress_eta_ms = None;
         self.progress_rate_bytes_per_sec = None;
+        self.clear_pause_tracking();
         self.start_overall_progress();
+        self.progress_status_word = status_word_from_label(label).to_string();
+    }
+
+    fn abort_auto(&mut self, message: &str) {
+        self.auto_queue.clear();
+        self.auto_range = None;
+        self.auto_current = None;
+        self.flush_pending_auto_write_notice();
+        self.local_error("自动操作", message);
+    }
+
+    fn ext_serial_fields(&self) -> Result<(u64, u32), String> {
+        let offset = parse_num(&self.ext_sn_offset_text)?;
+        let value = format_u32_from_text(&self.ext_sn_value_text)?;
+        Ok((offset, value))
+    }
+
+    fn ext_fuse_lock_data(&self) -> Result<FuseLockData, String> {
+        let parse = |text: &str, label: &str| -> Result<Option<Vec<u8>>, String> {
+            if text.trim().is_empty() {
+                return Ok(None);
+            }
+            let data = parse_hex_bytes(text)?;
+            if data.is_empty() || data.len() > 43 {
+                return Err(format!("{label}数据长度必须为 1-43 字节"));
+            }
+            Ok(Some(data))
+        };
+        let fuse = parse(&self.ext_fuse_text, "熔丝")?;
+        let lock = parse(&self.ext_lock_text, "加密位")?;
+        if fuse.is_none() && lock.is_none() {
+            return Err("请在扩展设置中填写熔丝或加密位数据".to_string());
+        }
+        Ok((fuse, lock))
+    }
+
+    fn advance_auto_serial_number(&mut self) {
+        if let Ok(mut value) = format_u32_from_text(&self.ext_sn_value_text) {
+            value = if self.ext_sn_decrement {
+                value.saturating_sub(1)
+            } else {
+                value.wrapping_add(1)
+            };
+            self.ext_sn_value_text = value.to_string();
+        }
     }
 
     fn start_auto_step(&mut self, step: AutoStep, range: ByteRange) {
+        if step == AutoStep::SerialNumber {
+            let (offset, value) = match self.ext_serial_fields() {
+                Ok(fields) => fields,
+                Err(err) => {
+                    self.abort_auto(&format!("序列号设置无效: {err}"));
+                    return;
+                }
+            };
+            self.start_busy(&format!("自动：{}", step.label()));
+            self.auto_current = Some(step);
+            self.service
+                .send(Command::WriteSerialNumber { offset, value });
+            return;
+        }
+        if step == AutoStep::FuseLock {
+            let (fuse, lock) = match self.ext_fuse_lock_data() {
+                Ok(data) => data,
+                Err(err) => {
+                    self.abort_auto(&err);
+                    return;
+                }
+            };
+            self.start_busy(&format!("自动：{}", step.label()));
+            self.auto_current = Some(step);
+            self.service.send(Command::WriteFuseLock { fuse, lock });
+            return;
+        }
         self.start_busy(&format!("自动：{}", step.label()));
+        self.auto_current = Some(step);
         match step {
             AutoStep::IdCheck => {
                 self.service.send(Command::VerifyChipId);
@@ -791,6 +1555,7 @@ impl OmniProgApp {
                     fast_verify: self.can_fast_verify(),
                 });
             }
+            AutoStep::SerialNumber | AutoStep::FuseLock => unreachable!(),
         }
     }
 
@@ -811,6 +1576,9 @@ impl OmniProgApp {
         if self.auto_id_check {
             steps.push_back(AutoStep::IdCheck);
         }
+        if self.auto_sn_check {
+            steps.push_back(AutoStep::SerialNumber);
+        }
         if self.auto_erase {
             steps.push_back(AutoStep::Erase);
         }
@@ -823,16 +1591,35 @@ impl OmniProgApp {
         if self.auto_verify {
             steps.push_back(AutoStep::Verify);
         }
+        if self.auto_fuse_lock {
+            steps.push_back(AutoStep::FuseLock);
+        }
         if steps.is_empty() {
             self.local_error(
                 "自动操作",
-                "请至少选择 ID 校验/擦除/查空/写入/校验 中的一项",
+                "请至少选择 ID 校验/序列号/擦除/查空/写入/校验/熔丝加密 中的一项",
             );
             return;
         }
-        if self.auto_write && self.buffer.is_none() {
-            self.local_error("自动操作", "缓冲区不可用，无法写入");
+        if (self.auto_write || self.auto_sn_check) && self.buffer.is_none() {
+            self.local_error("自动操作", "缓冲区不可用，无法写入或修改序列号");
             return;
+        }
+        if self.auto_sn_check
+            && let Err(err) = self.ext_serial_fields()
+        {
+            self.local_error("自动操作", &format!("序列号设置无效: {err}"));
+            return;
+        }
+        if self.auto_fuse_lock {
+            if self.transport_index != 9 {
+                self.local_error("自动操作", "熔丝/加密位步骤仅支持 EZP2025");
+                return;
+            }
+            if let Err(err) = self.ext_fuse_lock_data() {
+                self.local_error("自动操作", &err);
+                return;
+            }
         }
         let range = match self.parsed_range() {
             Ok(range) => range,
@@ -875,6 +1662,8 @@ impl OmniProgApp {
             }
         }
         self.auto_range = Some(range);
+        self.pending_auto_write_notice = None;
+        self.auto_started_at = Some(Instant::now());
         self.auto_queue = steps;
         if let Some(step) = self.auto_queue.pop_front()
             && let Some(range) = self.auto_range
@@ -883,19 +1672,219 @@ impl OmniProgApp {
         }
     }
 
-    fn send_search(&self) {
-        let family = match self.family_index {
+    fn stop_batch_burn(&mut self, reason: &str) {
+        let was_enabled = self.batch_burn_enabled;
+        self.batch_burn_enabled = false;
+        self.batch_cycle_active = false;
+        self.batch_probe_pending = false;
+        self.batch_auto_pending = false;
+        self.batch_auto_schedule = false;
+        self.batch_poll_timer = None;
+        self.batch_auto_timer = None;
+        if was_enabled {
+            if reason.is_empty() {
+                self.push_log("批量烧录已停止".into());
+            } else {
+                self.push_log(format!("批量烧录已停止: {reason}"));
+            }
+        }
+    }
+
+    fn toggle_batch_burn(&mut self, context: &ComponentContext<Self>) {
+        if self.batch_burn_enabled {
+            self.stop_batch_burn("");
+            return;
+        }
+        if self.busy || !self.connected || self.transport_index != 9 {
+            return;
+        }
+        let Some(chip) = self.selected_chip.as_ref() else {
+            self.local_error("批量烧录", "请先选择芯片并准备好写入缓冲");
+            return;
+        };
+        if !chip.supported || !chip.writable {
+            self.local_error("批量烧录", "当前芯片为只读/不支持写入，无法启动批量烧录");
+            return;
+        }
+        if self.buffer.is_none() {
+            self.local_error("批量烧录", "缓冲区不可用，无法启动批量烧录");
+            return;
+        }
+        self.batch_burn_enabled = true;
+        self.batch_cycle_active = false;
+        self.batch_probe_pending = false;
+        self.batch_auto_pending = false;
+        self.batch_auto_schedule = false;
+        self.push_log(
+            "批量烧录已启动：等待放入芯片，检测到后按当前所选芯片执行自动序列；取出芯片后可放入下一颗"
+                .into(),
+        );
+        self.batch_poll_timer = Some(context.set_timeout(BATCH_POLL_INTERVAL, Message::BatchPoll));
+    }
+
+    fn batch_poll(&mut self, context: &ComponentContext<Self>) {
+        if !self.batch_burn_enabled {
+            return;
+        }
+        if !self.connected || self.transport_index != 9 {
+            self.stop_batch_burn("连接或接口已变化");
+            return;
+        }
+        self.batch_poll_timer = Some(context.set_timeout(BATCH_POLL_INTERVAL, Message::BatchPoll));
+        if self.busy
+            || self.batch_probe_pending
+            || self.batch_auto_pending
+            || self.tab_switch_pending.is_some()
+            || !self.auto_queue.is_empty()
+            || self.auto_range.is_some()
+        {
+            return;
+        }
+        self.batch_probe_pending = true;
+        self.service.send(Command::ProbePresence);
+    }
+
+    fn batch_auto_start(&mut self) {
+        self.batch_auto_timer = None;
+        if !self.batch_burn_enabled || !self.batch_auto_pending {
+            return;
+        }
+        self.batch_auto_pending = false;
+        if self.busy || !self.connected {
+            return;
+        }
+        if self.buffer_shrink.is_some() {
+            self.stop_batch_burn("芯片容量变化需要确认");
+            return;
+        }
+        let Some(chip) = self.selected_chip.as_ref() else {
+            self.push_log("批量烧录: 未选择芯片，等待取出并更换芯片".into());
+            return;
+        };
+        if self.buffer.is_none() {
+            self.push_log("批量烧录: 缓冲区不可用，等待取出并更换芯片".into());
+            return;
+        }
+        let summary = chip.summary.clone();
+        self.push_log(format!("批量烧录: 开始执行自动序列（{summary}）"));
+        self.run_auto();
+        if !self.busy {
+            self.push_log("批量烧录: 自动流程未启动，等待取出并更换芯片".into());
+        }
+    }
+
+    fn chip_family_filter(&self) -> Option<ChipFamily> {
+        match self.family_index {
             1 => Some(ChipFamily::SpiNor),
             2 => Some(ChipFamily::I2cEeprom),
             3 => Some(ChipFamily::Microwire),
             4 => Some(ChipFamily::SpiNand),
+            5 => Some(ChipFamily::SpiEeprom25),
+            6 => Some(ChipFamily::SpiEeprom95),
+            7 => Some(ChipFamily::DataFlash45),
+            8 => Some(ChipFamily::SwdArm),
             _ => None,
-        };
+        }
+    }
+
+    /// Send a chip search and record what its `Event::Chips` is for.
+    fn request_chip_search(&mut self, intent: ChipSearchIntent) {
+        self.chip_searches.push_back(intent);
         self.service.send(Command::SearchChips {
             query: self.chip_query.clone(),
-            family,
+            family: self.chip_family_filter(),
             limit: CHIP_PAGE_LIMIT,
         });
+    }
+
+    /// Open or close the candidate list flyout and reset its transient state.
+    fn set_chip_dropdown_open(&mut self, open: bool) {
+        self.chip_dropdown_open = open;
+        if !open {
+            self.chip_list_highlight = None;
+            self.chip_list_view_start = 0;
+            self.chip_list_window_start = 0;
+            {
+                let mut bridge = self.chip_list_scroll_bridge.borrow_mut();
+                bridge.bounds = ChipWindowBounds::default();
+                bridge.last_first_row = 0;
+                bridge.pending = false;
+            }
+            self.chip_list_focus_within = false;
+            self.chip_live_open = false;
+            self.chip_list_focus_pending = false;
+        }
+    }
+
+    /// Top row of the 7-row viewport after moving the highlight to `index`,
+    /// scrolling only when the highlighted row would leave the viewport.
+    fn chip_scroll_start_for(&self, index: usize) -> usize {
+        let last = self.chips.len().saturating_sub(1);
+        let max_start = last.saturating_sub(CHIP_VISIBLE_ROWS - 1);
+        let mut start = self.chip_list_view_start.min(max_start);
+        if index < start {
+            start = index;
+        } else if index >= start + CHIP_VISIBLE_ROWS {
+            start = index + 1 - CHIP_VISIBLE_ROWS;
+        }
+        start.min(max_start)
+    }
+
+    fn scroll_chip_list_to(&mut self, start: usize) {
+        self.chip_list_view_start = start;
+        let total = self.chips.len();
+        let max_window_start = total.saturating_sub(CHIP_LIST_WINDOW_ROWS);
+        let target_window = start
+            .saturating_sub(CHIP_LIST_WINDOW_PREFETCH / 2)
+            .min(max_window_start);
+        let window_start = self.chip_list_window_start.min(max_window_start);
+        if start < window_start
+            || start.saturating_add(CHIP_VISIBLE_ROWS)
+                > window_start.saturating_add(CHIP_LIST_WINDOW_ROWS)
+        {
+            self.chip_list_window_start = target_window;
+        }
+        self.chip_list_scroll_bridge.borrow_mut().last_first_row = start;
+        let offset = start as f64 * CHIP_ROW_HEIGHT;
+        let _ = self
+            .chip_list_scroll
+            .request_scroll_to(0.0, offset, false, |_| {});
+    }
+
+    fn handle_chip_list_scroll(&mut self) {
+        let first = {
+            let mut bridge = self.chip_list_scroll_bridge.borrow_mut();
+            bridge.pending = false;
+            if bridge.bounds.total_rows == 0 {
+                return;
+            }
+            bridge.last_first_row
+        };
+        let total = self.chips.len();
+        if total == 0 {
+            return;
+        }
+        let first = first.min(total - 1);
+        let max_view_start = total.saturating_sub(CHIP_VISIBLE_ROWS);
+        self.chip_list_view_start = first.min(max_view_start);
+        let max_window_start = total.saturating_sub(CHIP_LIST_WINDOW_ROWS);
+        let window_start = first
+            .saturating_sub(CHIP_LIST_WINDOW_PREFETCH)
+            .min(max_window_start);
+        if window_start != self.chip_list_window_start {
+            self.chip_list_window_start = window_start;
+        }
+    }
+
+    /// Pick a candidate row: select the chip and close the list.
+    fn pick_chip_candidate(&mut self, index: usize) {
+        let Some(row) = self.chips.get(index) else {
+            return;
+        };
+        let id = row.id;
+        self.chip_index = Some(index);
+        self.set_chip_dropdown_open(false);
+        self.service.send(Command::SelectChip(id));
     }
 
     fn set_range_fields(&mut self, offset: u64, length: u64) {
@@ -1135,25 +2124,19 @@ impl OmniProgApp {
         Some(written)
     }
 
-    fn edit_security_fill(&mut self, index: usize, range: ByteRange, value: u8) -> bool {
-        let Some(Some(tab)) = self.security_data.get_mut(index) else {
-            return false;
-        };
+    fn edit_security_fill(
+        &mut self,
+        index: usize,
+        range: ByteRange,
+        pattern: FillPattern,
+        seed: u64,
+    ) -> Option<ByteRange> {
+        let tab = self.security_data.get_mut(index)?.as_mut()?;
         let data = Arc::make_mut(&mut tab.data);
-        let len = data.len();
-        let start = (range.offset as usize).min(len);
-        let end = range
-            .offset
-            .checked_add(range.len)
-            .map(|v| (v as usize).min(len))
-            .unwrap_or(len);
-        if start >= end {
-            return false;
-        }
-        data[start..end].fill(value);
+        let filled = fill_pattern_bytes(data, range, pattern, seed).ok()?;
         tab.modified = true;
         tab.revision = tab.revision.wrapping_add(1);
-        true
+        Some(filled)
     }
 
     fn set_range_fields_from_selection(&mut self) {
@@ -1334,6 +2317,11 @@ impl OmniProgApp {
         self.security_loading = None;
         self.busy = false;
         self.cancel_requested = false;
+        self.progress_read_active = false;
+        self.progress_write_active = false;
+        self.progress_status_word = "完成".into();
+        self.clear_pause_tracking();
+        windows_shell::clear_taskbar_progress(self.window_hwnd);
         self.progress = 100.0;
         self.progress_text = format!("安全寄存器 {number} {action}");
         self.progress_elapsed_ms = elapsed_ms;
@@ -1936,16 +2924,18 @@ impl OmniProgApp {
         self.fill_dialog = Some(FillDialogState {
             target,
             mode: self.range_mode,
+            fill_mode: FillMode::Byte,
             // keep current input pair mode; both pairs are kept synchronized
             offset_text: format!("0x{:X}", range.offset),
             length_text: format!("0x{:X}", range.len),
             start_text: format!("0x{:X}", range.offset),
             end_text: format!("0x{:X}", end),
             value_text: "FF".into(),
+            word_text: "FFFF".into(),
         });
     }
 
-    fn fill_dialog_target(&self) -> Option<(HexEditTarget, ByteRange, u8)> {
+    fn fill_dialog_target(&self) -> Option<(HexEditTarget, ByteRange, FillPattern)> {
         let state = self.fill_dialog.as_ref()?;
         let (first, second) = match state.mode {
             RangeInputMode::OffsetLength => (&state.offset_text, &state.length_text),
@@ -1965,8 +2955,13 @@ impl OmniProgApp {
                 .map(|tab| tab.data.len() as u64)?,
         };
         range.validate(region_len, "填充").ok()?;
-        let value = parse_fill_byte(&state.value_text).ok()?;
-        Some((state.target, range, value))
+        let pattern = match state.fill_mode {
+            FillMode::Byte => FillPattern::Byte(parse_fill_byte(&state.value_text).ok()?),
+            FillMode::Word => FillPattern::Word(parse_fill_word(&state.word_text).ok()?),
+            FillMode::Random => FillPattern::Random,
+        };
+        let effective = effective_fill_range(range, pattern, region_len)?;
+        Some((state.target, effective, pattern))
     }
 
     fn sync_fill_range(&mut self, edited: RangeInputMode) {
@@ -2020,12 +3015,119 @@ impl OmniProgApp {
         }
     }
 
+    fn set_fill_mode(&mut self, mode: FillMode) {
+        if let Some(state) = self.fill_dialog.as_mut() {
+            state.fill_mode = mode;
+        }
+    }
+
     fn toggle_fill_range_mode(&mut self) {
         let Some(current) = self.fill_dialog.as_ref().map(|state| state.mode) else {
             return;
         };
         self.sync_fill_range(current);
         if let Some(state) = self.fill_dialog.as_mut() {
+            state.mode = match current {
+                RangeInputMode::OffsetLength => RangeInputMode::StartEnd,
+                RangeInputMode::StartEnd => RangeInputMode::OffsetLength,
+            };
+        }
+    }
+
+    fn open_save_range_dialog(&mut self) {
+        if self.buffer.is_none() || self.busy {
+            return;
+        }
+        let Some(buffer_len) = self.buffer.as_ref().map(|snapshot| snapshot.chip_size) else {
+            return;
+        };
+        if buffer_len == 0 {
+            self.local_error("保存文件失败", "缓冲区不可用");
+            return;
+        }
+        let selection_range = if self.hex_tab == HexTab::Main {
+            self.hex_selection.map(HexSelection::range)
+        } else {
+            None
+        };
+        let range = selection_range
+            .or_else(|| self.parsed_range().ok())
+            .filter(|range| range.len > 0 && range.validate(buffer_len, "保存").is_ok())
+            .unwrap_or_else(|| ByteRange::new(0, buffer_len));
+        let end = range
+            .end()
+            .unwrap_or_else(|| range.offset.saturating_add(range.len));
+        let source = match self.buffer_view {
+            BufferView::Read => BufferSource::Read,
+            BufferView::Write => BufferSource::Write,
+        };
+        self.save_range_dialog = Some(SaveRangeDialogState {
+            source,
+            mode: self.range_mode,
+            offset_text: format!("0x{:X}", range.offset),
+            length_text: format!("0x{:X}", range.len),
+            start_text: format!("0x{:X}", range.offset),
+            end_text: format!("0x{:X}", end),
+            full_length_ff: false,
+        });
+    }
+
+    fn sync_save_range(&mut self, edited: RangeInputMode) {
+        let Some(state) = self.save_range_dialog.as_mut() else {
+            return;
+        };
+        match edited {
+            RangeInputMode::OffsetLength => {
+                if let (Ok(offset), Ok(length)) =
+                    (parse_num(&state.offset_text), parse_num(&state.length_text))
+                    && let Some(end) = offset.checked_add(length)
+                {
+                    state.start_text = format!("0x{offset:X}");
+                    state.end_text = format!("0x{end:X}");
+                }
+            }
+            RangeInputMode::StartEnd => {
+                if let (Ok(start), Ok(end)) =
+                    (parse_num(&state.start_text), parse_num(&state.end_text))
+                    && end >= start
+                {
+                    state.offset_text = format!("0x{start:X}");
+                    state.length_text = format!("0x{:X}", end - start);
+                }
+            }
+        }
+    }
+
+    fn save_range_field_changed(&mut self, field: SaveRangeField, text: String) {
+        let Some(state) = self.save_range_dialog.as_mut() else {
+            return;
+        };
+        match field {
+            SaveRangeField::Offset => {
+                state.offset_text = text;
+                self.sync_save_range(RangeInputMode::OffsetLength);
+            }
+            SaveRangeField::Length => {
+                state.length_text = text;
+                self.sync_save_range(RangeInputMode::OffsetLength);
+            }
+            SaveRangeField::Start => {
+                state.start_text = text;
+                self.sync_save_range(RangeInputMode::StartEnd);
+            }
+            SaveRangeField::End => {
+                state.end_text = text;
+                self.sync_save_range(RangeInputMode::StartEnd);
+            }
+        }
+    }
+
+    fn toggle_save_range_mode(&mut self) {
+        let Some(current) = self.save_range_dialog.as_ref().map(|state| state.mode) else {
+            return;
+        };
+        self.sync_save_range(current);
+        if let Some(state) = self.save_range_dialog.as_mut() {
             state.mode = match current {
                 RangeInputMode::OffsetLength => RangeInputMode::StartEnd,
                 RangeInputMode::StartEnd => RangeInputMode::OffsetLength,
@@ -2139,9 +3241,9 @@ impl OmniProgApp {
             self.push_log("已取消填充".into());
             return;
         }
-        let Some((target, range, value)) = self.fill_dialog_target() else {
+        let Some((target, range, pattern)) = self.fill_dialog_target() else {
             self.fill_dialog = None;
-            self.local_error("填充失败", "范围或字节输入无效");
+            self.local_error("填充失败", "范围或填充值输入无效");
             return;
         };
         let same_view = match target {
@@ -2149,24 +3251,37 @@ impl OmniProgApp {
             HexEditTarget::Security(index) => self.hex_tab == HexTab::Security(index),
         };
         self.fill_dialog = None;
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos() as u64)
+            .unwrap_or(0);
+        let mut filled_range = range;
         match target {
             HexEditTarget::Buffer(region) => {
                 self.service.send(Command::FillBuffer {
                     region,
                     range,
-                    value,
+                    pattern,
+                    seed,
                 });
             }
             HexEditTarget::Security(index) => {
-                self.edit_security_fill(index, range, value);
+                match self.edit_security_fill(index, range, pattern, seed) {
+                    Some(filled) => filled_range = filled,
+                    None => {
+                        self.local_error("填充失败", "安全寄存器填充无效");
+                        return;
+                    }
+                }
             }
         }
         if same_view {
             let len = self.active_view_len();
-            let start = range.offset as usize;
+            let start = filled_range.offset as usize;
             if start < len {
-                let end =
-                    ((range.end().unwrap_or(range.offset) as usize).saturating_sub(1)).min(len - 1);
+                let end = ((filled_range.end().unwrap_or(filled_range.offset) as usize)
+                    .saturating_sub(1))
+                .min(len - 1);
                 self.hex_selection = Some(HexSelection {
                     anchor: start,
                     focus: end.max(start),
@@ -2179,6 +3294,82 @@ impl OmniProgApp {
         let _ = self.hex_focus.request_focus();
     }
 
+    fn save_range_dialog_closed(
+        &mut self,
+        result: ContentDialogResult,
+        context: &ComponentContext<Self>,
+    ) {
+        if result != ContentDialogResult::Primary {
+            self.save_range_dialog = None;
+            self.push_log("已取消保存文件".into());
+            return;
+        }
+        let Some(state) = self.save_range_dialog.take() else {
+            return;
+        };
+        let Some(buffer_len) = self.buffer.as_ref().map(|snapshot| snapshot.chip_size) else {
+            self.local_error("保存文件失败", "缓冲区不可用");
+            return;
+        };
+        let range = match validate_save_range(&state, buffer_len) {
+            Ok(range) => range,
+            Err(err) => {
+                self.local_error("保存文件失败", &err);
+                return;
+            }
+        };
+        self.pending_save_range = Some(range);
+        self.pending_save_source = Some(state.source);
+        self.pending_save_full_length = state.full_length_ff;
+        let suggested_name = if state.full_length_ff {
+            "firmware_full.bin"
+        } else {
+            "firmware.bin"
+        };
+        let _ = SaveFilePicker::new()
+            .title(i18n::tr("保存指定offset段"))
+            .suggested_name(suggested_name)
+            .default_extension("bin")
+            .filter_extensions(i18n::tr("二进制 BIN"), ["bin"])
+            .filter_extensions("Intel HEX", ["hex", "ihex"])
+            .filter_all()
+            .request(context, |result| {
+                Message::SaveFilePicked(result.map_err(|e| e.to_string()))
+            });
+    }
+
+    fn load_at_offset_dialog_closed(&mut self, result: ContentDialogResult) {
+        if result != ContentDialogResult::Primary {
+            self.load_at_offset_dialog = None;
+            self.push_log("已取消加载文件".into());
+            return;
+        }
+        let Some(state) = self.load_at_offset_dialog.take() else {
+            return;
+        };
+        let Some(buffer_len) = self.buffer.as_ref().map(|snapshot| snapshot.chip_size) else {
+            self.local_error("加载文件失败", "缓冲区不可用");
+            return;
+        };
+        match validate_load_at_offset(&state, buffer_len) {
+            Ok(offset) => {
+                self.focus_buffer_view(BufferView::Write);
+                if !matches!(self.hex_tab, HexTab::Main) {
+                    self.hex_tab = HexTab::Main;
+                    self.clear_hex_selection();
+                    self.clamp_hex_window();
+                }
+                self.jump_hex_to_offset(offset);
+                self.service.send(Command::LoadFileAtOffset {
+                    path: state.path,
+                    offset,
+                    insert: state.insert,
+                });
+            }
+            Err(err) => self.local_error("加载文件失败", &err),
+        }
+    }
+
     fn jump_hex_view(&mut self) {
         let start_text = self.range_start_text().to_string();
         let Ok(offset) = parse_num(&start_text) else {
@@ -2189,6 +3380,10 @@ impl OmniProgApp {
             self.local_error("跳转失败", message);
             return;
         };
+        self.jump_hex_to_offset(offset);
+    }
+
+    fn jump_hex_to_offset(&mut self, offset: u64) {
         let total = self.active_row_count();
         let view_len = self.active_view_len();
         if total == 0 || view_len == 0 {
@@ -2204,6 +3399,625 @@ impl OmniProgApp {
             .hex_scroll
             .request_scroll_to(0.0, row as f64 * HEX_ROW_HEIGHT, false, |_| {});
         let _ = self.hex_focus.request_focus();
+    }
+
+    /// Move the live per-tab fields into the saved snapshot slot for the
+    /// active tab. Used only when switching to another tab, after which
+    /// `load_programmer_tab_ui` immediately restores the target snapshot.
+    fn save_programmer_tab_ui(&mut self) {
+        let index = self.active_tab.min(PROGRAMMER_TAB_COUNT - 1);
+        let state = ProgrammerTabUiState {
+            connected: self.connected,
+            connection_summary: std::mem::take(&mut self.connection_summary),
+            transport_index: self.transport_index,
+            profile_index: self.profile_index,
+            spi_speed_index: self.spi_speed_index,
+            spi_speed_applied_index: self.spi_speed_applied_index,
+            spi_speed_dirty: self.spi_speed_dirty,
+            spi_speed_step_count: self.spi_speed_step_count,
+            spi_auto_train: self.spi_auto_train,
+            channel_supported: self.channel_supported,
+            channel_index: self.channel_index,
+            channel_applied_index: self.channel_applied_index,
+            channel_active: self.channel_active,
+            channel_available: self.channel_available,
+            xtw3_mode_index: self.xtw3_mode_index,
+            xtw3_mode_applied_index: self.xtw3_mode_applied_index,
+            xtw3_socket_state: self.xtw3_socket_state,
+            spi_vcc_index: self.spi_vcc_index,
+            spi_vcc_applied_index: self.spi_vcc_applied_index,
+            vcc_override_supported: self.vcc_override_supported,
+            read_boost_enabled: self.read_boost_enabled,
+            read_boost_applied: self.read_boost_applied,
+            read_boost_supported: self.read_boost_supported,
+            write_boost_enabled: self.write_boost_enabled,
+            write_boost_applied: self.write_boost_applied,
+            write_boost_supported: self.write_boost_supported,
+            fast_verify_supported: self.fast_verify_supported,
+            devices: std::mem::take(&mut self.devices),
+            device_index: self.device_index,
+            chip_query: std::mem::take(&mut self.chip_query),
+            family_index: self.family_index,
+            chips: std::mem::take(&mut self.chips),
+            chips_total: self.chips_total,
+            chip_index: self.chip_index,
+            detection_candidates: std::mem::take(&mut self.detection_candidates),
+            candidate_index: self.candidate_index,
+            detection_summary: std::mem::take(&mut self.detection_summary),
+            selected_chip: self.selected_chip.take(),
+            source_details_open: self.source_details_open,
+            channel_ui: std::mem::replace(
+                &mut self.channel_ui,
+                std::array::from_fn(|_| ChannelUiState::default()),
+            ),
+            ui_channel: self.ui_channel,
+            buffer: self.buffer.take(),
+            buffer_view: self.buffer_view,
+            range_mode: self.range_mode,
+            offset_text: std::mem::take(&mut self.offset_text),
+            length_text: std::mem::take(&mut self.length_text),
+            start_text: std::mem::take(&mut self.start_text),
+            end_text: std::mem::take(&mut self.end_text),
+            hex_window_start_row: self.hex_window_start_row,
+            hex_selection: self.hex_selection,
+            hex_pending_nibble: self.hex_pending_nibble,
+            hex_tab: self.hex_tab,
+            security_data: std::mem::take(&mut self.security_data),
+            security_loading: self.security_loading,
+            verify_enabled: self.verify_enabled,
+            differential_write: self.differential_write,
+            skip_blank_write: self.skip_blank_write,
+            xtw_copy_direction: self.xtw_copy_direction,
+            output_title: std::mem::take(&mut self.output_title),
+            output_text: std::mem::take(&mut self.output_text),
+            has_backup: self.has_backup,
+            logs: std::mem::take(&mut self.logs),
+            log_seq: self.log_seq,
+            auto_panel_open: self.auto_panel_open,
+            auto_id_check: self.auto_id_check,
+            auto_sn_check: self.auto_sn_check,
+            auto_erase: self.auto_erase,
+            auto_blank_check: self.auto_blank_check,
+            auto_write: self.auto_write,
+            auto_verify: self.auto_verify,
+            auto_fuse_lock: self.auto_fuse_lock,
+            ext_sn_offset_text: std::mem::take(&mut self.ext_sn_offset_text),
+            ext_sn_value_text: std::mem::take(&mut self.ext_sn_value_text),
+            ext_sn_decrement: self.ext_sn_decrement,
+            ext_fuse_length_text: std::mem::take(&mut self.ext_fuse_length_text),
+            ext_fuse_text: std::mem::take(&mut self.ext_fuse_text),
+            ext_lock_text: std::mem::take(&mut self.ext_lock_text),
+            ext_status: std::mem::take(&mut self.ext_status),
+        };
+        self.programmer_tabs[index] = state;
+    }
+
+    fn load_programmer_tab_ui(&mut self, state: ProgrammerTabUiState) {
+        self.connected = state.connected;
+        self.connection_summary = state.connection_summary;
+        self.transport_index = state.transport_index;
+        self.profile_index = state.profile_index;
+        self.spi_speed_index = state.spi_speed_index;
+        self.spi_speed_applied_index = state.spi_speed_applied_index;
+        self.spi_speed_dirty = state.spi_speed_dirty;
+        self.spi_speed_step_count = state.spi_speed_step_count;
+        self.spi_auto_train = state.spi_auto_train;
+        self.channel_supported = state.channel_supported;
+        self.channel_index = state.channel_index;
+        self.channel_applied_index = state.channel_applied_index;
+        self.channel_active = state.channel_active;
+        self.channel_available = state.channel_available;
+        self.xtw3_mode_index = state.xtw3_mode_index;
+        self.xtw3_mode_applied_index = state.xtw3_mode_applied_index;
+        self.xtw3_socket_state = state.xtw3_socket_state;
+        self.spi_vcc_index = state.spi_vcc_index;
+        self.spi_vcc_applied_index = state.spi_vcc_applied_index;
+        self.vcc_override_supported = state.vcc_override_supported;
+        self.read_boost_enabled = state.read_boost_enabled;
+        self.read_boost_applied = state.read_boost_applied;
+        self.read_boost_supported = state.read_boost_supported;
+        self.write_boost_enabled = state.write_boost_enabled;
+        self.write_boost_applied = state.write_boost_applied;
+        self.write_boost_supported = state.write_boost_supported;
+        self.fast_verify_supported = state.fast_verify_supported;
+        self.devices = state.devices;
+        self.device_index = state.device_index;
+        self.chip_query = state.chip_query;
+        self.family_index = state.family_index;
+        self.chips = state.chips;
+        self.chips_total = state.chips_total;
+        self.chip_index = state.chip_index;
+        self.detection_candidates = state.detection_candidates;
+        self.candidate_index = state.candidate_index;
+        self.detection_summary = state.detection_summary;
+        self.selected_chip = state.selected_chip;
+        self.source_details_open = state.source_details_open;
+        self.channel_ui = state.channel_ui;
+        self.ui_channel = state.ui_channel.min(1);
+        self.buffer = state.buffer;
+        self.buffer_view = state.buffer_view;
+        self.range_mode = state.range_mode;
+        self.offset_text = state.offset_text;
+        self.length_text = state.length_text;
+        self.start_text = state.start_text;
+        self.end_text = state.end_text;
+        self.hex_window_start_row = state.hex_window_start_row;
+        self.hex_selection = state.hex_selection;
+        self.hex_pending_nibble = state.hex_pending_nibble;
+        self.hex_tab = state.hex_tab;
+        self.security_data = state.security_data;
+        self.security_loading = state.security_loading;
+        self.verify_enabled = state.verify_enabled;
+        self.differential_write = state.differential_write;
+        self.skip_blank_write = state.skip_blank_write;
+        self.xtw_copy_direction = state.xtw_copy_direction;
+        self.output_title = state.output_title;
+        self.output_text = state.output_text;
+        self.has_backup = state.has_backup;
+        self.logs = state.logs;
+        self.log_seq = state.log_seq;
+        self.auto_panel_open = state.auto_panel_open;
+        self.auto_id_check = state.auto_id_check;
+        self.auto_sn_check = state.auto_sn_check;
+        self.auto_erase = state.auto_erase;
+        self.auto_blank_check = state.auto_blank_check;
+        self.auto_write = state.auto_write;
+        self.auto_verify = state.auto_verify;
+        self.auto_fuse_lock = state.auto_fuse_lock;
+        self.ext_sn_offset_text = state.ext_sn_offset_text;
+        self.ext_sn_value_text = state.ext_sn_value_text;
+        self.ext_sn_decrement = state.ext_sn_decrement;
+        self.ext_fuse_length_text = state.ext_fuse_length_text;
+        self.ext_fuse_text = state.ext_fuse_text;
+        self.ext_lock_text = state.ext_lock_text;
+        self.ext_status = state.ext_status;
+        self.chip_list_width = chip_candidate_list_width(&self.chips);
+    }
+
+    fn reset_programmer_tab_transients(&mut self, preserve_busy: bool) {
+        self.chip_searches.clear();
+        self.chip_dropdown_open = false;
+        self.chip_list_highlight = None;
+        self.chip_list_view_start = 0;
+        self.chip_list_focus_within = false;
+        self.chip_list_window_start = 0;
+        self.chip_list_focus_pending = false;
+        self.chip_list_focus_timer = None;
+        self.chip_search_timer = None;
+        self.chip_live_open = false;
+        {
+            let mut bridge = self.chip_list_scroll_bridge.borrow_mut();
+            bridge.bounds = ChipWindowBounds::default();
+            bridge.last_first_row = 0;
+            bridge.pending = false;
+        }
+        self.hex_scroll_timer = None;
+        self.hex_dragging = false;
+        self.hex_drag = None;
+        self.hex_drag_timer = None;
+        {
+            let mut bridge = self.hex_scroll_bridge.borrow_mut();
+            bridge.bounds = HexWindowBounds::default();
+            bridge.latest = None;
+            bridge.pending = false;
+            bridge.cooldown = false;
+        }
+        if !preserve_busy {
+            self.busy = false;
+            self.firmware_updating = false;
+            self.cancel_requested = false;
+            self.progress = 0.0;
+            self.progress_text = "就绪".into();
+            self.progress_elapsed_ms = 0;
+            self.progress_eta_ms = None;
+            self.progress_rate_bytes_per_sec = None;
+            self.progress_read_rate = None;
+            self.progress_write_rate = None;
+            self.progress_read_active = false;
+            self.progress_write_active = false;
+            self.progress_status_word = "就绪".into();
+            self.clear_pause_tracking();
+            self.progress_offset = None;
+            self.progress_segment = None;
+            self.progress_chip_size = None;
+            windows_shell::clear_taskbar_progress(self.window_hwnd);
+            self.info = None;
+            self.pending_confirm = None;
+            self.pending_save_range = None;
+            self.pending_save_source = None;
+            self.pending_save_full_length = false;
+            self.confirm = None;
+            self.xtw_firmware_confirm = None;
+            self.xtw3_firmware_confirm = None;
+            self.xtw_read_boost_risk = None;
+            self.fill_dialog = None;
+            self.save_range_dialog = None;
+            self.load_at_offset_dialog = None;
+            self.pattern_check_dialog = None;
+            self.buffer_shrink = None;
+            self.ch341a_1v8_warning = None;
+            self.ext_dialog_open = false;
+            self.ext_pending_action = None;
+            self.auto_queue.clear();
+            self.auto_range = None;
+            self.auto_current = None;
+            self.pending_auto_write_notice = None;
+            self.auto_started_at = None;
+            self.batch_burn_enabled = false;
+            self.batch_cycle_active = false;
+            self.batch_probe_pending = false;
+            self.batch_auto_pending = false;
+            self.batch_auto_schedule = false;
+            self.batch_poll_timer = None;
+            self.batch_auto_timer = None;
+        }
+        self.log_metrics = ScrollViewMetrics::default();
+        self.detail_metrics = ScrollViewMetrics::default();
+        self.log_follow = true;
+        self.detail_follow = true;
+        self.log_scroll_pending = true;
+        self.detail_scroll_pending = true;
+    }
+
+    /// Start connecting the next scanned candidate. Successful connections
+    /// consume target tab 0,1,2,3 in order; failed candidates retry the same
+    /// tab with the next device.
+    fn advance_auto_probe(&mut self) {
+        if !self.auto_probe_active
+            || self.auto_probe_waiting_tab.is_some()
+            || self.auto_probe_finish_after_switch
+        {
+            return;
+        }
+        if self.auto_probe_queue.is_empty() {
+            self.finish_auto_probe_after_attempt();
+            return;
+        }
+        if !self.auto_probe_single && self.auto_probe_successes >= PROGRAMMER_TAB_COUNT {
+            let skipped = self.auto_probe_queue.len();
+            self.push_log(format!(
+                "自动探测: 已占用全部 {} 个标签页，其余 {} 台设备未分配",
+                PROGRAMMER_TAB_COUNT, skipped
+            ));
+            self.auto_probe_queue.clear();
+            self.finish_auto_probe_after_attempt();
+            return;
+        }
+        let target = auto_probe_next_tab(
+            self.active_tab,
+            self.auto_probe_target_tab,
+            self.auto_probe_single,
+        );
+        if target != self.active_tab {
+            self.auto_probe_waiting_tab = Some(target);
+            self.service.send(Command::SwitchTab { tab: target });
+            return;
+        }
+        self.start_auto_probe_candidate();
+    }
+
+    fn start_auto_probe_candidate(&mut self) {
+        let Some(candidate) = self.auto_probe_queue.pop_front() else {
+            self.finish_auto_probe_after_attempt();
+            return;
+        };
+        self.auto_probe_current_summary = candidate.summary.clone();
+        let transport_index = backend_transport_index(candidate.backend);
+        let profiles = profiles_for_transport(transport_index);
+        let profile_index = profiles
+            .iter()
+            .position(|profile| profile.id == candidate.profile_id)
+            .unwrap_or(0);
+        let profile_id = profiles
+            .get(profile_index)
+            .map(|profile| profile.id.to_string())
+            .unwrap_or_else(|| profiles[0].id.to_string());
+        self.push_log(format!(
+            "自动探测: 正在连接 {}（标签页 {}）",
+            candidate.summary,
+            self.active_tab + 1
+        ));
+        self.mark_disconnected_ui(true);
+        let previous = self.transport_index;
+        self.transport_index = transport_index;
+        self.reset_spi_speed_for_transport(previous, self.transport_index);
+        self.profile_index = profile_index;
+        self.devices = candidate.devices;
+        let selected = candidate.device_position.saturating_add(1);
+        self.device_index = Some(if selected <= self.devices.len() {
+            selected
+        } else {
+            0
+        });
+        self.xtw_read_boost_risk = None;
+        self.ch341a_1v8_warning = None;
+        self.auto_probe_step_success = None;
+        if self.transport_index == 9 {
+            // Keep the worker tab's EZP2025 speed aligned with the UI state
+            // before the new tab's connection applies it.
+            self.service.send(Command::SetSpeedIndex {
+                index: self.spi_speed_index.min(7) as u8,
+            });
+        }
+        self.service.send(Command::Connect {
+            mock: false,
+            backend: candidate.backend,
+            profile_id,
+            device: Some(candidate.device_index),
+            device_id: Some(candidate.device_id),
+        });
+    }
+
+    fn complete_auto_probe_attempt(&mut self) {
+        if !self.auto_probe_active {
+            return;
+        }
+        let Some(success) = self.auto_probe_step_success.take() else {
+            return;
+        };
+        if success {
+            self.auto_probe_successes += 1;
+            self.auto_probe_assignments
+                .push((self.active_tab + 1, self.auto_probe_current_summary.clone()));
+            if !self.auto_probe_single {
+                self.auto_probe_target_tab = self.auto_probe_target_tab.saturating_add(1);
+            }
+        }
+        self.advance_auto_probe();
+    }
+
+    fn finish_auto_probe_after_attempt(&mut self) {
+        if self.auto_probe_successes == 0 {
+            let total = self.auto_probe_total;
+            if total > 0 {
+                self.push_log(format!(
+                    "自动探测: 已发现 {total} 台编程器设备，但均无法打开，回退到 Mock 模拟器"
+                ));
+            }
+            self.start_auto_probe_mock_fallback();
+            return;
+        }
+        // Finish on the first assigned tab (tab 1) so the remaining occupied
+        // tabs stay visible in their light-blue occupied state.
+        if !self.auto_probe_single
+            && let Some(first) = self
+                .auto_probe_assignments
+                .first()
+                .map(|(tab, _)| tab.saturating_sub(1))
+            && first != self.active_tab
+        {
+            self.auto_probe_finish_after_switch = true;
+            self.service.send(Command::SwitchTab { tab: first });
+            return;
+        }
+        self.complete_auto_probe();
+    }
+
+    fn start_auto_probe_mock_fallback(&mut self) {
+        self.auto_probe_active = false;
+        self.auto_probe_queue.clear();
+        self.auto_probe_waiting_tab = None;
+        self.auto_probe_finish_after_switch = false;
+        self.auto_probe_step_success = None;
+        self.auto_probe_advance_pending = false;
+        self.auto_probe_current_summary.clear();
+        self.auto_probe_assignments.clear();
+        self.mark_disconnected_ui(true);
+        self.transport_index = 0;
+        self.profile_index = 0;
+        self.devices.clear();
+        self.device_index = Some(0);
+        self.xtw_read_boost_risk = None;
+        self.ch341a_1v8_warning = None;
+        let profile_id = profiles_for_transport(0)
+            .first()
+            .map(|profile| profile.id)
+            .unwrap_or("ch341a_3v3")
+            .to_string();
+        self.service.send(Command::Connect {
+            mock: true,
+            backend: DriverBackend::WinUsb,
+            profile_id,
+            device: None,
+            device_id: None,
+        });
+    }
+
+    fn complete_auto_probe(&mut self) {
+        let successes = self.auto_probe_successes;
+        self.auto_probe_active = false;
+        self.auto_probe_queue.clear();
+        self.auto_probe_waiting_tab = None;
+        self.auto_probe_finish_after_switch = false;
+        self.auto_probe_step_success = None;
+        self.auto_probe_advance_pending = false;
+        self.busy = false;
+        self.firmware_updating = false;
+        self.cancel_requested = false;
+        self.progress = 0.0;
+        self.progress_text = "就绪".into();
+        self.progress_elapsed_ms = 0;
+        self.progress_eta_ms = None;
+        self.progress_rate_bytes_per_sec = None;
+        self.reset_overall_progress();
+        self.info = None;
+        if successes > 1 {
+            self.push_log(format!(
+                "自动探测完成: 已连接 {successes} 台编程器并分配到标签页 1-{successes}"
+            ));
+            let assignments = std::mem::take(&mut self.auto_probe_assignments);
+            for (tab, summary) in assignments {
+                self.push_log(format!("标签页 {tab}: {summary}"));
+            }
+        }
+        self.auto_probe_assignments.clear();
+        self.auto_probe_current_summary.clear();
+        if self
+            .selected_chip
+            .as_ref()
+            .is_some_and(|chip| chip.voltage == Voltage::V1_8)
+        {
+            self.maybe_sync_1v8_profile_for_selected_chip();
+        }
+        if self.chips.is_empty() {
+            self.request_chip_search(ChipSearchIntent::Passive);
+        }
+    }
+
+    fn begin_auto_probe(&mut self) {
+        if self.busy || self.auto_probe_active {
+            return;
+        }
+        let profiles = profiles_for_transport(self.transport_index);
+        let profile = profiles.get(self.profile_index).unwrap_or(&profiles[0]);
+        self.auto_probe_active = true;
+        self.auto_probe_queue.clear();
+        self.auto_probe_total = 0;
+        self.auto_probe_single = false;
+        self.auto_probe_target_tab = 0;
+        self.auto_probe_successes = 0;
+        self.auto_probe_step_success = None;
+        self.auto_probe_advance_pending = false;
+        self.auto_probe_waiting_tab = None;
+        self.auto_probe_finish_after_switch = false;
+        self.auto_probe_current_summary.clear();
+        self.auto_probe_assignments.clear();
+        self.info = None;
+        self.start_busy("自动探测");
+        self.service.send(Command::AutoConnect {
+            profile_id: profile.id.to_string(),
+        });
+    }
+
+    fn can_switch_programmer_tabs(&self) -> bool {
+        !self.busy
+            && !self.firmware_updating
+            && self.tab_switch_pending.is_none()
+            && self.chip_searches.is_empty()
+            && self.pending_confirm.is_none()
+            && self.confirm.is_none()
+            && self.fill_dialog.is_none()
+            && self.pattern_check_dialog.is_none()
+            && self.buffer_shrink.is_none()
+            && self.ch341a_1v8_warning.is_none()
+            && self.xtw_firmware_confirm.is_none()
+            && self.xtw3_firmware_confirm.is_none()
+            && self.xtw_read_boost_risk.is_none()
+            && !self.ext_dialog_open
+            && !self.batch_burn_enabled
+    }
+
+    fn switch_to_programmer_tab_ui(
+        &mut self,
+        tab: usize,
+        worker_connected: bool,
+        preserve_busy: bool,
+    ) {
+        let tab = tab.min(PROGRAMMER_TAB_COUNT - 1);
+        self.tab_switch_pending = None;
+        if tab == self.active_tab {
+            return;
+        }
+        self.save_programmer_tab_ui();
+        let state = std::mem::take(&mut self.programmer_tabs[tab]);
+        self.load_programmer_tab_ui(state);
+        self.active_tab = tab;
+        self.reset_programmer_tab_transients(preserve_busy);
+        if !worker_connected && self.connected {
+            self.mark_disconnected_ui(preserve_busy);
+        }
+        if !preserve_busy {
+            let start_row = self.hex_window_start_row;
+            let _ = self.hex_scroll.request_scroll_to(
+                0.0,
+                start_row as f64 * HEX_ROW_HEIGHT,
+                false,
+                |_| {},
+            );
+            if self.chips.is_empty() {
+                self.request_chip_search(ChipSearchIntent::Passive);
+            }
+        }
+    }
+
+    fn programmer_tab_has_programmer(&self, index: usize) -> bool {
+        let index = index.min(PROGRAMMER_TAB_COUNT - 1);
+        let (connected, transport_index) = if index == self.active_tab {
+            (self.connected, self.transport_index)
+        } else {
+            let state = &self.programmer_tabs[index];
+            (state.connected, state.transport_index)
+        };
+        connected && transport_index != 0
+    }
+
+    fn programmer_tab_tooltip(&self, index: usize) -> String {
+        let (connected, summary) = if index == self.active_tab {
+            (self.connected, self.connection_summary.as_str())
+        } else {
+            let state = &self.programmer_tabs[index.min(PROGRAMMER_TAB_COUNT - 1)];
+            (state.connected, state.connection_summary.as_str())
+        };
+        let detail = if connected {
+            i18n::string(summary)
+        } else {
+            i18n::tr("未连接").to_string()
+        };
+        format!("{} {}：{}", i18n::tr("编程器标签页"), index + 1, detail)
+    }
+
+    /// Selecting a 1.8 V chip on a CH341A or CH347 maps to the matching 1.8 V
+    /// adapter profile and raises the same physical-adapter warning dialog.
+    fn maybe_sync_1v8_profile_for_selected_chip(&mut self) {
+        if self.auto_probe_active {
+            return;
+        }
+        let Some(profile_id) = one_point_eight_profile_id(self.transport_index) else {
+            return;
+        };
+        let profiles = profiles_for_transport(self.transport_index);
+        let Some(index) = profiles.iter().position(|profile| profile.id == profile_id) else {
+            return;
+        };
+        if self.profile_index != index && self.ch341a_1v8_warning.is_none() {
+            self.ch341a_1v8_warning = Some(index);
+        }
+    }
+
+    fn mark_disconnected_ui(&mut self, preserve_busy: bool) {
+        self.stop_batch_burn("连接已断开");
+        self.connected = false;
+        self.connection_summary = "未连接".into();
+        if !preserve_busy {
+            self.busy = false;
+            self.firmware_updating = false;
+            self.cancel_requested = false;
+            self.progress = 0.0;
+            self.progress_text = String::new();
+            self.progress_elapsed_ms = 0;
+            self.progress_eta_ms = None;
+            self.progress_rate_bytes_per_sec = None;
+            self.reset_overall_progress();
+        }
+        self.security_loading = None;
+        self.security_data.fill(None);
+        self.read_boost_supported = false;
+        self.read_boost_applied = false;
+        self.write_boost_supported = false;
+        self.write_boost_applied = false;
+        self.fast_verify_supported = false;
+        self.vcc_override_supported = false;
+        self.channel_supported = false;
+        self.channel_active = None;
+        self.channel_available = [false; 2];
+        self.channel_applied_index = 0;
+        self.xtw3_socket_state = None;
+        self.xtw3_mode_applied_index = 0;
+        self.spi_vcc_applied_index = 0;
+        self.xtw_read_boost_risk = None;
+        // The next firmware is unknown, so only offer the steps every
+        // 0x3A implementation takes.
+        self.set_spi_speed_step_count(SpiSpeed::XTW5_UNIVERSAL_STEPS);
     }
 
     fn save_channel_ui(&mut self) {
@@ -2282,15 +4096,6 @@ impl OmniProgApp {
                     self.push_log(format!("发现 {found} 台设备"));
                 }
             }
-            Event::TransportSelected {
-                transport_index,
-                devices,
-            } => {
-                self.transport_index = transport_index.min(4);
-                self.profile_index = 0;
-                self.devices = devices;
-                self.device_index = Some(0);
-            }
             Event::Connected {
                 summary,
                 write_boost_supported,
@@ -2301,20 +4106,37 @@ impl OmniProgApp {
                 channel_setting,
                 channel_active,
                 channel_available,
+                low_spi_speed_supported,
             } => {
+                let preserve_auto_probe = self.auto_probe_active;
                 let was_firmware_updating = self.firmware_updating;
+                let next_ui_channel = if channel_supported && self.transport_index == 4 {
+                    channel_active.unwrap_or(0)
+                } else {
+                    0
+                };
+                self.ensure_ui_channel(next_ui_channel);
                 self.connected = true;
                 self.connection_summary = summary.clone();
-                self.busy = false;
-                self.firmware_updating = false;
-                self.cancel_requested = false;
-                self.progress = 0.0;
-                self.progress_text = "就绪".into();
-                self.progress_elapsed_ms = 0;
-                self.progress_eta_ms = None;
-                self.progress_rate_bytes_per_sec = None;
-                self.reset_overall_progress();
-                self.info = None;
+                if self.transport_index == 4 {
+                    self.set_spi_speed_step_count(if low_spi_speed_supported {
+                        SpiSpeed::ALL.len()
+                    } else {
+                        SpiSpeed::XTW5_UNIVERSAL_STEPS
+                    });
+                }
+                if !preserve_auto_probe {
+                    self.busy = false;
+                    self.firmware_updating = false;
+                    self.cancel_requested = false;
+                    self.progress = 0.0;
+                    self.progress_text = "就绪".into();
+                    self.progress_elapsed_ms = 0;
+                    self.progress_eta_ms = None;
+                    self.progress_rate_bytes_per_sec = None;
+                    self.reset_overall_progress();
+                    self.info = None;
+                }
                 self.security_loading = None;
                 self.security_data.fill(None);
                 if self.spi_auto_train {
@@ -2389,40 +4211,71 @@ impl OmniProgApp {
                     let vcc = Self::spi_vcc_from_index(self.spi_vcc_index);
                     self.service.send(Command::SetXtwVcc { vcc });
                 }
-                if self.transport_index == 4 && !self.spi_auto_train && self.spi_speed_dirty {
-                    let speed = SpiSpeed::ALL[self.spi_speed_index.min(SpiSpeed::ALL.len() - 1)];
+                if matches!(self.transport_index, 4..=6)
+                    && !self.spi_auto_train
+                    && self.spi_speed_dirty
+                {
+                    let speed = self.spi_speed_catalog()
+                        [self.spi_speed_index.min(self.spi_speed_catalog().len() - 1)];
                     self.service.send(Command::SetSpiSpeed { speed });
+                }
+                if self.transport_index == 7 {
+                    self.xtw3_socket_state = None;
+                    self.xtw3_mode_applied_index = 0;
+                    if self.xtw3_mode_index != 0
+                        && let Some(mode) = SocketMode::from_selector_index(self.xtw3_mode_index)
+                    {
+                        self.service.send(Command::SetXtw3Mode { mode });
+                    }
+                } else {
+                    self.xtw3_socket_state = None;
                 }
                 if !was_firmware_updating {
                     self.maybe_start_auto_train();
                 }
+                if preserve_auto_probe {
+                    self.auto_probe_step_success = Some(true);
+                    self.auto_probe_advance_pending = true;
+                }
+            }
+            Event::AutoProbeDevices { devices, total } => {
+                if !self.auto_probe_active {
+                    return;
+                }
+                self.auto_probe_total = total;
+                if devices.is_empty() {
+                    self.start_auto_probe_mock_fallback();
+                    return;
+                }
+                self.auto_probe_single = devices.len() == 1;
+                self.auto_probe_target_tab = if self.auto_probe_single {
+                    self.active_tab
+                } else {
+                    0
+                };
+                self.auto_probe_queue = devices.into_iter().collect();
+                self.advance_auto_probe();
+            }
+            Event::TabSwitched { tab, connected } => {
+                let preserve_busy = self.auto_probe_active;
+                self.switch_to_programmer_tab_ui(tab, connected, preserve_busy);
+                if self.auto_probe_active {
+                    if self.auto_probe_waiting_tab == Some(tab) {
+                        self.auto_probe_waiting_tab = None;
+                        self.start_auto_probe_candidate();
+                    } else if self.auto_probe_finish_after_switch && self.active_tab == tab {
+                        self.auto_probe_finish_after_switch = false;
+                        self.complete_auto_probe();
+                    }
+                }
             }
             Event::Disconnected => {
-                self.connected = false;
-                self.connection_summary = "未连接".into();
-                self.busy = false;
-                self.firmware_updating = false;
-                self.cancel_requested = false;
-                self.progress = 0.0;
-                self.progress_text = String::new();
-                self.progress_elapsed_ms = 0;
-                self.progress_eta_ms = None;
-                self.progress_rate_bytes_per_sec = None;
-                self.reset_overall_progress();
-                self.security_loading = None;
-                self.security_data.fill(None);
-                self.read_boost_supported = false;
-                self.read_boost_applied = false;
-                self.write_boost_supported = false;
-                self.write_boost_applied = false;
-                self.fast_verify_supported = false;
-                self.vcc_override_supported = false;
-                self.channel_supported = false;
-                self.channel_active = None;
-                self.channel_available = [false; 2];
-                self.channel_applied_index = 0;
-                self.spi_vcc_applied_index = 0;
-                self.xtw_read_boost_risk = None;
+                let preserve_auto_probe = self.auto_probe_active;
+                self.mark_disconnected_ui(preserve_auto_probe);
+                if preserve_auto_probe {
+                    self.auto_probe_step_success = Some(false);
+                    self.auto_probe_advance_pending = true;
+                }
             }
             Event::XtwVccApplied { vcc, ok } => {
                 let index = Self::spi_vcc_index_of(vcc);
@@ -2433,7 +4286,7 @@ impl OmniProgApp {
                 }
             }
             Event::SpiSpeedApplied { speed, ok } => {
-                let Some(index) = SpiSpeed::ALL.iter().position(|s| *s == speed) else {
+                let Some(index) = self.spi_speed_catalog().iter().position(|s| *s == speed) else {
                     return;
                 };
                 if ok {
@@ -2449,14 +4302,21 @@ impl OmniProgApp {
                 }
             }
             Event::SpiTrainingFinished { speed, read_boost } => {
-                if let Some(index) = SpiSpeed::ALL.iter().position(|s| *s == speed) {
+                if let Some(index) = self.spi_speed_catalog().iter().position(|s| *s == speed) {
                     self.spi_speed_index = index;
                     self.spi_speed_applied_index = index;
                     self.spi_speed_dirty = false;
                 }
-                let read_boost = read_boost && self.xtw_channel_allows_boost();
+                let read_boost =
+                    read_boost && self.transport_index == 4 && self.xtw_channel_allows_boost();
                 self.read_boost_enabled = read_boost;
                 self.read_boost_applied = read_boost;
+            }
+            Event::SpeedIndexTrainingFinished { index } => {
+                let index = usize::from(index).min(EZP_SPEED_LABELS.len() - 1);
+                self.spi_speed_index = index;
+                self.spi_speed_applied_index = index;
+                self.spi_speed_dirty = false;
             }
             Event::SpiTrainingFailed => {
                 if self.spi_auto_train {
@@ -2522,48 +4382,125 @@ impl OmniProgApp {
                     }
                 }
             }
+            Event::Xtw3ModeApplied { mode, state, ok } => {
+                let selector = mode.selector_index();
+                if !ok && self.xtw3_mode_index == selector {
+                    self.xtw3_mode_index = self.xtw3_mode_applied_index;
+                }
+                if ok && self.transport_index == 7 {
+                    self.xtw3_mode_index = selector;
+                    self.xtw3_mode_applied_index = selector;
+                    if state.is_some() {
+                        self.xtw3_socket_state = state;
+                    }
+                }
+            }
+            Event::Xtw3SocketStatus { state } => {
+                if self.transport_index == 7 {
+                    self.xtw3_socket_state = Some(state);
+                }
+            }
             Event::XtwFirmwareUpdated { ok } => {
                 self.firmware_updating = false;
-                if ok && self.transport_index == 4 {
-                    if self.spi_auto_train {
+                if ok && matches!(self.transport_index, 4 | 5) && self.spi_speed_dirty {
+                    if self.transport_index == 4 && self.spi_auto_train {
                         self.spi_speed_dirty = false;
                         self.maybe_start_auto_train();
                     } else {
                         self.spi_speed_dirty = true;
                         if self.connected {
-                            let speed =
-                                SpiSpeed::ALL[self.spi_speed_index.min(SpiSpeed::ALL.len() - 1)];
+                            let speed = self.spi_speed_catalog()
+                                [self.spi_speed_index.min(self.spi_speed_catalog().len() - 1)];
                             self.service.send(Command::SetSpiSpeed { speed });
                         }
                     }
                 }
             }
             Event::Error { title, message } => {
-                self.busy = false;
-                self.firmware_updating = false;
-                self.cancel_requested = false;
-                self.security_loading = None;
-                self.progress_text = format!("{title}: {message}");
-                self.show_info(&title, &message, InfoBarSeverity::Error);
-                self.update_output(title, message);
+                if self.auto_probe_active {
+                    // Per-device failure: Worker already logged it; keep the
+                    // sequential assignment running and wait for Disconnected.
+                    self.security_loading = None;
+                } else {
+                    self.busy = false;
+                    self.firmware_updating = false;
+                    self.cancel_requested = false;
+                    self.security_loading = None;
+                    self.progress_read_active = false;
+                    self.progress_write_active = false;
+                    self.progress_status_word = "失败".into();
+                    self.clear_pause_tracking();
+                    windows_shell::clear_taskbar_progress(self.window_hwnd);
+                    self.progress_text = format!("{title}: {message}");
+                    self.show_info(&title, &message, InfoBarSeverity::Error);
+                    self.update_output(title, message);
+                }
             }
             Event::Log(line) => self.push_log(line),
             Event::Chips { items, total } => {
+                let intent = self
+                    .chip_searches
+                    .pop_front()
+                    .unwrap_or(ChipSearchIntent::Passive);
+                self.chip_list_width = chip_candidate_list_width(&items);
                 self.chips = items;
                 self.chips_total = total;
+                self.chip_list_window_start = 0;
+                {
+                    let mut bridge = self.chip_list_scroll_bridge.borrow_mut();
+                    bridge.bounds = ChipWindowBounds::default();
+                    bridge.last_first_row = 0;
+                    bridge.pending = false;
+                }
                 self.chip_index = self
                     .selected_chip
                     .as_ref()
                     .and_then(|sel| self.chips.iter().position(|row| row.id == sel.id));
-                if std::mem::take(&mut self.search_open_pending) {
-                    if self.chips.len() == 1 {
-                        if self.chip_index != Some(0) {
+                match intent {
+                    ChipSearchIntent::Passive => {}
+                    ChipSearchIntent::Manual => {
+                        if self.chips.len() == 1 {
                             let id = self.chips[0].id;
-                            self.service.send(Command::SelectChip(id));
+                            self.chip_index = Some(0);
+                            self.set_chip_dropdown_open(false);
+                            if self.selected_chip.as_ref().map(|row| row.id) != Some(id) {
+                                self.service.send(Command::SelectChip(id));
+                            }
+                        } else if self.chips.len() > 1 {
+                            // Open below the field and focus the list so Up/Down
+                            // + Enter pick immediately, as the old ComboBox did.
+                            self.chip_list_highlight = self
+                                .chip_index
+                                .filter(|index| *index < self.chips.len())
+                                .or(Some(0));
+                            self.chip_live_open = false;
+                            self.chip_dropdown_open = true;
+                            self.chip_list_focus_pending = true;
+                            self.chip_list_focus_within = false;
+                            self.chip_list_view_start = 0;
+                            if let Some(index) = self.chip_list_highlight {
+                                let start = self.chip_scroll_start_for(index);
+                                self.scroll_chip_list_to(start);
+                            }
                         }
-                    } else if self.chips.len() > 1 {
-                        self.chip_dropdown_open = true;
-                        self.focus_chip_combo = true;
+                    }
+                    ChipSearchIntent::Live => {
+                        // A response that lands after the query dropped below
+                        // the live-search threshold must not reopen the list.
+                        if self.chips.is_empty()
+                            || self.chip_query.trim().chars().count() < LIVE_CHIP_SEARCH_MIN_CHARS
+                        {
+                            self.set_chip_dropdown_open(false);
+                        } else {
+                            // Open (or refresh) below the field while the user
+                            // types. Focus stays in the query box and a sole
+                            // live match is not auto-selected.
+                            self.chip_list_highlight = None;
+                            self.chip_live_open = true;
+                            self.chip_dropdown_open = true;
+                            self.chip_list_focus_within = false;
+                            self.scroll_chip_list_to(0);
+                        }
                     }
                 }
             }
@@ -2590,7 +4527,11 @@ impl OmniProgApp {
                     self.source_details_open = false;
                     self.reset_overall_progress();
                 }
+                let chip_is_1v8 = chip.voltage == Voltage::V1_8;
                 self.selected_chip = Some(chip);
+                if chip_is_1v8 {
+                    self.maybe_sync_1v8_profile_for_selected_chip();
+                }
                 if !same_chip {
                     if self.transport_index == 4
                         && self.connected
@@ -2613,8 +4554,8 @@ impl OmniProgApp {
                 self.candidate_index = None;
                 self.detection_candidates.clear();
                 self.detection_summary.clear();
-                self.buffer = None;
-                self.buffer_view = BufferView::Write;
+                // Clearing the chip selection never discards the read/write
+                // buffers; a new chip selection applies the capacity rules.
                 self.security_data.clear();
                 self.security_loading = None;
                 self.has_backup = false;
@@ -2623,6 +4564,34 @@ impl OmniProgApp {
                 self.clear_hex_selection();
                 self.hex_window_start_row = 0;
                 self.fill_dialog = None;
+                self.save_range_dialog = None;
+                self.load_at_offset_dialog = None;
+            }
+            Event::BufferShrinkPrompt {
+                channel,
+                chip_name,
+                old_size,
+                new_size,
+            } => {
+                self.ensure_ui_channel(channel);
+                if self.auto_probe_active {
+                    // Keep the assignment sequence non-modal: preserve the
+                    // leading part of the existing buffers and continue.
+                    self.service
+                        .send(Command::ResolveBufferShrink { keep_prefix: true });
+                    self.push_log(format!(
+                        "自动探测: 标签页 {} 检测到更小芯片 {} ({})，保留缓冲区前半部分",
+                        self.active_tab + 1,
+                        chip_name,
+                        fmt_size(new_size)
+                    ));
+                } else {
+                    self.buffer_shrink = Some(BufferShrinkState {
+                        chip_name,
+                        old_size,
+                        new_size,
+                    });
+                }
             }
             Event::Detection {
                 channel,
@@ -2648,12 +4617,61 @@ impl OmniProgApp {
                         .position(|row| row.id == selected.id)
                 });
             }
+            Event::PresenceProbe { present } => {
+                if !self.batch_burn_enabled || !self.batch_probe_pending {
+                    return;
+                }
+                self.batch_probe_pending = false;
+                if present {
+                    if !self.batch_cycle_active {
+                        self.batch_cycle_active = true;
+                        self.push_log("批量烧录: 检测到芯片，开始执行自动序列".into());
+                        self.batch_auto_pending = true;
+                        self.batch_auto_schedule = true;
+                    }
+                } else if self.batch_cycle_active {
+                    self.batch_cycle_active = false;
+                    self.batch_auto_pending = false;
+                    self.batch_auto_timer = None;
+                    self.push_log("批量烧录: 芯片已移除，等待放入下一颗芯片".into());
+                }
+            }
+            Event::FuseRead { kind, data } => {
+                let hex = format_hex_bytes(&data);
+                match kind {
+                    FuseKind::Fuse => {
+                        self.ext_fuse_text = hex.clone();
+                        self.ext_fuse_length_text = data.len().to_string();
+                        self.ext_status = format!("读取熔丝完成: {hex}");
+                    }
+                    FuseKind::Lock => {
+                        self.ext_lock_text = hex.clone();
+                        self.ext_status = format!("读取加密位完成: {hex}");
+                    }
+                }
+            }
+            Event::ChipIdRead { data } => {
+                let hex = format_hex_bytes(&data);
+                let value = if data.len() >= 3 {
+                    format!(" (ID = 0x{:02X}{:02X}{:02X})", data[0], data[1], data[2])
+                } else {
+                    String::new()
+                };
+                self.ext_status = format!("芯片 ID: {hex}{value}");
+            }
             Event::I2cProbe { summary } => {
                 self.update_output("I2C 探测", summary.clone());
                 self.info = None;
             }
             Event::Buffer { channel, snapshot } => {
                 self.ensure_ui_channel(channel);
+                if self
+                    .buffer_shrink
+                    .as_ref()
+                    .is_some_and(|shrink| snapshot.chip_size == shrink.new_size)
+                {
+                    self.buffer_shrink = None;
+                }
                 let layer_changed = self.buffer.as_ref().is_none_or(|old| {
                     old.chip_size != snapshot.chip_size || old.spare_size != snapshot.spare_size
                 });
@@ -2698,7 +4716,16 @@ impl OmniProgApp {
                 self.progress_elapsed_ms = 0;
                 self.progress_eta_ms = None;
                 self.progress_rate_bytes_per_sec = None;
+                self.clear_pause_tracking();
                 self.start_overall_progress();
+                self.progress_status_word = status_word_from_label(&label).to_string();
+            }
+            Event::WriteCompleted(notice) => {
+                if self.auto_range.is_some() || self.auto_current.is_some() {
+                    self.pending_auto_write_notice = Some(notice);
+                } else {
+                    self.notify_background_write(&notice, notice.elapsed_ms);
+                }
             }
             Event::Progress {
                 phase,
@@ -2721,11 +4748,36 @@ impl OmniProgApp {
                 self.progress_elapsed_ms = elapsed_ms;
                 self.progress_eta_ms = eta_ms;
                 self.progress_rate_bytes_per_sec = rate_bytes_per_sec;
+                let io_kind = progress_io_kind(&phase, &message);
+                if let Some(rate) = rate_bytes_per_sec.filter(|r| r.is_finite() && *r > 0.0) {
+                    match io_kind {
+                        Some(ProgressIoKind::Read) => self.progress_read_rate = Some(rate),
+                        Some(ProgressIoKind::Write) => self.progress_write_rate = Some(rate),
+                        None => {}
+                    }
+                }
+                self.progress_read_active = io_kind == Some(ProgressIoKind::Read);
+                self.progress_write_active = io_kind == Some(ProgressIoKind::Write);
+                if let Some(word) = progress_status_word_for_phase(&phase, &message)
+                    && !self.auto_probe_active
+                {
+                    if self.pause_pending {
+                        // Keep showing 暂停中 while the in-flight command
+                        // finishes, but remember the real phase word to
+                        // restore if the pause times out.
+                        if let Some(saved) = self.paused_status_word.as_mut() {
+                            *saved = word.to_string();
+                        }
+                    } else if !self.operation_paused {
+                        self.progress_status_word = word.to_string();
+                    }
+                }
                 if chip_size > 0 {
                     self.progress_chip_size = Some(chip_size);
                 }
                 self.progress_offset = offset;
                 self.progress_segment = segment;
+                self.sync_taskbar_progress();
                 let phase_text = progress_phase_label(&phase);
                 self.progress_text = if message.is_empty() {
                     phase_text.to_string()
@@ -2746,6 +4798,11 @@ impl OmniProgApp {
                 self.firmware_updating = false;
                 self.cancel_requested = false;
                 self.security_loading = None;
+                self.progress_read_active = false;
+                self.progress_write_active = false;
+                self.progress_status_word = if ok { "完成" } else { "失败" }.into();
+                self.clear_pause_tracking();
+                windows_shell::clear_taskbar_progress(self.window_hwnd);
                 if has_backup {
                     self.has_backup = true;
                 }
@@ -2762,7 +4819,42 @@ impl OmniProgApp {
                     self.progress_text = format!("{title}: {message}");
                     self.show_info(&title, &message, InfoBarSeverity::Error);
                 }
-                self.update_output(title, lines.join("\n"));
+                self.update_output(title.clone(), lines.join("\n"));
+                if let Some(action) = self.ext_pending_action.take() {
+                    let label = action.label();
+                    if ok {
+                        self.ext_status = match action {
+                            ExtActionKind::ReadFuse => {
+                                format!("读取熔丝完成: {}", self.ext_fuse_text)
+                            }
+                            ExtActionKind::ReadLock => {
+                                format!("读取加密位完成: {}", self.ext_lock_text)
+                            }
+                            ExtActionKind::ReadChipId => self.ext_status.clone(),
+                            ExtActionKind::WriteSn => "序列号写入完成".into(),
+                            ExtActionKind::WriteFuse => "熔丝写入完成".into(),
+                            ExtActionKind::WriteLock => "加密位写入完成".into(),
+                        };
+                    } else {
+                        let message = error.clone().unwrap_or_else(|| title.clone());
+                        self.ext_status = format!("{label}失败: {message}");
+                    }
+                }
+                let finished_auto_step = self.auto_current.take();
+                if finished_auto_step == Some(AutoStep::Verify)
+                    && let Some(notice) = self.pending_auto_write_notice.as_mut()
+                {
+                    notice.verify_pass = Some(ok);
+                    if !ok {
+                        notice.ok = false;
+                    }
+                }
+                if ok
+                    && self.auto_range.is_some()
+                    && finished_auto_step == Some(AutoStep::SerialNumber)
+                {
+                    self.advance_auto_serial_number();
+                }
                 if !self.auto_queue.is_empty() {
                     if ok {
                         if let Some(step) = self.auto_queue.pop_front()
@@ -2773,13 +4865,25 @@ impl OmniProgApp {
                     } else {
                         self.auto_queue.clear();
                         self.auto_range = None;
+                        self.auto_current = None;
+                        self.flush_pending_auto_write_notice();
                         self.push_log("自动操作已中止".to_string());
+                        if self.batch_burn_enabled && self.batch_cycle_active {
+                            self.push_log("批量烧录: 本轮失败，等待取出并更换芯片".into());
+                        }
                     }
                 } else if self.auto_range.take().is_some() {
+                    self.flush_pending_auto_write_notice();
                     if ok {
                         self.push_log("自动操作完成".to_string());
+                        if self.batch_burn_enabled && self.batch_cycle_active {
+                            self.push_log("批量烧录: 本轮烧录完成，等待取出并更换芯片".into());
+                        }
                     } else {
                         self.push_log("自动操作已中止".to_string());
+                        if self.batch_burn_enabled && self.batch_cycle_active {
+                            self.push_log("批量烧录: 本轮失败，等待取出并更换芯片".into());
+                        }
                     }
                 }
             }
@@ -2805,6 +4909,11 @@ impl OmniProgApp {
             Event::BadBlocks { blocks, summary } => {
                 self.busy = false;
                 self.cancel_requested = false;
+                self.progress_read_active = false;
+                self.progress_write_active = false;
+                self.progress_status_word = "完成".into();
+                self.clear_pause_tracking();
+                windows_shell::clear_taskbar_progress(self.window_hwnd);
                 self.progress_text = summary.clone();
                 self.output_title = "坏块扫描".into();
                 let list = if blocks.is_empty() {
@@ -2855,7 +4964,30 @@ impl Component for OmniProgApp {
         });
         let hex_scroll = ElementRef::<ScrollView>::new();
         let hex_focus = ElementRef::<Border>::new();
-        let chip_combo = ElementRef::<ComboBox>::new();
+        let chip_list_focus = ElementRef::<Button>::new();
+        let chip_list_scroll = ElementRef::<ScrollView>::new();
+        let chip_list_sender = context.sender();
+        let chip_list_scroll_bridge = Rc::new(RefCell::new(ChipScrollBridge::default()));
+        let observer_chip_bridge = Rc::clone(&chip_list_scroll_bridge);
+        let chip_list_scroll_obs = chip_list_scroll.observe_view(move |metrics| {
+            let mut bridge = observer_chip_bridge.borrow_mut();
+            let bounds = bridge.bounds;
+            if bounds.total_rows == 0 {
+                return;
+            }
+            let first = chip_visible_row_span(metrics).0.min(bounds.total_rows - 1);
+            if bridge.pending {
+                return;
+            }
+            let viewport_changed = first != bridge.last_first_row;
+            if !bounds.needs_shift(metrics) && !viewport_changed {
+                return;
+            }
+            bridge.last_first_row = first;
+            bridge.pending = true;
+            drop(bridge);
+            let _ = chip_list_sender.send(Message::ChipListScroll);
+        });
         let hex_sender = context.sender();
         let hex_scroll_bridge = Rc::new(RefCell::new(HexScrollBridge::default()));
         let observer_bridge = Rc::clone(&hex_scroll_bridge);
@@ -2871,6 +5003,22 @@ impl Component for OmniProgApp {
         });
         Self {
             service,
+            programmer_tabs: std::array::from_fn(|_| ProgrammerTabUiState::default()),
+            active_tab: 0,
+            tab_switch_pending: None,
+            auto_probe_active: false,
+            auto_probe_queue: VecDeque::new(),
+            auto_probe_total: 0,
+            auto_probe_single: false,
+            auto_probe_target_tab: 0,
+            auto_probe_successes: 0,
+            auto_probe_step_success: None,
+            auto_probe_advance_pending: false,
+            auto_probe_waiting_tab: None,
+            auto_probe_finish_after_switch: false,
+            auto_probe_current_summary: String::new(),
+            auto_probe_assignments: Vec::new(),
+            startup_auto_probe_pending: true,
             connected: false,
             connection_summary: "未连接".into(),
             transport_index: 0,
@@ -2878,12 +5026,16 @@ impl Component for OmniProgApp {
             spi_speed_index: 0,
             spi_speed_applied_index: 0,
             spi_speed_dirty: false,
+            spi_speed_step_count: SpiSpeed::XTW5_UNIVERSAL_STEPS,
             spi_auto_train: false,
             channel_supported: false,
             channel_index: 0,
             channel_applied_index: 0,
             channel_active: None,
             channel_available: [false; 2],
+            xtw3_mode_index: 0,
+            xtw3_mode_applied_index: 0,
+            xtw3_socket_state: None,
             spi_vcc_index: 0,
             spi_vcc_applied_index: 0,
             vcc_override_supported: false,
@@ -2901,10 +5053,21 @@ impl Component for OmniProgApp {
             chips: Vec::new(),
             chips_total: 0,
             chip_index: None,
-            chip_combo,
+            chip_searches: VecDeque::from([ChipSearchIntent::Passive]),
             chip_dropdown_open: false,
-            search_open_pending: false,
-            focus_chip_combo: false,
+            chip_list_highlight: None,
+            chip_list_view_start: 0,
+            chip_list_focus_within: false,
+            chip_list_focus,
+            chip_list_scroll,
+            chip_list_window_start: 0,
+            chip_list_width: 0.0,
+            chip_list_scroll_bridge,
+            _chip_list_scroll_obs: chip_list_scroll_obs,
+            chip_list_focus_pending: false,
+            chip_list_focus_timer: None,
+            chip_search_timer: None,
+            chip_live_open: false,
             detection_candidates: Vec::new(),
             candidate_index: None,
             detection_summary: String::new(),
@@ -2945,17 +5108,34 @@ impl Component for OmniProgApp {
             progress_elapsed_ms: 0,
             progress_eta_ms: None,
             progress_rate_bytes_per_sec: None,
+            progress_read_rate: None,
+            progress_write_rate: None,
+            progress_read_active: false,
+            progress_write_active: false,
+            progress_status_word: "就绪".into(),
+            operation_paused: false,
+            pause_pending: false,
+            pause_requested_at: None,
+            pause_poll_timer: None,
+            paused_status_word: None,
             progress_offset: None,
             progress_segment: None,
             progress_chip_size: None,
             info: None,
             pending_confirm: None,
             pending_save_range: None,
+            pending_save_source: None,
+            pending_save_full_length: false,
             confirm: None,
             xtw_firmware_confirm: None,
+            xtw3_firmware_confirm: None,
             xtw_read_boost_risk: None,
             fill_dialog: None,
+            save_range_dialog: None,
+            load_at_offset_dialog: None,
             pattern_check_dialog: None,
+            buffer_shrink: None,
+            ch341a_1v8_warning: None,
             xtw_copy_direction: 0,
             output_title: String::new(),
             output_text: String::new(),
@@ -2976,29 +5156,86 @@ impl Component for OmniProgApp {
             language: Language::Zh,
             window_width: 1100.0,
             always_on_top: false,
+            ext_dialog_open: false,
+            ext_sn_offset_text: "0".into(),
+            ext_sn_value_text: "1".into(),
+            ext_sn_decrement: false,
+            ext_fuse_length_text: "1".into(),
+            ext_fuse_text: String::new(),
+            ext_lock_text: String::new(),
+            ext_status: String::new(),
+            ext_pending_action: None,
             auto_panel_open: false,
             auto_id_check: true,
+            auto_sn_check: false,
             auto_erase: true,
             auto_blank_check: true,
             auto_write: true,
             auto_verify: true,
+            auto_fuse_lock: false,
             auto_queue: VecDeque::new(),
             auto_range: None,
+            auto_current: None,
+            pending_auto_write_notice: None,
+            auto_started_at: None,
+            batch_burn_enabled: false,
+            batch_cycle_active: false,
+            batch_probe_pending: false,
+            batch_auto_pending: false,
+            batch_auto_schedule: false,
+            batch_poll_timer: None,
+            batch_auto_timer: None,
         }
     }
 
     fn update(&mut self, message: Message, context: &ComponentContext<Self>) {
         match message {
             Message::Service(event) => {
+                let initial_chips = matches!(event, Event::Chips { .. });
                 self.on_event(event);
-                if self.focus_chip_combo {
-                    self.focus_chip_combo = false;
-                    let _ = self.chip_combo.request_focus();
+                if self.batch_auto_schedule {
+                    self.batch_auto_schedule = false;
+                    self.batch_auto_timer =
+                        Some(context.set_timeout(BATCH_AUTO_START_DELAY, Message::BatchAutoStart));
+                }
+                if self.auto_probe_advance_pending {
+                    self.auto_probe_advance_pending = false;
+                    self.complete_auto_probe_attempt();
+                }
+                if self.startup_auto_probe_pending && initial_chips {
+                    self.startup_auto_probe_pending = false;
+                    if !self.busy && !self.auto_probe_active && self.chip_searches.is_empty() {
+                        self.begin_auto_probe();
+                    }
+                }
+                if self.chip_list_focus_pending && self.chip_list_focus_timer.is_none() {
+                    // The row reference binds in the render that follows this
+                    // update; focus it once that render has been applied.
+                    self.chip_list_focus_timer =
+                        Some(context.set_timeout(CHIP_LIST_FOCUS_DELAY, Message::FocusChipRow));
                 }
             }
+            Message::TabSelected(index) => {
+                let index = index.min(PROGRAMMER_TAB_COUNT - 1);
+                if index == self.active_tab || !self.can_switch_programmer_tabs() {
+                    return;
+                }
+                self.chip_search_timer = None;
+                self.tab_switch_pending = Some(index);
+                self.service.send(Command::SwitchTab { tab: index });
+            }
             Message::TransportChanged(Some(index)) => {
-                self.transport_index = index.min(4);
+                let previous = self.transport_index;
+                self.stop_batch_burn("切换接口");
+                self.transport_index = index.min(9);
+                self.reset_spi_speed_for_transport(previous, self.transport_index);
+                if self.transport_index == 9 {
+                    self.service.send(Command::SetSpeedIndex {
+                        index: self.spi_speed_index as u8,
+                    });
+                }
                 self.xtw_read_boost_risk = None;
+                self.ch341a_1v8_warning = None;
                 self.profile_index = 0;
                 self.devices.clear();
                 self.device_index = Some(0);
@@ -3007,32 +5244,65 @@ impl Component for OmniProgApp {
                 }
             }
             Message::ProfileChanged(Some(index)) => {
-                if index < profiles_for_transport(self.transport_index).len() {
+                let profiles = profiles_for_transport(self.transport_index);
+                if let Some(profile) = profiles.get(index) {
+                    let needs_1v8_warning =
+                        profile_requires_1v8_warning(self.transport_index, profile.id);
+                    if needs_1v8_warning && self.profile_index != index {
+                        self.ch341a_1v8_warning = Some(index);
+                    } else {
+                        self.profile_index = index;
+                    }
+                }
+            }
+            Message::Ch341a1v8WarningClosed(result) => {
+                if let Some(index) = self.ch341a_1v8_warning.take()
+                    && result == ContentDialogResult::Primary
+                    && index < profiles_for_transport(self.transport_index).len()
+                {
                     self.profile_index = index;
                 }
             }
             Message::SpiSpeedChanged(Some(ui_index)) => {
-                if self.transport_index != 4 || self.busy {
+                if self.busy || !matches!(self.transport_index, 4..=6) {
                     return;
                 }
                 if ui_index == 0 {
-                    self.select_xtw_auto_train();
+                    self.select_spi_auto_train();
+                    return;
+                }
+                let index = ui_index - 1;
+                if index >= self.spi_speed_catalog().len() {
+                    return;
+                }
+                if self.transport_index == 4
+                    && index != self.spi_speed_index
+                    && self.is_xtw_36mhz_read_combo(index, self.read_boost_enabled)
+                {
+                    self.spi_auto_train = false;
+                    self.xtw_read_boost_risk = Some(ReadBoostRiskAction::SelectSpiSpeed(index));
                 } else {
-                    let index = ui_index - 1;
-                    if index < SpiSpeed::ALL.len() {
-                        self.spi_auto_train = false;
-                        if index != self.spi_speed_index
-                            && self.is_xtw_36mhz_read_combo(index, self.read_boost_enabled)
-                        {
-                            self.xtw_read_boost_risk =
-                                Some(ReadBoostRiskAction::SelectSpiSpeed(index));
-                        } else {
-                            self.apply_xtw_spi_speed_selection(index);
-                        }
-                    }
+                    self.spi_auto_train = false;
+                    self.apply_spi_speed_selection(index);
                 }
             }
             Message::SpiSpeedChanged(None) => {}
+            Message::ProgrammerSpeedChanged(Some(index)) => {
+                if self.busy || self.transport_index != 9 {
+                    return;
+                }
+                let Some(index) = ezp_speed_index_from_selector(index) else {
+                    self.select_spi_auto_train();
+                    return;
+                };
+                self.spi_speed_index = index;
+                self.spi_speed_applied_index = index;
+                self.spi_speed_dirty = false;
+                self.spi_auto_train = false;
+                self.service
+                    .send(Command::SetSpeedIndex { index: index as u8 });
+            }
+            Message::ProgrammerSpeedChanged(None) => {}
             Message::ChannelChanged(Some(ui_index)) => {
                 if self.transport_index != 4 || self.busy {
                     return;
@@ -3057,6 +5327,39 @@ impl Component for OmniProgApp {
                 }
             }
             Message::ChannelChanged(None) => {}
+            Message::Xtw3ModeChanged(Some(ui_index)) => {
+                if self.transport_index != 7 || self.busy {
+                    return;
+                }
+                let Some(mode) = SocketMode::from_selector_index(ui_index) else {
+                    return;
+                };
+                self.xtw3_mode_index = ui_index;
+                if self.connected {
+                    self.push_log(format!("正在切换 XTW-3 烧录模式: {}", mode.label()));
+                    self.service.send(Command::SetXtw3Mode { mode });
+                } else {
+                    self.push_log(format!(
+                        "已选择 XTW-3 烧录模式 {}，连接后应用",
+                        mode.label()
+                    ));
+                }
+            }
+            Message::Xtw3ModeChanged(None) => {}
+            Message::RefreshXtw3Sockets => {
+                if self.transport_index != 7 || self.busy || !self.connected {
+                    return;
+                }
+                self.push_log("XTW-3 通道检测: 正在查询 0x38 双通道状态".into());
+                self.service.send(Command::RefreshXtw3Sockets);
+            }
+            Message::RefreshXtw5Channels => {
+                if self.transport_index != 4 || self.busy || !self.connected {
+                    return;
+                }
+                self.push_log("XTW-5 通道检测: 正在查询 0x38 双通道状态".into());
+                self.service.send(Command::RefreshXtw5Channels);
+            }
             Message::SpiVccChanged(Some(ui_index)) => {
                 if self.transport_index != 4 || self.busy {
                     return;
@@ -3086,11 +5389,11 @@ impl Component for OmniProgApp {
                 }
             }
             Message::SpiVccChanged(None) => {}
-            Message::TrainXtwSpi => {
-                if self.transport_index != 4 || self.busy {
+            Message::TrainSpi => {
+                if !matches!(self.transport_index, 4..=6 | 9) || self.busy {
                     return;
                 }
-                self.select_xtw_auto_train();
+                self.select_spi_auto_train();
             }
             Message::ReadBoostChanged(Some(enabled)) => {
                 if self.transport_index != 4 || self.busy || self.spi_auto_train {
@@ -3156,26 +5459,55 @@ impl Component for OmniProgApp {
             }
             Message::WriteBoostChanged(None) => {}
             Message::PickXtwFirmware => {
-                if self.busy || self.transport_index != 4 {
+                if self.busy {
                     return;
                 }
-                let _ = OpenFilePicker::new()
-                    .title(i18n::tr("选择 XTW-5 固件更新包 (.iap)"))
-                    .filter_extensions(i18n::tr("XTW-5 固件包"), ["iap"])
-                    .filter_all()
-                    .request(context, |result| {
-                        Message::XtwFirmwarePicked(result.map_err(|e| e.to_string()))
-                    });
+                match self.transport_index {
+                    4 => {
+                        let _ = OpenFilePicker::new()
+                            .title(i18n::tr("选择 XTW-5 固件更新包 (.iap)"))
+                            .filter_extensions(i18n::tr("XTW-5 固件包"), ["iap"])
+                            .request(context, |result| {
+                                Message::XtwFirmwarePicked(result.map_err(|e| e.to_string()))
+                            });
+                    }
+                    7 => {
+                        let _ = OpenFilePicker::new()
+                            .title(i18n::tr("选择 XTW-3 固件更新包 (.iap)"))
+                            .filter_extensions(i18n::tr("XTW-3 固件包"), ["iap"])
+                            .request(context, |result| {
+                                Message::XtwFirmwarePicked(result.map_err(|e| e.to_string()))
+                            });
+                    }
+                    _ => {}
+                }
             }
             Message::XtwFirmwarePicked(Ok(Some(path))) => {
-                if self.busy || self.transport_index != 4 {
+                if self.busy {
                     return;
                 }
-                self.xtw_firmware_confirm = Some(path);
+                let is_iap = path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("iap"));
+                if !is_iap {
+                    self.push_log(format!(
+                        "固件更新文件必须使用 .iap 扩展名: {}",
+                        path.display()
+                    ));
+                    return;
+                }
+                match self.transport_index {
+                    4 => self.xtw_firmware_confirm = Some(path),
+                    7 => self.xtw3_firmware_confirm = Some(path),
+                    _ => {}
+                }
             }
-            Message::XtwFirmwarePicked(Ok(None)) => {
-                self.push_log("已取消选择 XTW-5 固件包".into());
-            }
+            Message::XtwFirmwarePicked(Ok(None)) => match self.transport_index {
+                4 => self.push_log("已取消选择 XTW-5 固件包".into()),
+                7 => self.push_log("已取消选择 XTW-3 固件包".into()),
+                _ => {}
+            },
             Message::XtwFirmwarePicked(Err(err)) => {
                 self.local_error("文件对话框失败", &err);
             }
@@ -3201,8 +5533,8 @@ impl Component for OmniProgApp {
                             }
                         }
                         ReadBoostRiskAction::SelectSpiSpeed(index) => {
-                            if self.transport_index == 4 && index < SpiSpeed::ALL.len() {
-                                self.apply_xtw_spi_speed_selection(index);
+                            if self.transport_index == 4 && index < self.spi_speed_step_count {
+                                self.apply_spi_speed_selection(index);
                                 self.push_log(
                                     "已接受 36 MHz 读取风险；主机会在读取时自动校准并补偿 1-bit 对齐"
                                         .into(),
@@ -3239,6 +5571,22 @@ impl Component for OmniProgApp {
                     self.push_log("已取消 XTW-5 固件更新".into());
                 }
             }
+            Message::Xtw3FirmwareConfirmClosed(result) => {
+                let Some(path) = self.xtw3_firmware_confirm.take() else {
+                    return;
+                };
+                if result == ContentDialogResult::Primary {
+                    if self.busy || self.transport_index != 7 {
+                        return;
+                    }
+                    self.firmware_updating = true;
+                    self.start_busy("XTW-3 固件更新");
+                    self.push_log(format!("XTW-3 固件更新: {}", path.display()));
+                    self.service.send(Command::FlashXtw3Firmware { path });
+                } else {
+                    self.push_log("已取消 XTW-3 固件更新".into());
+                }
+            }
             Message::DeviceChanged(Some(index)) => {
                 self.device_index = Some(index);
             }
@@ -3250,15 +5598,8 @@ impl Component for OmniProgApp {
                 }
             }
             Message::AutoProbe => {
-                if self.busy {
-                    return;
-                }
-                let profiles = profiles_for_transport(self.transport_index);
-                let profile = profiles.get(self.profile_index).unwrap_or(&profiles[0]);
-                self.start_busy("自动探测");
-                self.service.send(Command::AutoConnect {
-                    profile_id: profile.id.to_string(),
-                });
+                self.startup_auto_probe_pending = false;
+                self.begin_auto_probe();
             }
             Message::Connect => {
                 if self.busy || self.connected {
@@ -3280,6 +5621,7 @@ impl Component for OmniProgApp {
                     backend,
                     profile_id: profile.id.to_string(),
                     device,
+                    device_id: None,
                 });
             }
             Message::Disconnect => {
@@ -3288,29 +5630,150 @@ impl Component for OmniProgApp {
                 }
                 self.service.send(Command::Disconnect);
             }
-            Message::ChipQueryChanged(query) => self.chip_query = query,
+            Message::ChipQueryChanged(query) => {
+                self.chip_query = query;
+                self.chip_list_focus_within = false;
+                self.chip_list_focus_pending = false;
+                self.chip_list_focus_timer = None;
+                // A changed query invalidates any highlighted row from the
+                // previous result set; Enter must never pick a stale item.
+                self.chip_list_highlight = None;
+                // Any scheduled live search is replaced by this keystroke.
+                self.chip_search_timer = None;
+                if self.chip_query.trim().chars().count() >= LIVE_CHIP_SEARCH_MIN_CHARS {
+                    self.chip_search_timer = Some(
+                        context.set_timeout(LIVE_CHIP_SEARCH_DEBOUNCE, Message::LiveChipSearch),
+                    );
+                } else if self.chip_live_open {
+                    // Below 3 characters: stop live searching and close a list
+                    // that live search opened. A list opened by 查找/Enter stays.
+                    self.set_chip_dropdown_open(false);
+                }
+            }
+            Message::LiveChipSearch => {
+                self.chip_search_timer = None;
+                if !self.busy
+                    && self.tab_switch_pending.is_none()
+                    && self.chip_query.trim().chars().count() >= LIVE_CHIP_SEARCH_MIN_CHARS
+                {
+                    self.request_chip_search(ChipSearchIntent::Live);
+                }
+            }
+            Message::FocusChipRow => {
+                self.chip_list_focus_timer = None;
+                if self.chip_list_focus_pending {
+                    self.chip_list_focus_pending = false;
+                    if self.chip_dropdown_open {
+                        let _ = self.chip_list_focus.request_focus();
+                        self.chip_list_focus_within = true;
+                    }
+                }
+            }
+            Message::ChipDropdownClicked => {
+                if self.chips.is_empty() {
+                    return;
+                }
+                if self.chip_dropdown_open {
+                    // WinUI only shows on click; a second click closes it here.
+                    self.set_chip_dropdown_open(false);
+                } else {
+                    self.chip_list_highlight = self
+                        .chip_index
+                        .filter(|index| *index < self.chips.len())
+                        .or(Some(0));
+                    self.chip_live_open = false;
+                    self.chip_list_focus_within = false;
+                    self.chip_dropdown_open = true;
+                    self.chip_list_view_start = 0;
+                    let start = self
+                        .chip_list_highlight
+                        .map(|index| self.chip_scroll_start_for(index))
+                        .unwrap_or(0);
+                    self.scroll_chip_list_to(start);
+                }
+            }
+            Message::ChipListClosed => self.set_chip_dropdown_open(false),
+            Message::ChipListKey(key) => match key {
+                VirtualKey::DOWN | VirtualKey::UP
+                    if self.chip_dropdown_open && !self.chips.is_empty() =>
+                {
+                    let last = self.chips.len() - 1;
+                    let next = match (key, self.chip_list_highlight) {
+                        (VirtualKey::DOWN, Some(index)) => (index + 1).min(last),
+                        (VirtualKey::DOWN, None) => 0,
+                        (VirtualKey::UP, Some(index)) => index.saturating_sub(1),
+                        (VirtualKey::UP, None) => last,
+                        _ => 0,
+                    };
+                    self.chip_list_highlight = Some(next);
+                    let start = self.chip_scroll_start_for(next);
+                    self.scroll_chip_list_to(start);
+                    if self.chip_list_focus_within && self.chip_list_focus_timer.is_none() {
+                        self.chip_list_focus_pending = true;
+                        self.chip_list_focus_timer =
+                            Some(context.set_timeout(CHIP_LIST_FOCUS_DELAY, Message::FocusChipRow));
+                    }
+                }
+                VirtualKey::ESCAPE if self.chip_dropdown_open => {
+                    self.set_chip_dropdown_open(false);
+                }
+                _ => {}
+            },
+            Message::ChipEnter => {
+                if self.chip_dropdown_open && !self.chips.is_empty() {
+                    if self.chip_list_focus_within {
+                        // Focus is in the candidate list: Enter confirms the
+                        // highlighted row.
+                        if let Some(index) = self.chip_list_highlight {
+                            self.pick_chip_candidate(index.min(self.chips.len() - 1));
+                        }
+                    } else {
+                        // Focus is still in the query box (live search) or on
+                        // the dropdown: the first Enter enters candidate
+                        // navigation mode and moves focus to the highlighted
+                        // (or first/selected) row; a second Enter selects it.
+                        let index = self
+                            .chip_list_highlight
+                            .filter(|index| *index < self.chips.len())
+                            .or_else(|| self.chip_index.filter(|index| *index < self.chips.len()))
+                            .unwrap_or(0);
+                        self.chip_list_highlight = Some(index);
+                        self.chip_live_open = false;
+                        self.chip_list_focus_within = false;
+                        let start = self.chip_scroll_start_for(index);
+                        self.scroll_chip_list_to(start);
+                        if self.chip_list_focus_timer.is_none() {
+                            self.chip_list_focus_pending = true;
+                            self.chip_list_focus_timer = Some(
+                                context.set_timeout(CHIP_LIST_FOCUS_DELAY, Message::FocusChipRow),
+                            );
+                        }
+                    }
+                } else if !self.busy {
+                    // 查找/Enter flow with no open list: search, auto-select a
+                    // sole match, otherwise open the list with focus in it.
+                    self.chip_search_timer = None;
+                    self.set_chip_dropdown_open(false);
+                    self.request_chip_search(ChipSearchIntent::Manual);
+                }
+            }
             Message::ToggleSourceDetails => {
                 if self.selected_chip.is_some() {
                     self.source_details_open = !self.source_details_open;
                 }
             }
             Message::FamilyChanged(Some(index)) => {
-                self.family_index = index.min(4);
-                self.search_open_pending = false;
-                self.chip_dropdown_open = false;
-                self.send_search();
+                self.family_index = index.min(8);
+                self.chip_search_timer = None;
+                self.set_chip_dropdown_open(false);
+                self.request_chip_search(ChipSearchIntent::Passive);
             }
             Message::SearchChips => {
-                self.search_open_pending = true;
-                self.chip_dropdown_open = false;
-                self.send_search();
+                self.chip_search_timer = None;
+                self.set_chip_dropdown_open(false);
+                self.request_chip_search(ChipSearchIntent::Manual);
             }
-            Message::ChipPicked(Some(index)) => {
-                self.chip_index = Some(index);
-                if let Some(row) = self.chips.get(index) {
-                    self.service.send(Command::SelectChip(row.id));
-                }
-            }
+            Message::ChipPicked(Some(index)) => self.pick_chip_candidate(index),
             Message::CandidatePicked(Some(index)) => {
                 self.candidate_index = Some(index);
                 if let Some(row) = self.detection_candidates.get(index) {
@@ -3430,10 +5893,7 @@ impl Component for OmniProgApp {
                 }
                 let _ = OpenFilePicker::new()
                     .title(i18n::tr("加载文件到写入缓冲"))
-                    .filter_extensions(
-                        i18n::tr("固件 / 镜像"),
-                        ["bin", "rom", "img", "hex", "ihex"],
-                    )
+                    .filter_extensions(i18n::tr("固件 / 镜像 / 编程文件"), LOAD_FILE_EXTENSIONS)
                     .filter_all()
                     .request(context, |result| {
                         Message::LoadFilePicked(result.map_err(|e| e.to_string()))
@@ -3448,11 +5908,90 @@ impl Component for OmniProgApp {
                         return;
                     }
                 };
+                if self.ext_dialog_open {
+                    self.ext_status = format!("文件加载已提交到地址 0x{offset:X}");
+                }
                 self.focus_buffer_view(BufferView::Write);
                 self.service.send(Command::LoadFile { path, offset });
             }
-            Message::LoadFilePicked(Ok(None)) => self.push_log("已取消选择文件".into()),
-            Message::LoadFilePicked(Err(err)) => self.local_error("文件对话框失败", &err),
+            Message::LoadFilePicked(Ok(None)) => {
+                if self.ext_dialog_open {
+                    self.ext_status = "已取消加载文件".into();
+                }
+                self.push_log("已取消选择文件".into());
+            }
+            Message::LoadFilePicked(Err(err)) => {
+                if self.ext_dialog_open {
+                    self.ext_status = format!("文件对话框失败: {err}");
+                }
+                self.local_error("文件对话框失败", &err);
+            }
+            Message::PickLoadFileAtOffset => {
+                if self.buffer.is_none() || self.busy {
+                    return;
+                }
+                let _ = OpenFilePicker::new()
+                    .title(i18n::tr("打开到指定offset"))
+                    .filter_extensions(i18n::tr("固件 / 镜像 / 编程文件"), LOAD_FILE_EXTENSIONS)
+                    .filter_all()
+                    .request(context, |result| {
+                        Message::LoadFileAtOffsetPicked(result.map_err(|e| e.to_string()))
+                    });
+            }
+            Message::LoadFileAtOffsetPicked(Ok(Some(path))) => {
+                if self.buffer.is_none() || self.busy {
+                    return;
+                }
+                match read_image_file(&path) {
+                    Ok(file) => {
+                        let span_len = file.span_len();
+                        if span_len == 0 {
+                            self.local_error("加载文件失败", "文件不包含数据");
+                            return;
+                        }
+                        let data_bytes = file.data_bytes();
+                        let segment_count = file.segment_count();
+                        let addressed = matches!(file, ImageFile::Addressed(_));
+                        let offset_text = parse_num(self.range_start_text())
+                            .map(|offset| format!("0x{offset:X}"))
+                            .unwrap_or_else(|_| "0x0".into());
+                        let file_name = path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        self.load_at_offset_dialog = Some(LoadAtOffsetDialogState {
+                            path,
+                            file_name,
+                            data_bytes,
+                            span_len,
+                            segment_count,
+                            addressed,
+                            offset_text,
+                            insert: false,
+                        });
+                    }
+                    Err(err) => self.local_error("加载文件失败", &err.to_string()),
+                }
+            }
+            Message::LoadFileAtOffsetPicked(Ok(None)) => {
+                self.push_log("已取消选择文件".into());
+            }
+            Message::LoadFileAtOffsetPicked(Err(err)) => {
+                self.local_error("文件对话框失败", &err);
+            }
+            Message::LoadAtOffsetChanged(text) => {
+                if let Some(state) = self.load_at_offset_dialog.as_mut() {
+                    state.offset_text = text;
+                }
+            }
+            Message::LoadAtOffsetModeChanged(insert) => {
+                if let Some(state) = self.load_at_offset_dialog.as_mut() {
+                    state.insert = insert;
+                }
+            }
+            Message::LoadAtOffsetDialogClosed(result) => {
+                self.load_at_offset_dialog_closed(result);
+            }
             Message::PickSaveFile => {
                 if self.buffer.is_none() || self.busy {
                     return;
@@ -3460,6 +5999,11 @@ impl Component for OmniProgApp {
                 match self.parsed_range() {
                     Ok(range) => {
                         self.pending_save_range = Some(range);
+                        self.pending_save_source = Some(match self.buffer_view {
+                            BufferView::Read => BufferSource::Read,
+                            BufferView::Write => BufferSource::Write,
+                        });
+                        self.pending_save_full_length = false;
                         let _ = SaveFilePicker::new()
                             .title(i18n::tr("保存选区到文件"))
                             .suggested_name("firmware.bin")
@@ -3474,18 +6018,41 @@ impl Component for OmniProgApp {
                     Err(err) => self.local_error("范围无效", &err),
                 }
             }
+            Message::OpenSaveRangeDialog => self.open_save_range_dialog(),
+            Message::SaveRangeFieldChanged(field, text) => {
+                self.save_range_field_changed(field, text)
+            }
+            Message::SaveRangeSourceChanged(source) => {
+                if let Some(state) = self.save_range_dialog.as_mut() {
+                    state.source = source;
+                }
+            }
+            Message::ToggleSaveRangeMode => self.toggle_save_range_mode(),
+            Message::SaveRangeFullLengthChanged(checked) => {
+                if let Some(state) = self.save_range_dialog.as_mut() {
+                    state.full_length_ff = checked.unwrap_or(false);
+                }
+            }
+            Message::SaveRangeDialogClosed(result) => {
+                self.save_range_dialog_closed(result, context)
+            }
             Message::SaveFilePicked(Ok(Some(path))) => {
                 if let Some(range) = self.pending_save_range.take() {
                     // An explicit .hex/.ihex extension selects Intel HEX;
                     // windows-pickers only returns the path, not the filter.
-                    let source = match self.buffer_view {
-                        BufferView::Read => BufferSource::Read,
-                        BufferView::Write => BufferSource::Write,
-                    };
+                    let source =
+                        self.pending_save_source
+                            .take()
+                            .unwrap_or(match self.buffer_view {
+                                BufferView::Read => BufferSource::Read,
+                                BufferView::Write => BufferSource::Write,
+                            });
+                    let full_length_ff = std::mem::take(&mut self.pending_save_full_length);
                     self.service.send(Command::SaveFile {
                         path,
                         range,
                         source,
+                        full_length_ff,
                     });
                 }
             }
@@ -3498,10 +6065,14 @@ impl Component for OmniProgApp {
             Message::SelectBufferView(view) => self.select_buffer_view(view),
             Message::SaveFilePicked(Ok(None)) => {
                 self.pending_save_range = None;
+                self.pending_save_source = None;
+                self.pending_save_full_length = false;
                 self.push_log("已取消保存文件".into());
             }
             Message::SaveFilePicked(Err(err)) => {
                 self.pending_save_range = None;
+                self.pending_save_source = None;
+                self.pending_save_full_length = false;
                 self.local_error("文件对话框失败", &err);
             }
             Message::RequestWrite => {
@@ -3646,6 +6217,7 @@ impl Component for OmniProgApp {
             Message::WindowHandleReady(handle) => {
                 self.window_hwnd = handle;
                 apply_window_icon(handle);
+                self.sync_taskbar_progress();
             }
             Message::HexRightClick { offset, view } => self.hex_right_click(offset, view),
             Message::HexKey(event) => {
@@ -3680,20 +6252,286 @@ impl Component for OmniProgApp {
             Message::FillStartChanged(text) => self.fill_field_changed(FillField::Start, text),
             Message::FillEndChanged(text) => self.fill_field_changed(FillField::End, text),
             Message::FillValueChanged(text) => self.fill_field_changed(FillField::Value, text),
+            Message::FillModeChanged(mode) => self.set_fill_mode(mode),
+            Message::FillWordChanged(text) => {
+                if let Some(state) = self.fill_dialog.as_mut() {
+                    state.word_text = text;
+                }
+            }
             Message::ToggleFillRangeMode => self.toggle_fill_range_mode(),
             Message::FillDialogClosed(result) => self.fill_dialog_closed(result),
+            Message::OpenExtDialog => {
+                if self.transport_index == 9 && !self.busy && self.tab_switch_pending.is_none() {
+                    self.ext_dialog_open = true;
+                }
+            }
+            Message::ExtDialogClosed => {
+                self.ext_dialog_open = false;
+                self.ext_pending_action = None;
+            }
+            Message::ExtSnOffsetChanged(text) => self.ext_sn_offset_text = text,
+            Message::ExtSnValueChanged(text) => self.ext_sn_value_text = text,
+            Message::ExtSnModeToggled => self.ext_sn_decrement = !self.ext_sn_decrement,
+            Message::ExtWriteSn => {
+                if self.busy {
+                    return;
+                }
+                let (offset, value) = match self.ext_serial_fields() {
+                    Ok(fields) => fields,
+                    Err(err) => {
+                        self.ext_status = format!("序列号设置无效: {err}");
+                        self.local_error("写入序列号失败", &err);
+                        return;
+                    }
+                };
+                if self.selected_chip.is_none() || self.buffer.is_none() {
+                    self.ext_status = "尚未选择芯片或缓冲区不可用".into();
+                    return;
+                }
+                self.ext_pending_action = Some(ExtActionKind::WriteSn);
+                self.ext_status = format!("正在写入序列号 {value} @ 0x{offset:X}…");
+                self.start_busy("写入序列号");
+                self.service
+                    .send(Command::WriteSerialNumber { offset, value });
+            }
+            Message::ExtLoadFile => {
+                if self.busy {
+                    return;
+                }
+                if self.buffer.is_none() {
+                    self.ext_status = "缓冲区不可用".into();
+                    return;
+                }
+                let offset = match parse_num(&self.ext_sn_offset_text) {
+                    Ok(offset) => offset,
+                    Err(err) => {
+                        self.ext_status = format!("文件填充地址无效: {err}");
+                        self.local_error("加载文件失败", &err);
+                        return;
+                    }
+                };
+                let length = self
+                    .selected_chip
+                    .as_ref()
+                    .map(|chip| chip.size.saturating_sub(offset))
+                    .filter(|&remaining| remaining > 0)
+                    .unwrap_or(0x100)
+                    .max(1);
+                self.set_range_fields(offset, length);
+                self.ext_status = format!("选择文件并加载到地址 0x{offset:X}…");
+                let _ = OpenFilePicker::new()
+                    .title(i18n::tr("加载文件到写入缓冲"))
+                    .filter_extensions(i18n::tr("固件 / 镜像 / 编程文件"), LOAD_FILE_EXTENSIONS)
+                    .filter_all()
+                    .request(context, |result| {
+                        Message::LoadFilePicked(result.map_err(|e| e.to_string()))
+                    });
+            }
+            Message::ExtFuseLengthChanged(text) => self.ext_fuse_length_text = text,
+            Message::ExtFuseTextChanged(text) => self.ext_fuse_text = text,
+            Message::ExtLockTextChanged(text) => self.ext_lock_text = text,
+            Message::ExtFuseDefault => {
+                let length = match parse_num(&self.ext_fuse_length_text) {
+                    Ok(length) if (1..=43).contains(&length) => length as usize,
+                    _ => {
+                        self.ext_status = "熔丝长度必须为 1-43 字节".into();
+                        return;
+                    }
+                };
+                self.ext_fuse_text = vec!["FF"; length].join(" ");
+                self.ext_status = format!("已按默认 FF 填充 {length} 字节熔丝数据");
+            }
+            Message::ExtReadFuse => {
+                if self.busy {
+                    return;
+                }
+                if !self.connected {
+                    self.ext_status = "尚未连接编程器".into();
+                    return;
+                }
+                let length = match parse_num(&self.ext_fuse_length_text) {
+                    Ok(length) if (1..=43).contains(&length) => length as u8,
+                    Ok(_) => {
+                        self.ext_status = "熔丝读取长度必须为 1-43 字节".into();
+                        return;
+                    }
+                    Err(err) => {
+                        self.ext_status = format!("熔丝读取长度无效: {err}");
+                        return;
+                    }
+                };
+                self.ext_pending_action = Some(ExtActionKind::ReadFuse);
+                self.ext_status = format!("正在读取 {length} 字节熔丝…");
+                self.start_busy("读取熔丝");
+                self.service.send(Command::ReadFuse {
+                    kind: FuseKind::Fuse,
+                    length,
+                });
+            }
+            Message::ExtWriteFuse => {
+                if self.busy {
+                    return;
+                }
+                if !self.connected {
+                    self.ext_status = "尚未连接编程器".into();
+                    return;
+                }
+                let data = match parse_bounded_hex_bytes(&self.ext_fuse_text, "熔丝") {
+                    Ok(data) => data,
+                    Err(err) => {
+                        self.ext_status = format!("熔丝数据无效: {err}");
+                        self.local_error("写入熔丝失败", &err);
+                        return;
+                    }
+                };
+                self.ext_pending_action = Some(ExtActionKind::WriteFuse);
+                self.ext_status = format!("正在写入熔丝 {}…", format_hex_bytes(&data));
+                self.start_busy("写入熔丝");
+                self.service.send(Command::WriteFuse { data });
+            }
+            Message::ExtReadLock => {
+                if self.busy {
+                    return;
+                }
+                if !self.connected {
+                    self.ext_status = "尚未连接编程器".into();
+                    return;
+                }
+                self.ext_pending_action = Some(ExtActionKind::ReadLock);
+                self.ext_status = "正在读取加密位…".into();
+                self.start_busy("读取加密位");
+                self.service.send(Command::ReadFuse {
+                    kind: FuseKind::Lock,
+                    length: 1,
+                });
+            }
+            Message::ExtWriteLock => {
+                if self.busy {
+                    return;
+                }
+                if !self.connected {
+                    self.ext_status = "尚未连接编程器".into();
+                    return;
+                }
+                let data = match parse_bounded_hex_bytes(&self.ext_lock_text, "加密位") {
+                    Ok(data) => data,
+                    Err(err) => {
+                        self.ext_status = format!("加密位数据无效: {err}");
+                        self.local_error("写入加密位失败", &err);
+                        return;
+                    }
+                };
+                self.ext_pending_action = Some(ExtActionKind::WriteLock);
+                self.ext_status = format!("正在写入加密位 {}…", format_hex_bytes(&data));
+                self.start_busy("写入加密位");
+                self.service.send(Command::WriteLock { data });
+            }
+            Message::ExtReadChipId => {
+                if self.busy {
+                    return;
+                }
+                if !self.connected || self.selected_chip.is_none() {
+                    self.ext_status = "尚未连接编程器或未选择芯片".into();
+                    return;
+                }
+                self.ext_pending_action = Some(ExtActionKind::ReadChipId);
+                self.ext_status = "正在读取芯片 ID…".into();
+                self.start_busy("读取芯片 ID");
+                self.service.send(Command::ReadChipId);
+            }
+            Message::ToggleBatchBurn => self.toggle_batch_burn(context),
+            Message::BatchPoll => self.batch_poll(context),
+            Message::BatchAutoStart => self.batch_auto_start(),
+            Message::BufferShrinkClosed(result) => {
+                self.buffer_shrink = None;
+                self.service.send(Command::ResolveBufferShrink {
+                    keep_prefix: result == ContentDialogResult::Primary,
+                });
+            }
             Message::CancelOperation => {
                 if self.firmware_updating {
-                    self.push_log("XTW-5 固件更新进行中，不能取消；请等待完成".into());
+                    if self.transport_index == 7 {
+                        self.push_log("XTW-3 固件更新进行中，不能取消；请等待完成".into());
+                    } else {
+                        self.push_log("XTW-5 固件更新进行中，不能取消；请等待完成".into());
+                    }
                     return;
                 }
                 if self.busy {
                     self.service.cancel();
                     self.cancel_requested = true;
+                    self.clear_pause_tracking();
+                    self.progress_status_word = "取消中".into();
                     self.progress_text = "正在取消…".into();
                     self.progress_eta_ms = None;
                     self.progress_rate_bytes_per_sec = None;
                 }
+            }
+            Message::TogglePauseOperation => {
+                if !self.busy || self.cancel_requested || self.firmware_updating {
+                    return;
+                }
+                if self.operation_paused {
+                    self.operation_paused = false;
+                    self.service.resume();
+                    self.progress_status_word = self
+                        .paused_status_word
+                        .take()
+                        .unwrap_or_else(|| "处理中".into());
+                } else if !self.pause_pending {
+                    // Request a pause and wait for the worker to finish the
+                    // current host command and acknowledge at a safe
+                    // checkpoint. The banner stays 暂停中 until then.
+                    self.pause_pending = true;
+                    self.pause_requested_at = Some(Instant::now());
+                    self.paused_status_word = Some(std::mem::replace(
+                        &mut self.progress_status_word,
+                        "暂停中".into(),
+                    ));
+                    self.service.pause();
+                    self.pause_poll_timer =
+                        Some(context.set_timeout(PAUSE_POLL_INTERVAL, Message::PausePoll));
+                }
+            }
+            Message::PausePoll => {
+                self.pause_poll_timer = None;
+                if !self.pause_pending {
+                    return;
+                }
+                if !self.busy || self.cancel_requested || self.firmware_updating {
+                    self.clear_pause_tracking();
+                    return;
+                }
+                if self.service.is_pause_acknowledged() {
+                    self.pause_pending = false;
+                    self.pause_requested_at = None;
+                    self.operation_paused = true;
+                    self.progress_status_word = "已暂停".into();
+                    self.push_log("已暂停".into());
+                    return;
+                }
+                let elapsed = self
+                    .pause_requested_at
+                    .map(|started| started.elapsed())
+                    .unwrap_or(PAUSE_ACK_TIMEOUT);
+                if elapsed >= PAUSE_ACK_TIMEOUT {
+                    // Abort the unacknowledged request so the worker cannot
+                    // pause late; report failure and keep running.
+                    self.service.resume();
+                    self.pause_pending = false;
+                    self.pause_requested_at = None;
+                    self.operation_paused = false;
+                    self.progress_status_word = self
+                        .paused_status_word
+                        .take()
+                        .unwrap_or_else(|| "处理中".into());
+                    let message = "10 秒内未能安全暂停，已自动继续执行任务";
+                    self.push_log(format!("暂停失败：{message}"));
+                    self.show_info("暂停失败", message, InfoBarSeverity::Warning);
+                    return;
+                }
+                self.pause_poll_timer =
+                    Some(context.set_timeout(PAUSE_POLL_INTERVAL, Message::PausePoll));
             }
             Message::ReadSfdp => {
                 if self.busy || !self.connected || self.selected_chip.is_none() {
@@ -3715,10 +6553,12 @@ impl Component for OmniProgApp {
                 }
             }
             Message::AutoIdChanged(value) => self.auto_id_check = value.unwrap_or(false),
+            Message::AutoSnChanged(value) => self.auto_sn_check = value.unwrap_or(false),
             Message::AutoEraseChanged(value) => self.auto_erase = value.unwrap_or(false),
             Message::AutoBlankChanged(value) => self.auto_blank_check = value.unwrap_or(false),
             Message::AutoWriteChanged(value) => self.auto_write = value.unwrap_or(false),
             Message::AutoVerifyChanged(value) => self.auto_verify = value.unwrap_or(false),
+            Message::AutoFuseChanged(value) => self.auto_fuse_lock = value.unwrap_or(false),
             Message::RunAuto => self.run_auto(),
             Message::Benchmark => {
                 if self.busy || !self.connected || self.selected_chip.is_none() {
@@ -3731,6 +6571,7 @@ impl Component for OmniProgApp {
             Message::DetailScroll(metrics) => self.handle_detail_scroll(metrics),
             Message::HexScroll => self.handle_hex_scroll_request(context),
             Message::HexScrollTick => self.handle_hex_scroll_tick(context),
+            Message::ChipListScroll => self.handle_chip_list_scroll(),
             Message::ScrollLogsToBottom => self.scroll_logs_to_bottom(),
             Message::ScrollDetailsToBottom => self.scroll_details_to_bottom(),
             Message::ColorSchemeChanged(scheme) => {
@@ -3756,6 +6597,7 @@ impl Component for OmniProgApp {
                 let next = self.language.toggled();
                 self.language = next;
                 i18n::set(next);
+                self.chip_list_width = chip_candidate_list_width(&self.chips);
             }
         }
     }
@@ -3792,7 +6634,7 @@ impl Component for OmniProgApp {
             78.0
         };
 
-        let idle = !self.busy;
+        let idle = !self.busy && self.tab_switch_pending.is_none();
         let has_chip = self.selected_chip.is_some();
         let has_buffer = self.buffer.is_some();
         let chip_supported = self
@@ -3829,12 +6671,19 @@ impl Component for OmniProgApp {
         //     XTW-5 参数  通道▼ │ 速率▼ 自动训练 │ 读取翻倍 写入翻倍 │ VCC▼
         // Parameter selectors follow the operation flow (probe → interface →
         // profile → device); session actions stay anchored at the far right.
+        let show_profile_selector = transport_shows_profile_selector(self.transport_index);
         let profile_names: Vec<String> = profiles_for_transport(self.transport_index)
             .iter()
             .map(|p| i18n::tr(profile_display_name(p.id)).to_string())
             .collect();
         let mut device_items = vec![i18n::tr("自动选择").to_string()];
-        device_items.extend(self.devices.iter().map(|device| i18n::string(device)));
+        // Keep the top-bar selector compact: device entries carry a long
+        // driver/detail suffix after " · " that would size the dropdown to the
+        // full window width. Only the "#index id name" head is shown here.
+        device_items.extend(self.devices.iter().map(|device| {
+            let compact = device.split(" · ").next().unwrap_or(device);
+            i18n::string(compact)
+        }));
 
         let probe_button = action_button(
             "自动探测",
@@ -3847,14 +6696,19 @@ impl Component for OmniProgApp {
         .min_height(25.0)
         .padding(Thickness::xy(12.0, 2.0))
         .tooltip(i18n::tr(
-            "依次探测 CH341A WinUSB / libusb / WCH 与 XTW-5 并连接一次；无实机时回退到 Mock 模拟器",
+            "扫描并识别所有已连接的编程器设备：单台设备连接当前标签页，多台设备按顺序自动分配到标签页 1–4；无实机时回退到 Mock 模拟器",
         ));
         let transport_items: Vec<String> = vec![
             i18n::tr("Mock 模拟器").to_string(),
-            "CH341A (WinUSB)".to_string(),
-            "CH341A (libusb)".to_string(),
-            i18n::tr("CH341A (WCH 驱动)").to_string(),
-            "XTW-5 (WinUSB)".to_string(),
+            "CH341A WinUSB".to_string(),
+            "CH341A libusb".to_string(),
+            "CH341A WCH".to_string(),
+            "XTW-5 WinUSB".to_string(),
+            "XTW100 libusb".to_string(),
+            "CH347 WCH".to_string(),
+            i18n::tr("XTW-3 U盘").to_string(),
+            "Minpro-I libusb".to_string(),
+            "EZP2025 HID".to_string(),
         ];
         let transport_group = StackPanel::new()
             .orientation(Orientation::Horizontal)
@@ -3901,10 +6755,15 @@ impl Component for OmniProgApp {
                     |index| Message::DeviceChanged(Some(index)),
                 ),
             ));
+        let mut connection_children: Vec<View> = vec![transport_group.into()];
+        if show_profile_selector {
+            connection_children.push(profile_group.into());
+        }
+        connection_children.push(device_selector_group.into());
         let connection_params = StackPanel::new()
             .orientation(Orientation::Horizontal)
             .spacing(TOP_BAR_GROUP_SPACING)
-            .children((transport_group, profile_group, device_selector_group));
+            .children(connection_children);
         let session_group = StackPanel::new()
             .orientation(Orientation::Horizontal)
             .spacing(TOP_BAR_CONTROL_SPACING)
@@ -3948,13 +6807,23 @@ impl Component for OmniProgApp {
                 keyed("top-sep-session", bar_separator(dark)),
                 keyed("top-session", session_group),
             ]);
-        // SPI speed / boost / VCC controls belong to the XTW-5 transport only;
-        // they form their own band grouped by function: clock (channel, rate,
-        // train) | boost switches | voltage override.
-        let is_xtw5 = self.transport_index == 4;
-        let xtw_params: Option<View> = is_xtw5.then(|| {
-            let mut speed_items = vec!["Auto train".to_string()];
-            speed_items.extend(SpiSpeed::ALL.iter().map(|speed| speed.label().to_string()));
+        // SPI speed controls belong to the XTW and CH347 transports;
+        // XTW-5 adds channel, boost switches and voltage override, while all
+        // three transports offer host-side Auto train plus their native clock
+        // steps.
+        let is_speed_transport = matches!(self.transport_index, 4..=6);
+        let is_xtw3 = self.transport_index == 7;
+        let xtw_params: Option<View> = is_speed_transport.then(|| {
+            let is_xtw5 = self.transport_index == 4;
+            let is_xtw100 = self.transport_index == 5;
+            let is_ch347 = self.transport_index == 6;
+            let mut speed_items = Vec::new();
+            speed_items.push("Auto train".to_string());
+            speed_items.extend(
+                self.spi_speed_catalog()
+                    .iter()
+                    .map(|speed| speed.label().to_string()),
+            );
             let channel_items: Vec<String> = SpiChannelSetting::SELECTOR_LABELS
                 .iter()
                 .map(|label| i18n::string(label))
@@ -3975,34 +6844,54 @@ impl Component for OmniProgApp {
                         )),
                         |index| Message::ChannelChanged(Some(index)),
                     ),
+                    compact_action_button(
+                        "检测通道",
+                        ButtonTone::Green,
+                        dark,
+                        idle && self.connected,
+                        context.message(Message::RefreshXtw5Channels),
+                    )
+                    .automation_name("XTW5通道检测")
+                    .tooltip(i18n::tr(
+                        "查询 XTW-5 CH1/CH2 两个 SPI 通道对所选芯片类型的检测状态（命令 0x38）",
+                    )),
                 ));
-            let rate_group = StackPanel::new()
+            let rate_tooltip = if is_xtw100 {
+                "XTW100 SPI 速率（36 MHz 起逐档二分，最低 281.25 kHz）"
+            } else if is_ch347 {
+                "CH347 SPI 速率（60 MHz 起逐档二分，最低 468.75 kHz）"
+            } else {
+                "XTW-5 SPI 速率（通道 1/SPI2 固定最高 18 MHz）"
+            };
+            let rate_selector = dropdown_button(
+                context,
+                "速率",
+                &speed_items,
+                Some(self.spi_speed_selector_index()),
+                idle,
+                Some(i18n::tr(rate_tooltip)),
+                |index| Message::SpiSpeedChanged(Some(index)),
+            );
+            let rate_group: View = StackPanel::new()
                 .orientation(Orientation::Horizontal)
                 .spacing(TOP_BAR_CONTROL_SPACING)
                 .children((
                     top_bar_label("速率"),
-                    dropdown_button(
-                        context,
-                        "速率",
-                        &speed_items,
-                        Some(self.spi_speed_selector_index()),
-                        idle,
-                        Some(i18n::tr("XTW-5 SPI 速率（通道 1/SPI2 固定最高 18 MHz）")),
-                        |index| Message::SpiSpeedChanged(Some(index)),
-                    ),
+                    rate_selector,
                     action_button(
                         if compact_en { "Train" } else { "自动训练" },
                         ButtonTone::Green,
                         dark,
                         idle,
-                        context.message(Message::TrainXtwSpi),
+                        context.message(Message::TrainSpi),
                     )
                     .height(25.0)
                     .min_height(25.0)
                     .padding(Thickness::xy(12.0, 2.0))
                     .automation_name("XTWSPI训练")
-                    .tooltip(i18n::tr("对 XTW-5 执行 SPI 速率自动训练")),
-                ));
+                    .tooltip(i18n::tr("对当前编程器执行 SPI 速率自动训练（主机侧实测）")),
+                ))
+                .into();
             let boost_group = StackPanel::new()
                 .orientation(Orientation::Horizontal)
                 .spacing(TOP_BAR_CONTROL_SPACING)
@@ -4078,23 +6967,39 @@ impl Component for OmniProgApp {
                         |index| Message::SpiVccChanged(Some(index)),
                     ),
                 ));
+            let mut xtw_band_children: Vec<View> = vec![
+                TextBlock::new()
+                    .text(i18n::tr(if is_xtw100 {
+                        "XTW100 参数"
+                    } else if is_ch347 {
+                        "CH347 参数"
+                    } else {
+                        "XTW-5 参数"
+                    }))
+                    .font_size(TOP_BAR_FONT_SIZE)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .into(),
+                bar_separator(dark).into(),
+            ];
+            if is_xtw5 {
+                xtw_band_children.extend([
+                    channel_group.into(),
+                    bar_separator(dark).into(),
+                ]);
+            }
+            xtw_band_children.push(rate_group);
+            if is_xtw5 {
+                xtw_band_children.extend([
+                    bar_separator(dark).into(),
+                    boost_group.into(),
+                    bar_separator(dark).into(),
+                    vcc_group.into(),
+                ]);
+            }
             let xtw_band = StackPanel::new()
                 .orientation(Orientation::Horizontal)
                 .spacing(TOP_BAR_GROUP_SPACING)
-                .children((
-                    TextBlock::new()
-                        .text(i18n::tr("XTW-5 参数"))
-                        .font_size(TOP_BAR_FONT_SIZE)
-                        .vertical_alignment(VerticalAlignment::Center),
-                    bar_separator(dark),
-                    channel_group,
-                    bar_separator(dark),
-                    rate_group,
-                    bar_separator(dark),
-                    boost_group,
-                    bar_separator(dark),
-                    vcc_group,
-                ));
+                .children(xtw_band_children);
             Grid::new()
                 .columns([GridLength::STAR, GridLength::Auto])
                 .children((xtw_band
@@ -4103,12 +7008,198 @@ impl Component for OmniProgApp {
                     .grid_column(1),))
                 .into()
         });
+        let xtw_params = xtw_params.or_else(|| {
+            is_xtw3.then(|| {
+                let mode_items: Vec<String> = SocketMode::SELECTOR_LABELS
+                    .iter()
+                    .map(|label| i18n::string(label))
+                    .collect();
+                let mode_group = StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(TOP_BAR_CONTROL_SPACING)
+                    .children((
+                        top_bar_label("模式"),
+                        dropdown_button(
+                            context,
+                            "XTW-3烧录模式",
+                            &mode_items,
+                            Some(self.xtw3_mode_index.min(1)),
+                            idle,
+                            Some(i18n::tr(
+                                "XTW-3 烧录模式：普通模式（CH1）/ 一拖二模式（CH1 与 CH2 同步写入/擦除）",
+                            )),
+                            |index| Message::Xtw3ModeChanged(Some(index)),
+                        ),
+                    ));
+                let status_label = TextBlock::new()
+                    .text(self.xtw3_socket_status_text())
+                    .font_size(TOP_BAR_FONT_SIZE)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .tooltip(i18n::tr(
+                        "点击“检测通道”通过 0x38 查询 CH1/CH2 是否检测到所选芯片",
+                    ));
+                let detect_button = action_button(
+                    "检测通道",
+                    ButtonTone::Green,
+                    dark,
+                    idle && self.connected,
+                    context.message(Message::RefreshXtw3Sockets),
+                )
+                .height(25.0)
+                .min_height(25.0)
+                .padding(Thickness::xy(12.0, 2.0))
+                .automation_name("XTW3通道检测")
+                .tooltip(i18n::tr("查询 XTW-3 CH1/CH2 两个通道的芯片检测状态（命令 0x38）"));
+                let band = StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(TOP_BAR_GROUP_SPACING)
+                    .children((
+                        TextBlock::new()
+                            .text(i18n::tr("XTW-3 参数"))
+                            .font_size(TOP_BAR_FONT_SIZE)
+                            .vertical_alignment(VerticalAlignment::Center),
+                        bar_separator(dark),
+                        mode_group,
+                        bar_separator(dark),
+                        status_label,
+                        detect_button,
+                    ));
+                Grid::new()
+                    .columns([GridLength::STAR, GridLength::Auto])
+                    .children((band
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .horizontal_alignment(HorizontalAlignment::Right)
+                        .grid_column(1),))
+                    .into()
+            })
+        });
+        let xtw_params = xtw_params.or_else(|| {
+            (self.transport_index == 9).then(|| {
+                let mut speed_items = vec!["Auto train".to_string()];
+                speed_items.extend(EZP_SPEED_LABELS.iter().map(|label| (*label).to_string()));
+                let speed_selector_index =
+                    ezp_speed_selector_index(self.spi_auto_train, self.spi_speed_index);
+                let speed_group = StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(TOP_BAR_CONTROL_SPACING)
+                    .children((
+                        top_bar_label("速率"),
+                        dropdown_button(
+                            context,
+                            "EZP2025速率",
+                            &speed_items,
+                            Some(speed_selector_index),
+                            idle,
+                            Some(i18n::tr(
+                                "EZP2025 编程速度（厂商 0x09 配置包速率档位，最高 12MHz，最低 95KHz；Auto train 为主机侧实测最高稳定档位）",
+                            )),
+                            |index| Message::ProgrammerSpeedChanged(Some(index)),
+                        ),
+                        compact_action_button(
+                            if compact_en { "Train" } else { "自动训练" },
+                            ButtonTone::Green,
+                            dark,
+                            idle,
+                            context.message(Message::TrainSpi),
+                        )
+                        .automation_name("EZP2025自动训练")
+                        .tooltip(i18n::tr("对当前编程器执行 SPI 速率自动训练（主机侧实测）")),
+                    ));
+                let batch_button = compact_action_button(
+                    if self.batch_burn_enabled {
+                        "停止烧录"
+                    } else {
+                        "自动烧录"
+                    },
+                    if self.batch_burn_enabled {
+                        ButtonTone::Red
+                    } else {
+                        ButtonTone::Yellow
+                    },
+                    dark,
+                    self.batch_burn_enabled || (idle && self.connected && has_chip && has_buffer),
+                    context.message(Message::ToggleBatchBurn),
+                )
+                .automation_name("EZP批量自动烧录")
+                .tooltip(i18n::tr(
+                    "批量烧录（检测芯片自动放入）：启动后定时检测芯片；检测到芯片后按当前所选芯片执行自动序列，取出芯片后等待下一颗；同一颗芯片不会被重复烧录",
+                ));
+                let read_id = compact_action_button(
+                    "读ID",
+                    ButtonTone::Green,
+                    dark,
+                    can_op,
+                    context.message(Message::ExtReadChipId),
+                )
+                .automation_name("读取芯片ID")
+                .tooltip(i18n::tr("通过 EZP2025 0x01 命令读取芯片原始 ID"));
+                let extend = compact_action_button(
+                    "扩展设置",
+                    ButtonTone::Yellow,
+                    dark,
+                    idle,
+                    context.message(Message::OpenExtDialog),
+                )
+                .automation_name("EZP2025扩展设置")
+                .tooltip(i18n::tr(
+                    "EZP2025 扩展功能：序列号写入/自动递增、按地址加载文件、熔丝与加密位读写",
+                ));
+                let band = StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(TOP_BAR_GROUP_SPACING)
+                    .children((
+                        TextBlock::new()
+                            .text(i18n::tr("EZP2025 参数"))
+                            .font_size(TOP_BAR_FONT_SIZE)
+                            .vertical_alignment(VerticalAlignment::Center),
+                        bar_separator(dark),
+                        speed_group,
+                        bar_separator(dark),
+                        batch_button,
+                        read_id,
+                        extend,
+                    ));
+                Grid::new()
+                    .columns([GridLength::STAR, GridLength::Auto])
+                    .children((band
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .horizontal_alignment(HorizontalAlignment::Right)
+                        .grid_column(1),))
+                    .into()
+            })
+        });
+        let tab_switch_allowed = self.can_switch_programmer_tabs();
+        let tab_buttons: Vec<View> = (0..PROGRAMMER_TAB_COUNT)
+            .map(|index| {
+                let active = index == self.active_tab;
+                let tooltip = self.programmer_tab_tooltip(index);
+                programmer_tab_button(
+                    index,
+                    &tooltip,
+                    active,
+                    self.programmer_tab_has_programmer(index),
+                    active || tab_switch_allowed,
+                    dark,
+                    context.message(Message::TabSelected(index)),
+                )
+            })
+            .collect();
+        let tab_strip = StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(PROGRAMMER_TAB_SPACING)
+            .width(PROGRAMMER_TAB_STRIP_WIDTH)
+            .vertical_alignment(VerticalAlignment::Center)
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .children(tab_buttons);
         let band1 = Grid::new()
             .columns([GridLength::STAR, GridLength::Auto])
-            .children((band1_right
-                .vertical_alignment(VerticalAlignment::Center)
-                .horizontal_alignment(HorizontalAlignment::Right)
-                .grid_column(1),));
+            .children((
+                tab_strip.grid_column(0),
+                band1_right
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .horizontal_alignment(HorizontalAlignment::Right)
+                    .grid_column(1),
+            ));
         let menu_bar_content: View = match xtw_params {
             Some(params) => StackPanel::new()
                 .spacing(6.0)
@@ -4120,22 +7211,61 @@ impl Component for OmniProgApp {
 
         // ---- Icon toolbar ----
         let toolbar_children: Vec<View> = vec![
-            tool_button(
-                Symbol::OpenFile,
-                "打开",
-                has_buffer && idle,
-                context.message(Message::PickLoadFile),
-            )
-            .into(),
-            colored_tool_button(
-                Symbol::Save,
-                "保存",
-                ButtonTone::Yellow,
-                dark,
-                has_buffer && idle,
-                context.message(Message::PickSaveFile),
-            )
-            .into(),
+            {
+                let open_menu = Menu::new(
+                    [MenuItem::item("open_at_offset", i18n::tr("打开到指定offset"))],
+                    context.callback(|key: Key| {
+                        if key.as_str() == Some("open_at_offset") {
+                            Message::PickLoadFileAtOffset
+                        } else {
+                            Message::DismissInfo
+                        }
+                    }),
+                );
+                Border::new()
+                    .content(
+                        tool_button(
+                            Symbol::OpenFile,
+                            "打开",
+                            has_buffer && idle,
+                            context.message(Message::PickLoadFile),
+                        )
+                        .tooltip(i18n::tr(
+                            "左键加载文件到写入缓冲；右键打开到指定offset",
+                        )),
+                    )
+                    .menu(open_menu)
+            },
+            {
+                let save_menu = Menu::new(
+                    [MenuItem::item(
+                        "save_at_offset",
+                        i18n::tr("保存指定offset段"),
+                    )],
+                    context.callback(|key: Key| {
+                        if key.as_str() == Some("save_at_offset") {
+                            Message::OpenSaveRangeDialog
+                        } else {
+                            Message::DismissInfo
+                        }
+                    }),
+                );
+                Border::new()
+                    .content(
+                        colored_tool_button(
+                            Symbol::Save,
+                            "保存",
+                            ButtonTone::Yellow,
+                            dark,
+                            has_buffer && idle,
+                            context.message(Message::PickSaveFile),
+                        )
+                        .tooltip(i18n::tr(
+                            "左键保存选区到文件；右键保存指定offset段",
+                        )),
+                    )
+                    .menu(save_menu)
+            },
             tool_separator(dark).into(),
             colored_tool_button(
                 Symbol::Play,
@@ -4184,8 +7314,7 @@ impl Component for OmniProgApp {
                         .tooltip(i18n::tr("左键执行校验；右键打开图案检查")),
                     )
                     .menu(pattern_menu)
-            }
-            .into(),
+            },
             tool_button(
                 Symbol::Upload,
                 "写入",
@@ -4257,11 +7386,15 @@ impl Component for OmniProgApp {
                 "固件更新",
                 ButtonTone::Red,
                 dark,
-                idle && self.transport_index == 4,
+                idle && matches!(self.transport_index, 4 | 7),
                 context.message(Message::PickXtwFirmware),
             )
             .automation_name("XTW固件更新")
-            .tooltip(i18n::tr("XTW-5 固件更新：选择 .iap 固件包并通过 BOOT 协议刷写（仅 XTW-5 可用）")),
+            .tooltip(if self.transport_index == 7 {
+                i18n::tr("XTW-3 固件更新：选择 .iap 固件包，确认后进入 BOOT 模式刷写（仅 XTW-3 可用）")
+            } else {
+                i18n::tr("XTW-5 固件更新：选择 .iap 固件包并通过 BOOT 协议刷写（仅 XTW-5 可用）")
+            }),
         ];
         let toolbar = bar_card(
             StackPanel::new()
@@ -4271,24 +7404,23 @@ impl Component for OmniProgApp {
         );
 
         // ---- Left sidebar: chip selection ----
-        let family_options = [
-            i18n::tr("全部类型"),
-            "SPI NOR",
-            "I2C EEPROM",
-            "Microwire EEPROM",
-            "SPI NAND",
+        let family_options: Vec<String> = vec![
+            i18n::tr("全部类型").to_string(),
+            "SPI NOR".into(),
+            "I2C EEPROM".into(),
+            "Microwire EEPROM".into(),
+            "SPI NAND".into(),
+            "SPI EEPROM 25xx".into(),
+            "SPI EEPROM 95xx".into(),
+            "DataFlash 45xx".into(),
+            "SWD ARM".into(),
         ];
-        let chip_items: Vec<String> = self
-            .chips
-            .iter()
-            .map(|c| i18n::string(&c.summary))
-            .collect();
         let candidate_items: Vec<String> = self
             .detection_candidates
             .iter()
             .map(|c| i18n::string(&c.summary))
             .collect();
-        let search_on_enter = context.sender();
+        let chip_keys = self.chip_key_callback(context);
         let mut chip_children: Vec<View> = vec![
             Grid::new()
                 .columns([GridLength::STAR, GridLength::Auto])
@@ -4308,13 +7440,15 @@ impl Component for OmniProgApp {
                 ))
                 .into(),
             group_label("类型", dark).into(),
-            ComboBox::new()
-                .items_source(family_options)
-                .selected_index(self.family_index)
-                .width(sidebar_inner_width)
-                .is_enabled(idle)
-                .on_selection_changed(context.callback(Message::FamilyChanged))
-                .into(),
+            sidebar_dropdown_button(
+                context,
+                "芯片类型",
+                &family_options,
+                self.family_index,
+                sidebar_inner_width,
+                idle,
+                |index| Message::FamilyChanged(Some(index)),
+            ),
             group_label("厂商 / 型号", dark).into(),
             StackPanel::new()
                 .orientation(Orientation::Horizontal)
@@ -4326,42 +7460,28 @@ impl Component for OmniProgApp {
                                 .placeholder_text(i18n::tr("型号 / 厂商 / 系列"))
                                 .text(self.chip_query.clone())
                                 .width(sidebar_inner_width - 64.0)
+                                .height(CHIP_DROPDOWN_HEIGHT)
+                                .min_height(CHIP_DROPDOWN_HEIGHT)
+                                .padding(Thickness::new(8.0, 2.5, 8.0, 0.0))
+                                .vertical_content_alignment(VerticalAlignment::Center)
                                 .is_enabled(idle)
                                 .on_text_changed(context.callback(|v: Rc<str>| {
                                     Message::ChipQueryChanged(v.to_string())
                                 })),
                         )
-                        .on_preview_key_down(RoutedCallback::new(move |event: KeyEventInfo| {
-                            if event.key == VirtualKey::ENTER {
-                                if idle {
-                                    let _ = search_on_enter.send(Message::SearchChips);
-                                }
-                                true
-                            } else {
-                                false
-                            }
-                        })),
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .on_preview_key_down(chip_keys.clone()),
                     Button::new()
                         .content(i18n::tr("查找"))
+                        .height(CHIP_DROPDOWN_HEIGHT)
+                        .min_height(0.0)
+                        .padding(Thickness::xy(8.0, 1.0))
                         .is_enabled(idle)
                         .on_click(context.message(Message::SearchChips)),
                 ))
                 .into(),
             group_label("芯片名称", dark).into(),
-            ComboBox::new()
-                .placeholder_text(i18n::string(&format!(
-                    "选择芯片（显示 {} / 共 {}）",
-                    self.chips.len(),
-                    self.chips_total
-                )))
-                .items_source(chip_items)
-                .selected_index(self.chip_index)
-                .is_drop_down_open(self.chip_dropdown_open)
-                .width(sidebar_inner_width)
-                .is_enabled(idle && !self.chips.is_empty())
-                .on_selection_changed(context.callback(Message::ChipPicked))
-                .element_ref(&self.chip_combo)
-                .into(),
+            self.chip_candidate_control(context, dark, idle, sidebar_inner_width),
             StackPanel::new()
                 .orientation(Orientation::Horizontal)
                 .spacing(4.0)
@@ -4658,8 +7778,10 @@ impl Component for OmniProgApp {
                     .width(100.0)
                     .height(24.0)
                     .min_height(24.0)
-                    .padding(Thickness::new(8.0, 0.0, 8.0, 0.0))
+                    .padding(Thickness::new(8.0, 2.5, 8.0, 0.0))
+                    .font_family(RANGE_INPUT_FONT)
                     .font_size(12.0)
+                    .vertical_content_alignment(VerticalAlignment::Center)
                     .automation_name("偏移")
                     .is_enabled(idle)
                     .on_text_changed(
@@ -4670,8 +7792,10 @@ impl Component for OmniProgApp {
                     .width(100.0)
                     .height(24.0)
                     .min_height(24.0)
-                    .padding(Thickness::new(8.0, 0.0, 8.0, 0.0))
+                    .padding(Thickness::new(8.0, 2.5, 8.0, 0.0))
+                    .font_family(RANGE_INPUT_FONT)
                     .font_size(12.0)
+                    .vertical_content_alignment(VerticalAlignment::Center)
                     .automation_name("长度")
                     .is_enabled(idle)
                     .on_text_changed(
@@ -4686,8 +7810,10 @@ impl Component for OmniProgApp {
                     .width(100.0)
                     .height(24.0)
                     .min_height(24.0)
-                    .padding(Thickness::new(8.0, 0.0, 8.0, 0.0))
+                    .padding(Thickness::new(8.0, 2.5, 8.0, 0.0))
+                    .font_family(RANGE_INPUT_FONT)
                     .font_size(12.0)
+                    .vertical_content_alignment(VerticalAlignment::Center)
                     .automation_name("起点")
                     .is_enabled(idle)
                     .on_text_changed(
@@ -4698,8 +7824,10 @@ impl Component for OmniProgApp {
                     .width(100.0)
                     .height(24.0)
                     .min_height(24.0)
-                    .padding(Thickness::new(8.0, 0.0, 8.0, 0.0))
+                    .padding(Thickness::new(8.0, 2.5, 8.0, 0.0))
+                    .font_family(RANGE_INPUT_FONT)
                     .font_size(12.0)
+                    .vertical_content_alignment(VerticalAlignment::Center)
                     .automation_name("终点")
                     .is_enabled(idle)
                     .on_text_changed(
@@ -4761,10 +7889,14 @@ impl Component for OmniProgApp {
             range_children.push(
                 Button::new()
                     .automation_name("切换缓冲区")
-                    .content(TextBlock::new().text(i18n::string(&format!(
-                        "当前: {} ⇄",
-                        self.active_buffer_label()
-                    ))).font_size(12.0))
+                    .content(
+                        TextBlock::new()
+                            .text(i18n::string(&format!(
+                                "当前: {} ⇄",
+                                self.active_buffer_label()
+                            )))
+                            .font_size(12.0),
+                    )
                     .height(24.0)
                     .padding(Thickness::xy(10.0, 1.0))
                     .is_enabled(has_buffer && idle)
@@ -4902,7 +8034,7 @@ impl Component for OmniProgApp {
         // ---- Bottom status bar ----
         let status_dot = TextBlock::new()
             .text(if self.connected { "●" } else { "○" })
-            .font_size(12.0)
+            .font_size(13.0)
             .foreground(status_dot_color(self.connected, dark))
             .vertical_alignment(VerticalAlignment::Center);
         let status_text = if self.connected {
@@ -4910,17 +8042,38 @@ impl Component for OmniProgApp {
         } else {
             i18n::tr("设备离线 · 点击“自动探测”或选择接口/驱动和板型后点击“连接”").to_string()
         };
+        let status_time_label_width = if compact_en { 54.0 } else { 56.0 };
+        let status_time_value_width = 40.0;
+        let status_rate_label_width = if compact_en { 64.0 } else { 56.0 };
+        let status_rate_value_width = 84.0;
+        let status_indicator_width = 14.0;
+        let status_metrics_spacer = 8.0;
+        let status_metrics_row_spacing = 2.0;
+        let status_metrics_width = status_time_label_width
+            + status_time_value_width
+            + status_metrics_spacer
+            + status_rate_label_width
+            + status_rate_value_width
+            + status_indicator_width
+            + status_metrics_row_spacing * 5.0;
+        let status_word_width = if compact_en { 124.0 } else { 98.0 };
+        let status_button_width = if compact_en { 58.0 } else { 46.0 };
+        let status_progress_label_width = if compact_en { 56.0 } else { 52.0 };
+        let status_progress_gap = 4.0;
+        let status_available_width = (self.window_width - 40.0).max(0.0);
+        let status_reserved_width =
+            status_metrics_width + status_word_width + status_button_width * 2.0 + 5.0 * 8.0;
+        let status_max_bar_width = (status_available_width
+            - status_reserved_width
+            - status_progress_label_width
+            - status_progress_gap
+            - 316.0)
+            .max(120.0);
         let progress_bar_width = if self.log_metrics.viewport_width > 120.0 {
-            self.log_metrics.viewport_width
+            self.log_metrics.viewport_width.min(status_max_bar_width)
         } else {
-            360.0
+            360.0_f64.min(status_max_bar_width)
         };
-        let progress_metrics = format_progress_metrics(
-            self.progress,
-            self.progress_elapsed_ms,
-            self.progress_eta_ms,
-            self.progress_rate_bytes_per_sec,
-        );
         let overall_chip_size = self
             .progress_chip_size
             .or_else(|| self.selected_chip.as_ref().map(|chip| chip.size))
@@ -4957,6 +8110,11 @@ impl Component for OmniProgApp {
             Color::rgb(220, 224, 230)
         };
         let overall_fill_color = if dark {
+            Color::rgb(108, 203, 95)
+        } else {
+            Color::rgb(16, 124, 16)
+        };
+        let sub_fill_color = if dark {
             Color::rgb(96, 165, 250)
         } else {
             Color::rgb(0, 103, 192)
@@ -5008,140 +8166,365 @@ impl Component for OmniProgApp {
                 );
             }
         }
-        let overall_bar = Grid::new().width(progress_bar_width).height(8.0).children((
-            Border::new()
-                .width(progress_bar_width)
-                .height(8.0)
-                .corner_radius(4.0)
-                .background(overall_track_color),
-            Canvas::new()
-                .width(progress_bar_width)
-                .height(8.0)
-                .is_hit_test_visible(false)
-                .children(overall_overlay),
-        ));
-        let overall_progress_panel = StackPanel::new()
-            .orientation(Orientation::Vertical)
-            .spacing(3.0)
+        let overall_bar = Grid::new()
             .width(progress_bar_width)
+            .height(8.0)
             .children((
+                Border::new()
+                    .width(progress_bar_width)
+                    .height(8.0)
+                    .corner_radius(4.0)
+                    .background(overall_track_color),
+                Canvas::new()
+                    .width(progress_bar_width)
+                    .height(8.0)
+                    .is_hit_test_visible(false)
+                    .children(overall_overlay),
+            ))
+            .automation_name("总进度")
+            .vertical_alignment(VerticalAlignment::Center);
+        let sub_fill_width = progress_bar_width * self.progress.clamp(0.0, 100.0) / 100.0;
+        let mut sub_overlay: Vec<View> = Vec::new();
+        if sub_fill_width > 0.0 {
+            sub_overlay.push(
+                Border::new()
+                    .width(sub_fill_width)
+                    .height(8.0)
+                    .corner_radius(4.0)
+                    .background(sub_fill_color)
+                    .canvas_left(0.0)
+                    .canvas_top(0.0)
+                    .into(),
+            );
+        }
+        let sub_bar = Grid::new()
+            .width(progress_bar_width)
+            .height(8.0)
+            .children((
+                Border::new()
+                    .width(progress_bar_width)
+                    .height(8.0)
+                    .corner_radius(4.0)
+                    .background(overall_track_color),
+                Canvas::new()
+                    .width(progress_bar_width)
+                    .height(8.0)
+                    .is_hit_test_visible(false)
+                    .children(sub_overlay),
+            ))
+            .automation_name("分进度");
+        let progress_label = |key: &str| {
+            TextBlock::new()
+                .text(i18n::tr(key))
+                .font_size(12.5)
+                .line_height(19.0)
+                .font_weight(FontWeight::BOLD)
+                .width(status_progress_label_width)
+                .text_alignment(TextAlignment::Right)
+                .text_wrapping(TextWrapping::NoWrap)
+                .text_trimming(TextTrimming::CharacterEllipsis)
+                .is_text_selection_enabled(false)
+                .vertical_alignment(VerticalAlignment::Center)
+        };
+        let status_progress_width =
+            status_progress_label_width + status_progress_gap + progress_bar_width;
+        let overall_bar_row = Grid::new()
+            .columns([
+                GridLength::Pixel(status_progress_label_width),
+                GridLength::Pixel(progress_bar_width),
+            ])
+            .column_spacing(status_progress_gap)
+            .width(status_progress_width)
+            .height(19.0)
+            .children((
+                progress_label("总进度：").grid_column(0),
+                overall_bar.grid_column(1),
+            ))
+            .tooltip(i18n::string(&overall_label));
+        let sub_bar_row = Grid::new()
+            .columns([
+                GridLength::Pixel(status_progress_label_width),
+                GridLength::Pixel(progress_bar_width),
+            ])
+            .column_spacing(status_progress_gap)
+            .width(status_progress_width)
+            .height(19.0)
+            .children((
+                progress_label("分进度：").grid_column(0),
+                sub_bar
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .grid_column(1),
+            ));
+        let status_progress_panel = StackPanel::new()
+            .orientation(Orientation::Vertical)
+            .spacing(1.0)
+            .width(status_progress_width)
+            .vertical_alignment(VerticalAlignment::Center)
+            .children((overall_bar_row, sub_bar_row));
+        let status_cell_label = |text: &str, width: f64| {
+            TextBlock::new()
+                .text(text)
+                .font_size(13.0)
+                .line_height(19.0)
+                .font_weight(FontWeight::BOLD)
+                .width(width)
+                .text_wrapping(TextWrapping::NoWrap)
+                .text_trimming(TextTrimming::CharacterEllipsis)
+                .is_text_selection_enabled(false)
+                .vertical_alignment(VerticalAlignment::Center)
+        };
+        let status_cell_value = |text: String, width: f64| {
+            TextBlock::new()
+                .text(text)
+                .font_size(13.0)
+                .line_height(19.0)
+                .font_weight(FontWeight::BOLD)
+                .width(width)
+                .text_wrapping(TextWrapping::NoWrap)
+                .text_trimming(TextTrimming::CharacterEllipsis)
+                .is_text_selection_enabled(false)
+                .vertical_alignment(VerticalAlignment::Center)
+        };
+        let status_indicator = |active: bool| {
+            TextBlock::new()
+                .text("●")
+                .font_size(13.0)
+                .width(status_indicator_width)
+                .text_alignment(TextAlignment::Center)
+                .foreground(if active {
+                    status_dot_color(true, dark)
+                } else {
+                    muted_color(dark)
+                })
+                .opacity(if active { 1.0 } else { 0.35 })
+                .is_text_selection_enabled(false)
+                .vertical_alignment(VerticalAlignment::Center)
+        };
+        let status_metrics_row = |time_label: &str,
+                                  time_value: String,
+                                  rate_label: &str,
+                                  rate_value: String,
+                                  active: bool| {
+            Grid::new()
+                .columns([
+                    GridLength::Pixel(status_time_label_width),
+                    GridLength::Pixel(status_time_value_width),
+                    GridLength::Pixel(status_metrics_spacer),
+                    GridLength::Pixel(status_rate_label_width),
+                    GridLength::Pixel(status_rate_value_width),
+                    GridLength::Pixel(status_indicator_width),
+                ])
+                .column_spacing(status_metrics_row_spacing)
+                .width(status_metrics_width)
+                .children((
+                    status_cell_label(i18n::tr(time_label), status_time_label_width).grid_column(0),
+                    status_cell_value(time_value, status_time_value_width).grid_column(1),
+                    status_cell_label(i18n::tr(rate_label), status_rate_label_width).grid_column(3),
+                    status_cell_value(rate_value, status_rate_value_width).grid_column(4),
+                    status_indicator(active).grid_column(5),
+                ))
+        };
+        let status_metrics_panel = StackPanel::new()
+            .orientation(Orientation::Vertical)
+            .spacing(1.0)
+            .width(status_metrics_width)
+            .vertical_alignment(VerticalAlignment::Center)
+            .children((
+                status_metrics_row(
+                    "已用时间",
+                    format_status_clock(self.progress_elapsed_ms),
+                    "读取速率",
+                    format_rate_bytes_per_sec(self.progress_read_rate),
+                    self.progress_read_active,
+                ),
+                status_metrics_row(
+                    "预计时间",
+                    self.progress_eta_ms
+                        .map(format_status_clock)
+                        .unwrap_or_else(|| "––:––".to_string()),
+                    "写入速率",
+                    format_rate_bytes_per_sec(self.progress_write_rate),
+                    self.progress_write_active,
+                ),
+            ));
+        let status_word_color = if self.operation_paused || self.pause_pending {
+            if dark {
+                Color::rgb(255, 199, 82)
+            } else {
+                Color::rgb(158, 104, 0)
+            }
+        } else if self.busy {
+            status_dot_color(true, dark)
+        } else if self.progress_status_word == "失败" {
+            if dark {
+                Color::rgb(255, 110, 110)
+            } else {
+                Color::rgb(196, 43, 28)
+            }
+        } else {
+            ink_color(dark)
+        };
+        let status_word_text = TextBlock::new()
+            .text(i18n::string(&self.progress_status_word))
+            .font_size(16.0)
+            .line_height(22.0)
+            .font_weight(FontWeight::SEMI_BOLD)
+            .foreground(status_word_color)
+            .width(status_word_width)
+            .text_alignment(TextAlignment::Center)
+            .text_wrapping(TextWrapping::NoWrap)
+            .text_trimming(TextTrimming::CharacterEllipsis)
+            .is_text_selection_enabled(false)
+            .vertical_alignment(VerticalAlignment::Center);
+        let status_connection = Grid::new()
+            .columns([GridLength::Auto, GridLength::STAR])
+            .column_spacing(4.0)
+            .vertical_alignment(VerticalAlignment::Center)
+            .children((
+                status_dot.grid_column(0),
                 TextBlock::new()
-                    .text(i18n::string(&overall_label))
-                    .font_size(10.0)
-                    .foreground(muted_color(dark))
+                    .text(status_text)
+                    .font_size(12.5)
+                    .line_height(16.0)
+                    .text_wrapping(TextWrapping::Wrap)
+                    .max_lines(2)
                     .text_trimming(TextTrimming::CharacterEllipsis)
                     .is_text_selection_enabled(false)
-                    .automation_name("总进度信息"),
-                overall_bar.automation_name("总进度"),
-                ProgressBar::new()
-                    .minimum(0.0)
-                    .maximum(100.0)
-                    .value(self.progress)
-                    .width(progress_bar_width)
-                    .automation_name("分进度"),
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .grid_column(1),
             ));
+        let status_buttons_enabled = self.busy && !self.cancel_requested && !self.firmware_updating;
+        let pause_enabled = status_buttons_enabled && !self.auto_probe_active;
+        let pause_button = if self.operation_paused {
+            compact_action_button(
+                "继续",
+                ButtonTone::Green,
+                dark,
+                pause_enabled,
+                context.message(Message::TogglePauseOperation),
+            )
+        } else {
+            compact_action_button(
+                "暂停",
+                ButtonTone::Yellow,
+                dark,
+                pause_enabled && !self.pause_pending,
+                context.message(Message::TogglePauseOperation),
+            )
+        }
+        .width(status_button_width);
         let status_bar = bar_card(
             Grid::new()
                 .columns([
                     GridLength::STAR,
                     GridLength::Auto,
-                    GridLength::Auto,
-                    GridLength::Auto,
-                    GridLength::Auto,
+                    GridLength::Pixel(status_metrics_width),
+                    GridLength::Pixel(status_word_width),
+                    GridLength::Pixel(status_button_width),
+                    GridLength::Pixel(status_button_width),
                 ])
                 .column_spacing(8.0)
                 .children((
-                    StackPanel::new()
-                        .orientation(Orientation::Horizontal)
-                        .spacing(4.0)
-                        .children((
-                            status_dot,
-                            TextBlock::new()
-                                .text(status_text)
-                                .font_size(11.5)
-                                .text_trimming(TextTrimming::CharacterEllipsis)
-                                .is_text_selection_enabled(false)
-                                .vertical_alignment(VerticalAlignment::Center),
-                        ))
-                        .grid_column(0),
-                    overall_progress_panel.grid_column(1),
-                    TextBlock::new()
-                        .text(i18n::string(&progress_metrics))
-                        .font_size(10.5)
-                        .text_trimming(TextTrimming::CharacterEllipsis)
-                        .is_text_selection_enabled(false)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .grid_column(2),
-                    TextBlock::new()
-                        .text(i18n::string(&self.progress_text))
-                        .font_size(10.5)
-                        .max_width(130.0)
-                        .text_trimming(TextTrimming::CharacterEllipsis)
-                        .is_text_selection_enabled(false)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .grid_column(3),
-                    Button::new()
-                        .content(i18n::tr("取消"))
-                        .style(ButtonStyle::Subtle)
-                        .is_enabled(self.busy && !self.cancel_requested && !self.firmware_updating)
-                        .on_click(context.message(Message::CancelOperation))
-                        .grid_column(4),
+                    status_connection.grid_column(0),
+                    status_progress_panel.grid_column(1),
+                    status_metrics_panel.grid_column(2),
+                    status_word_text.grid_column(3),
+                    pause_button.grid_column(4),
+                    compact_action_button(
+                        "取消",
+                        ButtonTone::Red,
+                        dark,
+                        status_buttons_enabled,
+                        context.message(Message::CancelOperation),
+                    )
+                    .width(status_button_width)
+                    .grid_column(5),
                 )),
         );
 
         let any_auto = self.auto_id_check
+            || self.auto_sn_check
             || self.auto_erase
             || self.auto_blank_check
             || self.auto_write
-            || self.auto_verify;
+            || self.auto_verify
+            || self.auto_fuse_lock;
+        let mut auto_children: Vec<View> = vec![
+            TextBlock::new()
+                .text(i18n::tr("自动操作"))
+                .font_size(11.5)
+                .font_weight(FontWeight::SEMI_BOLD)
+                .vertical_alignment(VerticalAlignment::Center)
+                .tooltip(i18n::tr(
+                    "自动顺序：ID 校验 → 序列号 → 擦除 → 查空 → 写入 → 校验 → 熔丝/加密位",
+                )),
+            CheckBox::new()
+                .content(i18n::tr("ID 校验"))
+                .min_width(0.0)
+                .is_checked(self.auto_id_check)
+                .is_enabled(idle)
+                .on_is_checked_changed(context.callback(Message::AutoIdChanged))
+                .into(),
+            CheckBox::new()
+                .content(i18n::tr("序列号"))
+                .min_width(0.0)
+                .is_checked(self.auto_sn_check)
+                .is_enabled(idle)
+                .on_is_checked_changed(context.callback(Message::AutoSnChanged))
+                .into(),
+            CheckBox::new()
+                .content(i18n::tr("擦除"))
+                .min_width(0.0)
+                .is_checked(self.auto_erase)
+                .is_enabled(idle)
+                .on_is_checked_changed(context.callback(Message::AutoEraseChanged))
+                .into(),
+            CheckBox::new()
+                .content(i18n::tr("查空"))
+                .min_width(0.0)
+                .is_checked(self.auto_blank_check)
+                .is_enabled(idle)
+                .on_is_checked_changed(context.callback(Message::AutoBlankChanged))
+                .into(),
+            CheckBox::new()
+                .content(i18n::tr("写入"))
+                .min_width(0.0)
+                .is_checked(self.auto_write)
+                .is_enabled(idle)
+                .on_is_checked_changed(context.callback(Message::AutoWriteChanged))
+                .into(),
+            CheckBox::new()
+                .content(i18n::tr("校验"))
+                .min_width(0.0)
+                .is_checked(self.auto_verify)
+                .is_enabled(idle)
+                .on_is_checked_changed(context.callback(Message::AutoVerifyChanged))
+                .into(),
+        ];
+        if self.transport_index == 9 {
+            auto_children.push(
+                CheckBox::new()
+                    .content(i18n::tr("熔丝/加密"))
+                    .min_width(0.0)
+                    .is_checked(self.auto_fuse_lock)
+                    .is_enabled(idle)
+                    .on_is_checked_changed(context.callback(Message::AutoFuseChanged))
+                    .into(),
+            );
+        }
+        auto_children.push(
+            Button::new()
+                .content(i18n::tr("开始自动"))
+                .style(ButtonStyle::Accent)
+                .is_enabled(can_op && any_auto)
+                .on_click(context.message(Message::RunAuto))
+                .into(),
+        );
         let auto_bar = bar_card(
             StackPanel::new()
                 .orientation(Orientation::Horizontal)
                 .spacing(8.0)
-                .children((
-                    TextBlock::new()
-                        .text(i18n::tr(
-                            "自动操作（顺序：ID 校验 → 擦除 → 查空 → 写入 → 校验）",
-                        ))
-                        .font_size(11.5)
-                        .font_weight(FontWeight::SEMI_BOLD)
-                        .vertical_alignment(VerticalAlignment::Center),
-                    CheckBox::new()
-                        .content(i18n::tr("ID 校验"))
-                        .min_width(0.0)
-                        .is_checked(self.auto_id_check)
-                        .is_enabled(idle)
-                        .on_is_checked_changed(context.callback(Message::AutoIdChanged)),
-                    CheckBox::new()
-                        .content(i18n::tr("擦除"))
-                        .min_width(0.0)
-                        .is_checked(self.auto_erase)
-                        .is_enabled(idle)
-                        .on_is_checked_changed(context.callback(Message::AutoEraseChanged)),
-                    CheckBox::new()
-                        .content(i18n::tr("查空"))
-                        .min_width(0.0)
-                        .is_checked(self.auto_blank_check)
-                        .is_enabled(idle)
-                        .on_is_checked_changed(context.callback(Message::AutoBlankChanged)),
-                    CheckBox::new()
-                        .content(i18n::tr("写入"))
-                        .min_width(0.0)
-                        .is_checked(self.auto_write)
-                        .is_enabled(idle)
-                        .on_is_checked_changed(context.callback(Message::AutoWriteChanged)),
-                    CheckBox::new()
-                        .content(i18n::tr("校验"))
-                        .min_width(0.0)
-                        .is_checked(self.auto_verify)
-                        .is_enabled(idle)
-                        .on_is_checked_changed(context.callback(Message::AutoVerifyChanged)),
-                    Button::new()
-                        .content(i18n::tr("开始自动"))
-                        .style(ButtonStyle::Accent)
-                        .is_enabled(can_op && any_auto)
-                        .on_click(context.message(Message::RunAuto)),
-                )),
+                .children(auto_children),
         );
         let mut root_rows: Vec<GridLength> = Vec::new();
         let mut root_children: Vec<View> = Vec::new();
@@ -5203,6 +8586,117 @@ impl Component for OmniProgApp {
                         ),
                 )
                 .on_closed(context.callback(Message::XtwFirmwareConfirmClosed));
+            root.content_dialog(dialog)
+        } else if let Some(path) = &self.xtw3_firmware_confirm {
+            let message = format!(
+                "将通过 XTW-3 BOOT 模式刷写固件包：\n\n{}\n\n刷写期间请勿断电或拔出 USB；否则烧录器可能无法恢复。完成后设备会自动重启并重新连接。\n只有点击“开始刷写”才会进入 BOOT 模式并写入；点击“取消”不会发送任何命令或写入设备。",
+                path.display()
+            );
+            let message = i18n::string(&message);
+            let dialog = ContentDialog::new()
+                .is_open(true)
+                .title(i18n::tr("确认 XTW-3 固件更新"))
+                .primary_button_text(i18n::tr("开始刷写"))
+                .close_button_text(i18n::tr("取消"))
+                .default_button(ContentDialogButton::None)
+                .resource_overrides(dialog_tones.clone())
+                .content(
+                    ScrollViewer::new()
+                        .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+                        .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+                        .max_height(220.0)
+                        .content(
+                            TextBlock::new()
+                                .text(message)
+                                .font_size(13.0)
+                                .line_height(17.0)
+                                .text_wrapping(TextWrapping::Wrap)
+                                .is_text_selection_enabled(true)
+                                .margin(scroll_content_margin()),
+                        ),
+                )
+                .on_closed(context.callback(Message::Xtw3FirmwareConfirmClosed));
+            root.content_dialog(dialog)
+        } else if let Some(shrink) = &self.buffer_shrink {
+            let message = format!(
+                "目标芯片 {} 的容量 {} (0x{:X}) 小于当前读取/写入缓冲区 {} (0x{:X})。\n\n请选择：\n· 保留前半部分：保留缓冲区前 {} 字节，截去超出新容量的部分。\n· 清空双缓冲：将读取与写入缓冲全部重置为 0xFF。",
+                shrink.chip_name,
+                fmt_size(shrink.new_size),
+                shrink.new_size,
+                fmt_size(shrink.old_size),
+                shrink.old_size,
+                fmt_size(shrink.new_size),
+            );
+            let message = i18n::string(&message);
+            let dialog = ContentDialog::new()
+                .is_open(true)
+                .title(i18n::tr("芯片容量小于现有缓冲"))
+                .primary_button_text(i18n::tr("保留前半部分"))
+                .close_button_text(i18n::tr("清空双缓冲"))
+                .default_button(ContentDialogButton::None)
+                .resource_overrides(dialog_tones.clone())
+                .content(
+                    ScrollViewer::new()
+                        .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+                        .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+                        .max_height(220.0)
+                        .content(
+                            TextBlock::new()
+                                .text(message)
+                                .font_size(13.0)
+                                .line_height(17.0)
+                                .text_wrapping(TextWrapping::Wrap)
+                                .is_text_selection_enabled(true)
+                                .margin(scroll_content_margin()),
+                        ),
+                )
+                .on_closed(context.callback(Message::BufferShrinkClosed));
+            root.content_dialog(dialog)
+        } else if self.ch341a_1v8_warning.is_some() {
+            let message = i18n::string(
+                "需要物理连接 3.3V-1.8V LDO转接器！如果未安装或不知道这是什么，请选择“取消”！！！",
+            );
+            let dialog = ContentDialog::new()
+                .is_open(true)
+                .title(i18n::tr("1.8V 适配器警告"))
+                .primary_button_text(i18n::tr("已安装，继续"))
+                .close_button_text(i18n::tr("取消"))
+                .default_button(ContentDialogButton::None)
+                .resource_overrides(dialog_tones.clone())
+                .content(
+                    ScrollViewer::new()
+                        .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+                        .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+                        .max_height(500.0)
+                        .content(
+                            StackPanel::new().width(420.0).spacing(8.0).children((
+                                Image::new()
+                                    .source_data(EncodedImage::from_static(
+                                        CH341A_1V8_ADAPTER_ORIGINAL,
+                                    ))
+                                    .width(406.0)
+                                    .height(259.8)
+                                    .stretch(Stretch::Uniform)
+                                    .horizontal_alignment(HorizontalAlignment::Center),
+                                Image::new()
+                                    .source_data(EncodedImage::from_static(CH341A_1V8_ADAPTER_PNG))
+                                    .width(406.0)
+                                    .height(169.2)
+                                    .stretch(Stretch::Uniform)
+                                    .horizontal_alignment(HorizontalAlignment::Center),
+                                TextBlock::new()
+                                    .text(message)
+                                    .font_size(13.0)
+                                    .font_weight(FontWeight::BOLD)
+                                    .foreground(Color::rgb(255, 72, 72))
+                                    .line_height(17.0)
+                                    .text_alignment(TextAlignment::Center)
+                                    .text_wrapping(TextWrapping::Wrap)
+                                    .is_text_selection_enabled(true),
+                            )),
+                        ),
+                )
+                .on_closed(context.callback(Message::Ch341a1v8WarningClosed));
             root.content_dialog(dialog)
         } else if let Some(confirm) = &self.confirm {
             let title = match (confirm.action, confirm.differential, confirm.skip_blank) {
@@ -5352,6 +8846,326 @@ impl Component for OmniProgApp {
                 )
                 .on_closed(context.callback(Message::PatternDialogClosed));
             root.content_dialog(dialog)
+        } else if let Some(load) = &self.load_at_offset_dialog {
+            let buffer_len = self
+                .buffer
+                .as_ref()
+                .map(|snapshot| snapshot.chip_size)
+                .unwrap_or(0);
+            let validation = validate_load_at_offset(load, buffer_len);
+            let valid = validation.is_ok();
+            let mut children: Vec<View> = Vec::new();
+            let mut info = format!(
+                "文件: {} · 数据 {} 字节（0x{:X}）",
+                load.file_name, load.data_bytes, load.data_bytes
+            );
+            if load.addressed {
+                info.push_str(&format!(
+                    " · HEX/S-record {} 段，地址跨度 0x{:X} 字节（从 0 归一化到指定偏移）",
+                    load.segment_count, load.span_len
+                ));
+            } else {
+                info.push_str(&format!(" · 放置长度 0x{:X} 字节", load.span_len));
+            }
+            children.push(
+                small_text(info)
+                    .foreground(muted_color(dark))
+                    .text_wrapping(TextWrapping::Wrap)
+                    .into(),
+            );
+            children.push(
+                Grid::new()
+                    .columns([
+                        GridLength::Pixel(56.0),
+                        GridLength::Pixel(150.0),
+                        GridLength::STAR,
+                    ])
+                    .column_spacing(6.0)
+                    .children((
+                        compact_label("偏移").grid_column(0),
+                        TextBox::new()
+                            .text(load.offset_text.clone())
+                            .width(150.0)
+                            .automation_name("打开到指定偏移")
+                            .on_text_changed(context.callback(|value: Rc<str>| {
+                                Message::LoadAtOffsetChanged(value.to_string())
+                            }))
+                            .grid_column(1),
+                        TextBlock::new()
+                            .text(i18n::tr("支持 0x 十六进制、十进制、KiB / MiB"))
+                            .font_size(10.5)
+                            .foreground(muted_color(dark))
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .grid_column(2),
+                    ))
+                    .into(),
+            );
+            children.push(
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(10.0)
+                    .children((
+                        compact_label("放置方式"),
+                        RadioButton::new()
+                            .group_name("load_at_offset_mode")
+                            .content(TextBlock::new().text(i18n::tr("覆盖")).font_size(12.0))
+                            .is_checked(!load.insert)
+                            .on_checked(context.callback(|checked: Option<bool>| {
+                                if checked == Some(true) {
+                                    Message::LoadAtOffsetModeChanged(false)
+                                } else {
+                                    Message::SpiSpeedChanged(None)
+                                }
+                            })),
+                        RadioButton::new()
+                            .group_name("load_at_offset_mode")
+                            .content(TextBlock::new().text(i18n::tr("插入")).font_size(12.0))
+                            .is_checked(load.insert)
+                            .on_checked(context.callback(|checked: Option<bool>| {
+                                if checked == Some(true) {
+                                    Message::LoadAtOffsetModeChanged(true)
+                                } else {
+                                    Message::SpiSpeedChanged(None)
+                                }
+                            })),
+                    ))
+                    .into(),
+            );
+            let (summary, summary_color) = match validation {
+                Ok(offset) => {
+                    if load.insert {
+                        let available = buffer_len - offset;
+                        let inserted = load.span_len.min(available);
+                        let file_dropped = load.span_len - inserted;
+                        let mut text = format!(
+                            "插入会改变写入缓冲数据长度：从 0x{offset:X} 起插入 0x{inserted:X} 字节，偏移后的数据整体右移；写入缓冲固定总长 0x{buffer_len:X}，末尾 0x{inserted:X} 字节将被截断。"
+                        );
+                        if file_dropped > 0 {
+                            text.push_str(&format!(
+                                " 可用空间仅 0x{available:X} 字节，文件超出部分 0x{file_dropped:X} 字节将不写入。"
+                            ));
+                        }
+                        let color = if dark {
+                            Color::rgb(255, 214, 102)
+                        } else {
+                            Color::rgb(154, 103, 0)
+                        };
+                        (text, color)
+                    } else {
+                        (
+                            format!(
+                                "覆盖写入：从 0x{offset:X} 到 0x{:X}，共 0x{:X} 字节；不改变写入缓冲长度。",
+                                offset + load.span_len,
+                                load.span_len
+                            ),
+                            muted_color(dark),
+                        )
+                    }
+                }
+                Err(err) => (
+                    format!("无法打开：{err}"),
+                    log_color(LogKind::Error, dark).unwrap_or_else(|| muted_color(dark)),
+                ),
+            };
+            children.push(
+                TextBlock::new()
+                    .text(i18n::string(&summary))
+                    .font_size(11.0)
+                    .foreground(summary_color)
+                    .text_wrapping(TextWrapping::Wrap)
+                    .into(),
+            );
+            let dialog = ContentDialog::new()
+                .is_open(true)
+                .title(i18n::tr("打开到指定offset"))
+                .primary_button_text(i18n::tr("加载"))
+                .close_button_text(i18n::tr("取消"))
+                .default_button(ContentDialogButton::None)
+                .resource_overrides(dialog_tones.clone())
+                .is_primary_button_enabled(valid)
+                .content(
+                    StackPanel::new()
+                        .spacing(8.0)
+                        .children(children)
+                        .width(470.0),
+                )
+                .on_closed(context.callback(Message::LoadAtOffsetDialogClosed));
+            root.content_dialog(dialog)
+        } else if let Some(save) = &self.save_range_dialog {
+            let buffer_len = self
+                .buffer
+                .as_ref()
+                .map(|snapshot| snapshot.chip_size)
+                .unwrap_or(0);
+            let range_result = validate_save_range(save, buffer_len);
+            let valid = range_result.is_ok();
+            let mut children: Vec<View> = Vec::new();
+            children.push(
+                small_text("选择缓冲来源、范围和保存方式；默认范围与当前缓冲区选区一致。")
+                    .foreground(muted_color(dark))
+                    .into(),
+            );
+            children.push(
+                small_text("范围数值支持 0x 十六进制、十进制及 KiB / MiB 单位。")
+                    .foreground(muted_color(dark))
+                    .into(),
+            );
+            children.push(
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(10.0)
+                    .children((
+                        compact_label("缓冲来源"),
+                        RadioButton::new()
+                            .group_name("save_range_source")
+                            .content(TextBlock::new().text(i18n::tr("读取缓冲")).font_size(12.0))
+                            .is_checked(save.source == BufferSource::Read)
+                            .on_checked(context.callback(|checked: Option<bool>| {
+                                if checked == Some(true) {
+                                    Message::SaveRangeSourceChanged(BufferSource::Read)
+                                } else {
+                                    Message::SpiSpeedChanged(None)
+                                }
+                            })),
+                        RadioButton::new()
+                            .group_name("save_range_source")
+                            .content(TextBlock::new().text(i18n::tr("写入缓冲")).font_size(12.0))
+                            .is_checked(save.source == BufferSource::Write)
+                            .on_checked(context.callback(|checked: Option<bool>| {
+                                if checked == Some(true) {
+                                    Message::SaveRangeSourceChanged(BufferSource::Write)
+                                } else {
+                                    Message::SpiSpeedChanged(None)
+                                }
+                            })),
+                    ))
+                    .into(),
+            );
+            let (
+                mode_label,
+                first_label,
+                second_label,
+                first_text,
+                second_text,
+                first_field,
+                second_field,
+            ) = match save.mode {
+                RangeInputMode::OffsetLength => (
+                    "偏移 / 长度 ⇄",
+                    "偏移",
+                    "长度",
+                    save.offset_text.clone(),
+                    save.length_text.clone(),
+                    SaveRangeField::Offset,
+                    SaveRangeField::Length,
+                ),
+                RangeInputMode::StartEnd => (
+                    "起点 / 终点 ⇄",
+                    "起始",
+                    "终点",
+                    save.start_text.clone(),
+                    save.end_text.clone(),
+                    SaveRangeField::Start,
+                    SaveRangeField::End,
+                ),
+            };
+            children.push(
+                Button::new()
+                    .style(ButtonStyle::Subtle)
+                    .automation_name("切换保存范围模式")
+                    .content(TextBlock::new().text(i18n::tr(mode_label)).font_size(11.0))
+                    .height(28.0)
+                    .padding(Thickness::xy(8.0, 3.0))
+                    .on_click(context.message(Message::ToggleSaveRangeMode))
+                    .into(),
+            );
+            children.push(
+                Grid::new()
+                    .columns([
+                        GridLength::Pixel(52.0),
+                        GridLength::Pixel(150.0),
+                        GridLength::Pixel(52.0),
+                        GridLength::Pixel(150.0),
+                    ])
+                    .column_spacing(6.0)
+                    .children((
+                        compact_label(first_label).grid_column(0),
+                        TextBox::new()
+                            .text(first_text)
+                            .width(150.0)
+                            .automation_name(format!("保存{first_label}"))
+                            .on_text_changed(context.callback(move |value: Rc<str>| {
+                                Message::SaveRangeFieldChanged(first_field, value.to_string())
+                            }))
+                            .grid_column(1),
+                        compact_label(second_label).grid_column(2),
+                        TextBox::new()
+                            .text(second_text)
+                            .width(150.0)
+                            .automation_name(format!("保存{second_label}"))
+                            .on_text_changed(context.callback(move |value: Rc<str>| {
+                                Message::SaveRangeFieldChanged(second_field, value.to_string())
+                            }))
+                            .grid_column(3),
+                    ))
+                    .into(),
+            );
+            children.push(
+                CheckBox::new()
+                    .content(i18n::tr("完整缓冲长度（范围外填充 FF）"))
+                    .is_checked(save.full_length_ff)
+                    .on_is_checked_changed(context.callback(Message::SaveRangeFullLengthChanged))
+                    .into(),
+            );
+            let summary = match range_result {
+                Ok(range) => {
+                    let end = range.end().unwrap_or(range.offset);
+                    let source_label = match save.source {
+                        BufferSource::Read => "读取缓冲",
+                        BufferSource::Write => "写入缓冲",
+                    };
+                    if save.full_length_ff {
+                        format!(
+                            "完整长度模式：从{}保存 0x0..0x{buffer_len:X}（0x{buffer_len:X} 字节），其中 0x{:X}..0x{end:X}（0x{:X} 字节）保留原数据，其他字节替换为 0xFF。",
+                            source_label, range.offset, range.len
+                        )
+                    } else {
+                        format!(
+                            "仅保存选定段：从{}保存 0x{:X}..0x{end:X}（0x{:X} 字节）。",
+                            source_label, range.offset, range.len
+                        )
+                    }
+                }
+                Err(err) => format!("无法保存：{err}"),
+            };
+            children.push(
+                TextBlock::new()
+                    .text(i18n::string(&summary))
+                    .font_size(11.0)
+                    .foreground(if valid {
+                        muted_color(dark)
+                    } else {
+                        log_color(LogKind::Error, dark).unwrap_or_else(|| muted_color(dark))
+                    })
+                    .text_wrapping(TextWrapping::Wrap)
+                    .into(),
+            );
+            let dialog = ContentDialog::new()
+                .is_open(true)
+                .title(i18n::tr("保存指定offset段"))
+                .primary_button_text(i18n::tr("保存"))
+                .close_button_text(i18n::tr("取消"))
+                .default_button(ContentDialogButton::None)
+                .resource_overrides(dialog_tones.clone())
+                .is_primary_button_enabled(valid)
+                .content(
+                    StackPanel::new()
+                        .spacing(8.0)
+                        .children(children)
+                        .width(470.0),
+                )
+                .on_closed(context.callback(Message::SaveRangeDialogClosed));
+            root.content_dialog(dialog)
         } else if let Some(fill) = &self.fill_dialog {
             let region_label = match fill.target {
                 HexEditTarget::Buffer(BufferRegion::Main) => "写入缓冲 · 主存储区".to_string(),
@@ -5443,45 +9257,159 @@ impl Component for OmniProgApp {
                     .into(),
             );
             children.push(
-                Grid::new()
-                    .columns([
-                        GridLength::Pixel(110.0),
-                        GridLength::Pixel(90.0),
-                        GridLength::STAR,
-                    ])
-                    .column_spacing(6.0)
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(10.0)
                     .children((
-                        compact_label("填充字节 (HEX)").grid_column(0),
-                        TextBox::new()
-                            .text(fill.value_text.clone())
-                            .width(84.0)
-                            .automation_name("填充字节")
-                            .on_text_changed(
-                                context.callback(|v: Rc<str>| {
-                                    Message::FillValueChanged(v.to_string())
-                                }),
+                        compact_label("填充模式"),
+                        RadioButton::new()
+                            .group_name("fill_mode")
+                            .content(TextBlock::new().text(i18n::tr("单字节")).font_size(12.0))
+                            .is_checked(fill.fill_mode == FillMode::Byte)
+                            .on_checked(context.callback(|checked: Option<bool>| {
+                                if checked == Some(true) {
+                                    Message::FillModeChanged(FillMode::Byte)
+                                } else {
+                                    Message::SpiSpeedChanged(None)
+                                }
+                            })),
+                        RadioButton::new()
+                            .group_name("fill_mode")
+                            .content(
+                                TextBlock::new()
+                                    .text(i18n::tr("字（16 位小端）"))
+                                    .font_size(12.0),
                             )
-                            .grid_column(1),
-                        TextBlock::new()
-                            .text(i18n::tr("单个字节，默认 FF，例如 0A"))
-                            .font_size(10.5)
-                            .foreground(muted_color(dark))
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .grid_column(2),
+                            .is_checked(fill.fill_mode == FillMode::Word)
+                            .on_checked(context.callback(|checked: Option<bool>| {
+                                if checked == Some(true) {
+                                    Message::FillModeChanged(FillMode::Word)
+                                } else {
+                                    Message::SpiSpeedChanged(None)
+                                }
+                            })),
+                        RadioButton::new()
+                            .group_name("fill_mode")
+                            .content(
+                                TextBlock::new()
+                                    .text(i18n::tr("随机（非 FF）"))
+                                    .font_size(12.0),
+                            )
+                            .is_checked(fill.fill_mode == FillMode::Random)
+                            .on_checked(context.callback(|checked: Option<bool>| {
+                                if checked == Some(true) {
+                                    Message::FillModeChanged(FillMode::Random)
+                                } else {
+                                    Message::SpiSpeedChanged(None)
+                                }
+                            })),
                     ))
                     .into(),
             );
+            match fill.fill_mode {
+                FillMode::Byte => children.push(
+                    Grid::new()
+                        .columns([
+                            GridLength::Pixel(110.0),
+                            GridLength::Pixel(90.0),
+                            GridLength::STAR,
+                        ])
+                        .column_spacing(6.0)
+                        .children((
+                            compact_label("填充字节 (HEX)").grid_column(0),
+                            TextBox::new()
+                                .text(fill.value_text.clone())
+                                .width(84.0)
+                                .automation_name("填充字节")
+                                .on_text_changed(context.callback(|v: Rc<str>| {
+                                    Message::FillValueChanged(v.to_string())
+                                }))
+                                .grid_column(1),
+                            TextBlock::new()
+                                .text(i18n::tr("单个字节，默认 FF，例如 0A"))
+                                .font_size(10.5)
+                                .foreground(muted_color(dark))
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .grid_column(2),
+                        ))
+                        .into(),
+                ),
+                FillMode::Word => {
+                    children.push(
+                        Grid::new()
+                            .columns([
+                                GridLength::Pixel(110.0),
+                                GridLength::Pixel(90.0),
+                                GridLength::STAR,
+                            ])
+                            .column_spacing(6.0)
+                            .children((
+                                compact_label("填充字 (HEX)").grid_column(0),
+                                TextBox::new()
+                                    .text(fill.word_text.clone())
+                                    .width(84.0)
+                                    .automation_name("填充字")
+                                    .on_text_changed(context.callback(|v: Rc<str>| {
+                                        Message::FillWordChanged(v.to_string())
+                                    }))
+                                    .grid_column(1),
+                                TextBlock::new()
+                                    .text(i18n::tr(
+                                        "16 位字按小端写入（如 1234 写入 34 12）；长度向下取偶数",
+                                    ))
+                                    .font_size(10.5)
+                                    .foreground(muted_color(dark))
+                                    .text_wrapping(TextWrapping::Wrap)
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .grid_column(2),
+                            ))
+                            .into(),
+                    )
+                }
+                FillMode::Random => children.push(
+                    TextBlock::new()
+                        .text(i18n::tr(
+                            "每个字节随机生成 0x00..0xFE（不会生成 0xFF），用于生成测试图案。",
+                        ))
+                        .font_size(11.0)
+                        .foreground(muted_color(dark))
+                        .text_wrapping(TextWrapping::Wrap)
+                        .into(),
+                ),
+            }
             let summary = match target {
-                Some((_, range, value)) => format!(
+                Some((_, range, FillPattern::Byte(value))) => format!(
                     "将把 0x{:X}..0x{:X}（{} 字节）填充为 0x{value:02X}",
                     range.offset,
                     range.end().unwrap_or(range.offset),
                     range.len
                 ),
-                None => {
-                    "范围或填充字节无效：范围为非空且不越界，填充字节为 00..FF 的单个十六进制值。"
-                        .into()
+                Some((_, range, FillPattern::Word(value))) => {
+                    let bytes = value.to_le_bytes();
+                    format!(
+                        "将把 0x{:X}..0x{:X}（{} 字节）按 16 位小端重复填充为 0x{value:04X}（每字 {:02X} {:02X}）",
+                        range.offset,
+                        range.end().unwrap_or(range.offset),
+                        range.len,
+                        bytes[0],
+                        bytes[1]
+                    )
                 }
+                Some((_, range, FillPattern::Random)) => format!(
+                    "将把 0x{:X}..0x{:X}（{} 字节）填充为随机非 0xFF 字节",
+                    range.offset,
+                    range.end().unwrap_or(range.offset),
+                    range.len
+                ),
+                None => match fill.fill_mode {
+                    FillMode::Byte => {
+                        "范围或填充字节无效：范围为非空且不越界，填充字节为 00..FF 的单个十六进制值。".into()
+                    }
+                    FillMode::Word => {
+                        "范围或填充字无效：范围至少 2 字节且对齐后不越界，填充字为 0000..FFFF 的 1-4 位十六进制。".into()
+                    }
+                    FillMode::Random => "范围无效：范围为非空且不越界。".into(),
+                },
             };
             children.push(
                 TextBlock::new()
@@ -5510,6 +9438,245 @@ impl Component for OmniProgApp {
                         .width(430.0),
                 )
                 .on_closed(context.callback(Message::FillDialogClosed));
+            root.content_dialog(dialog)
+        } else if self.ext_dialog_open {
+            let sn_ready = idle && has_chip && has_buffer;
+            let file_ready = idle && has_buffer;
+            let device_ready = can_op;
+            let mut children: Vec<View> = Vec::new();
+            children.push(
+                small_text(
+                    "EZP2025 扩展功能：序列号写入、按地址加载文件、熔丝与加密位原始字节读写。",
+                )
+                .foreground(muted_color(dark))
+                .into(),
+            );
+            children.push(
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(6.0)
+                    .children((
+                        compact_label("地址 (HEX)"),
+                        TextBox::new()
+                            .text(self.ext_sn_offset_text.clone())
+                            .width(96.0)
+                            .automation_name("EZP扩展地址")
+                            .on_text_changed(
+                                context.callback(|v: Rc<str>| {
+                                    Message::ExtSnOffsetChanged(v.to_string())
+                                }),
+                            ),
+                        compact_label("序列号"),
+                        TextBox::new()
+                            .text(self.ext_sn_value_text.clone())
+                            .width(104.0)
+                            .automation_name("EZP序列号")
+                            .on_text_changed(
+                                context.callback(|v: Rc<str>| {
+                                    Message::ExtSnValueChanged(v.to_string())
+                                }),
+                            ),
+                        compact_action_button(
+                            if self.ext_sn_decrement {
+                                "模式：递减"
+                            } else {
+                                "模式：递增"
+                            },
+                            ButtonTone::Yellow,
+                            dark,
+                            idle,
+                            context.message(Message::ExtSnModeToggled),
+                        )
+                        .automation_name("EZP序列号增减模式")
+                        .tooltip(i18n::tr("自动操作完成后把序列号减 1 / 加 1；不改变写入值")),
+                    ))
+                    .into(),
+            );
+            children.push(
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(6.0)
+                    .children((
+                        compact_action_button(
+                            "写入序列号到缓冲",
+                            ButtonTone::Green,
+                            dark,
+                            sn_ready,
+                            context.message(Message::ExtWriteSn),
+                        )
+                        .automation_name("EZP写入序列号")
+                        .tooltip(i18n::tr(
+                            "把 32 位序列号按小端写入写入缓冲的地址偏移（自动流程可勾选“序列号”并在随后擦除/写入）",
+                        )),
+                        compact_action_button(
+                            "按地址加载文件...",
+                            ButtonTone::Yellow,
+                            dark,
+                            file_ready,
+                            context.message(Message::ExtLoadFile),
+                        )
+                        .automation_name("EZP按地址加载文件")
+                        .tooltip(i18n::tr(
+                            "选择文件并从“地址”偏移处加载到写入缓冲；支持 BIN/HEX/IHEX/EEP/CAP/SREC/S19/S28/S37/MOT",
+                        )),
+                    ))
+                    .into(),
+            );
+            children.push(
+                small_text(
+                    "序列号按 32 位小端写入；自动流程勾选“序列号”时，每轮成功后按模式递增或递减。.cap 文件自动跳过前 2048 字节头。",
+                )
+                .foreground(muted_color(dark))
+                .into(),
+            );
+            children.push(
+                Grid::new()
+                    .columns([
+                        GridLength::Pixel(96.0),
+                        GridLength::Pixel(66.0),
+                        GridLength::Pixel(96.0),
+                        GridLength::STAR,
+                    ])
+                    .column_spacing(6.0)
+                    .children((
+                        compact_label("熔丝长度").grid_column(0),
+                        TextBox::new()
+                            .text(self.ext_fuse_length_text.clone())
+                            .width(56.0)
+                            .automation_name("EZP熔丝长度")
+                            .on_text_changed(context.callback(|v: Rc<str>| {
+                                Message::ExtFuseLengthChanged(v.to_string())
+                            }))
+                            .grid_column(1),
+                        compact_label("熔丝数据 (HEX)").grid_column(2),
+                        TextBox::new()
+                            .text(self.ext_fuse_text.clone())
+                            .automation_name("EZP熔丝数据")
+                            .on_text_changed(
+                                context.callback(|v: Rc<str>| {
+                                    Message::ExtFuseTextChanged(v.to_string())
+                                }),
+                            )
+                            .grid_column(3),
+                    ))
+                    .into(),
+            );
+            children.push(
+                Grid::new()
+                    .columns([GridLength::Pixel(150.0), GridLength::STAR])
+                    .column_spacing(6.0)
+                    .children((
+                        compact_label("加密位数据 (HEX)").grid_column(0),
+                        TextBox::new()
+                            .text(self.ext_lock_text.clone())
+                            .automation_name("EZP加密位数据")
+                            .on_text_changed(
+                                context.callback(|v: Rc<str>| {
+                                    Message::ExtLockTextChanged(v.to_string())
+                                }),
+                            )
+                            .grid_column(1),
+                    ))
+                    .into(),
+            );
+            children.push(
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(6.0)
+                    .children((
+                        compact_action_button(
+                            "读取熔丝",
+                            ButtonTone::Green,
+                            dark,
+                            device_ready,
+                            context.message(Message::ExtReadFuse),
+                        )
+                        .automation_name("EZP读取熔丝"),
+                        compact_action_button(
+                            "写入熔丝",
+                            ButtonTone::Yellow,
+                            dark,
+                            device_ready,
+                            context.message(Message::ExtWriteFuse),
+                        )
+                        .automation_name("EZP写入熔丝"),
+                        compact_action_button(
+                            "默认 FF",
+                            ButtonTone::Yellow,
+                            dark,
+                            idle,
+                            context.message(Message::ExtFuseDefault),
+                        )
+                        .automation_name("EZP熔丝默认值")
+                        .tooltip(i18n::tr(
+                            "将熔丝数据重置为指定长度的全 FF（原厂默认值来自其私有数据库，本项目不附带，使用 FF 默认值）",
+                        )),
+                        compact_action_button(
+                            "读取加密位",
+                            ButtonTone::Green,
+                            dark,
+                            device_ready,
+                            context.message(Message::ExtReadLock),
+                        )
+                        .automation_name("EZP读取加密位"),
+                        compact_action_button(
+                            "写入加密位",
+                            ButtonTone::Yellow,
+                            dark,
+                            device_ready,
+                            context.message(Message::ExtWriteLock),
+                        )
+                        .automation_name("EZP写入加密位"),
+                        compact_action_button(
+                            "读取芯片 ID",
+                            ButtonTone::Green,
+                            dark,
+                            device_ready,
+                            context.message(Message::ExtReadChipId),
+                        )
+                        .automation_name("EZP扩展读取ID"),
+                    ))
+                    .into(),
+            );
+            children.push(
+                small_text(
+                    "熔丝/加密位使用原始字节命令（读取 0x03、写熔丝 0x04、写加密位 0x06），含义随芯片而定，请先读取并确认后再写入；数据最多 43 字节。",
+                )
+                .foreground(muted_color(dark))
+                .into(),
+            );
+            if !self.ext_status.is_empty() {
+                children.push(
+                    TextBlock::new()
+                        .text(i18n::string(&self.ext_status))
+                        .font_size(11.0)
+                        .foreground(muted_color(dark))
+                        .text_wrapping(TextWrapping::Wrap)
+                        .is_text_selection_enabled(true)
+                        .into(),
+                );
+            }
+            let dialog = ContentDialog::new()
+                .is_open(true)
+                .title(i18n::tr("EZP2025 扩展设置"))
+                .close_button_text(i18n::tr("关闭窗口"))
+                .default_button(ContentDialogButton::None)
+                .resource_overrides(dialog_tones.clone())
+                .content(
+                    ScrollViewer::new()
+                        .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+                        .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+                        .max_height(430.0)
+                        .content(
+                            StackPanel::new()
+                                .spacing(8.0)
+                                .width(510.0)
+                                .children(children),
+                        ),
+                )
+                .on_closed(
+                    context.callback(|_result: ContentDialogResult| Message::ExtDialogClosed),
+                );
             root.content_dialog(dialog)
         } else if let Some(action) = self.xtw_read_boost_risk {
             let action_line = match action {
@@ -5635,12 +9802,73 @@ impl OmniProgApp {
                 .is_some_and(|chip| chip.family == ChipFamily::SpiNor)
     }
 
+    /// Selectable clock steps of the selected transport: XTW100 and CH347
+    /// offer their eight native steps, XTW-5 the firmware-supported head of
+    /// [`SpiSpeed::ALL`].
+    fn spi_speed_catalog(&self) -> &'static [SpiSpeed] {
+        match self.transport_index {
+            5 => &SpiSpeed::XTW100_STEPS,
+            6 => &SpiSpeed::CH347_STEPS,
+            _ => &SpiSpeed::ALL[..self.spi_speed_step_count],
+        }
+    }
+
     fn spi_speed_selector_index(&self) -> usize {
         if self.spi_auto_train {
             0
         } else {
-            self.spi_speed_index.min(SpiSpeed::ALL.len() - 1) + 1
+            self.spi_speed_index.min(self.spi_speed_catalog().len() - 1) + 1
         }
+    }
+
+    fn spi_transport_label(&self) -> &'static str {
+        match self.transport_index {
+            5 => "XTW100",
+            6 => "CH347",
+            9 => "EZP2025",
+            _ => "XTW-5",
+        }
+    }
+
+    /// XTW100 and CH347 start at 18 MHz / 15 MHz respectively; keep the menu
+    /// and the device in step when switching interfaces.
+    fn reset_spi_speed_for_transport(&mut self, previous: usize, next: usize) {
+        let previous_selectable = matches!(previous, 4..=6 | 9);
+        let next_selectable = matches!(next, 4..=6 | 9);
+        if previous == next || (!previous_selectable && !next_selectable) {
+            return;
+        }
+        let default_index = match next {
+            5 => SpiSpeed::XTW100_STEPS
+                .iter()
+                .position(|speed| *speed == SpiSpeed::Mhz18)
+                .unwrap_or(0),
+            6 => SpiSpeed::CH347_STEPS
+                .iter()
+                .position(|speed| *speed == SpiSpeed::Mhz15)
+                .unwrap_or(0),
+            _ => 0,
+        };
+        self.spi_speed_index = default_index.min(7);
+        self.spi_speed_applied_index = self.spi_speed_index;
+        self.spi_speed_dirty = false;
+        if !matches!(next, 4..=6 | 9) {
+            self.spi_auto_train = false;
+        }
+    }
+
+    /// Offer the leading `count` steps of [`SpiSpeed::ALL`]. A selection or
+    /// applied mark that the new count no longer covers (the firmware changed
+    /// after a 562.5/281.25 kHz selection) falls back to 18 MHz, the clock
+    /// every XTW-5 firmware starts with, and is re-applied on connect.
+    fn set_spi_speed_step_count(&mut self, count: usize) {
+        let count = count.clamp(1, SpiSpeed::ALL.len());
+        if self.spi_speed_index >= count || self.spi_speed_applied_index >= count {
+            self.spi_speed_index = 0;
+            self.spi_speed_applied_index = 0;
+            self.spi_speed_dirty = true;
+        }
+        self.spi_speed_step_count = count;
     }
 
     fn spi_vcc_from_index(index: usize) -> Option<SpiVcc> {
@@ -5657,17 +9885,18 @@ impl OmniProgApp {
             .unwrap_or(0)
     }
 
-    fn select_xtw_auto_train(&mut self) {
-        if self.transport_index != 4 || self.busy {
+    fn select_spi_auto_train(&mut self) {
+        if !matches!(self.transport_index, 4..=6 | 9) || self.busy {
             return;
         }
+        let label = self.spi_transport_label();
         if self.connected {
             let Some(chip) = self.selected_chip.as_ref() else {
-                self.push_log("XTW-5 Auto train 需要先选择 SPI NOR 芯片".into());
+                self.push_log(format!("{label} Auto train 需要先选择 SPI NOR 芯片"));
                 return;
             };
             if chip.family != ChipFamily::SpiNor {
-                self.push_log("XTW-5 Auto train 仅支持 SPI NOR 芯片".into());
+                self.push_log(format!("{label} Auto train 仅支持 SPI NOR 芯片"));
                 return;
             }
         } else if self
@@ -5675,7 +9904,7 @@ impl OmniProgApp {
             .as_ref()
             .is_some_and(|chip| chip.family != ChipFamily::SpiNor)
         {
-            self.push_log("XTW-5 Auto train 仅支持 SPI NOR 芯片".into());
+            self.push_log(format!("{label} Auto train 仅支持 SPI NOR 芯片"));
             return;
         }
         self.spi_auto_train = true;
@@ -5692,16 +9921,20 @@ impl OmniProgApp {
                 self.service
                     .send(Command::SetXtwWriteBoost { enabled: false });
             }
-            self.start_xtw_spi_training();
+            self.start_spi_training();
         } else {
-            self.push_log(
-                "已切换到 XTW-5 Auto train，连接并选择 SPI NOR 芯片后自动开始训练".into(),
-            );
+            self.push_log(format!(
+                "已切换到 {label} Auto train，连接并选择 SPI NOR 芯片后自动开始训练"
+            ));
         }
     }
 
-    fn start_xtw_spi_training(&mut self) {
-        if self.busy || self.transport_index != 4 || !self.connected || self.firmware_updating {
+    fn start_spi_training(&mut self) {
+        if self.busy
+            || !matches!(self.transport_index, 4..=6 | 9)
+            || !self.connected
+            || self.firmware_updating
+        {
             return;
         }
         let Some(chip) = self.selected_chip.as_ref() else {
@@ -5710,29 +9943,39 @@ impl OmniProgApp {
         if chip.family != ChipFamily::SpiNor {
             if self.spi_auto_train {
                 self.spi_auto_train = false;
-                self.push_log("XTW-5 Auto train 仅支持 SPI NOR 芯片，已退出 Auto train".into());
+                let label = self.spi_transport_label();
+                self.push_log(format!(
+                    "{label} Auto train 仅支持 SPI NOR 芯片，已退出 Auto train"
+                ));
             }
             return;
         }
         self.start_busy("SPI自动训练");
-        self.service.send(Command::TrainXtwSpi);
+        self.service.send(Command::TrainSpi);
     }
 
     fn maybe_start_auto_train(&mut self) {
         if self.spi_auto_train {
-            self.start_xtw_spi_training();
+            self.start_spi_training();
         }
     }
 
-    fn apply_xtw_spi_speed_selection(&mut self, index: usize) {
+    fn apply_spi_speed_selection(&mut self, index: usize) {
+        let Some(speed) = self.spi_speed_catalog().get(index).copied() else {
+            return;
+        };
         self.spi_speed_index = index;
         self.spi_speed_dirty = true;
-        let speed = SpiSpeed::ALL[index];
         if self.connected && !self.busy {
             self.service.send(Command::SetSpiSpeed { speed });
         } else if !self.connected {
             self.push_log(format!(
-                "已选择 XTW-5 SPI 速率 {}，连接后应用",
+                "已选择 {} SPI 速率 {}，连接后应用",
+                match self.transport_index {
+                    5 => "XTW100",
+                    6 => "CH347",
+                    _ => "XTW-5",
+                },
                 speed.label()
             ));
         }
@@ -5759,6 +10002,25 @@ impl OmniProgApp {
         }
     }
 
+    fn xtw3_socket_status_text(&self) -> String {
+        match self.xtw3_socket_state {
+            Some(state) if state.presence_known => format!(
+                "CH1: {} · CH2: {}",
+                i18n::tr(if state.available[0] {
+                    "有芯片"
+                } else {
+                    "无芯片"
+                }),
+                i18n::tr(if state.available[1] {
+                    "有芯片"
+                } else {
+                    "无芯片"
+                })
+            ),
+            _ => i18n::tr("通道未检测").to_string(),
+        }
+    }
+
     fn xtw_channel_allows_boost(&self) -> bool {
         if self.connected && self.channel_supported {
             self.channel_active != Some(1)
@@ -5772,6 +10034,186 @@ impl OmniProgApp {
             && read_boost_enabled
             && self.xtw_channel_allows_boost()
             && SpiSpeed::ALL.get(speed_index).copied() == Some(SpiSpeed::Mhz18)
+    }
+
+    /// Key handling shared by the query box, the dropdown button and the open
+    /// candidate list. Preview events tunnel through the wrapping Borders, so
+    /// whichever of them has focus routes Up/Down/Esc (while the list is open)
+    /// and Enter here.
+    fn chip_key_callback(&self, context: &ViewContext<Self>) -> RoutedCallback<KeyEventInfo> {
+        let sender = context.sender();
+        let list_can_navigate = self.chip_dropdown_open && !self.chips.is_empty();
+        RoutedCallback::new(move |event: KeyEventInfo| match event.key {
+            VirtualKey::UP | VirtualKey::DOWN | VirtualKey::ESCAPE if list_can_navigate => {
+                let _ = sender.send(Message::ChipListKey(event.key));
+                true
+            }
+            VirtualKey::ENTER => {
+                let _ = sender.send(Message::ChipEnter);
+                true
+            }
+            _ => false,
+        })
+    }
+
+    /// Chip-name dropdown: a sidebar-width button that opens the candidate list
+    /// in a transient flyout placed strictly below it. The flyout is windowed
+    /// (`constrain_to_root_bounds(false)`), so WinUI anchors the below placement
+    /// to the monitor work area instead of the window: even with the field near
+    /// the window's bottom edge the list hangs below the button rather than
+    /// flipping upward over the query box. `CHIP_LIST_MAX_HEIGHT` keeps it short
+    /// enough that the work area below the button always has room, so the
+    /// upward fallback is never taken. Transient mode opens the list without
+    /// taking keyboard focus, so typing keeps going into the query box.
+    fn chip_candidate_control(
+        &self,
+        context: &mut ViewContext<Self>,
+        dark: bool,
+        idle: bool,
+        width: f64,
+    ) -> View {
+        let enabled = idle && !self.chips.is_empty();
+        let selected = self
+            .chip_index
+            .and_then(|index| self.chips.get(index))
+            .map(|row| i18n::string(&row.summary));
+        let label = selected.clone().unwrap_or_else(|| {
+            if self.chips.len() == self.chips_total {
+                i18n::string(&format!("选择芯片（共 {}）", self.chips_total))
+            } else {
+                i18n::string(&format!(
+                    "选择芯片（显示 {} / 共 {}）",
+                    self.chips.len(),
+                    self.chips_total
+                ))
+            }
+        });
+        let label_brush: Brush = if selected.is_some() {
+            ThemeBrush::PrimaryText.into()
+        } else {
+            muted_color(dark).into()
+        };
+        let chip_keys = self.chip_key_callback(context);
+        // Rows are given an explicit width so every row fills the list
+        // (a full-width hover/highlight band and proper ellipsis) instead of
+        // sizing to its own text inside the vertical ScrollView. When the
+        // list scrolls, the last SCROLLBAR_GUTTER DIP stay free for the
+        // overlay vertical scrollbar so it never covers the row text.
+        let total = self.chips.len();
+        let list_width = if total == 0 {
+            CHIP_LIST_MIN_WIDTH
+        } else {
+            self.chip_list_width
+        };
+        let row_width = if total > CHIP_VISIBLE_ROWS {
+            list_width - SCROLLBAR_GUTTER
+        } else {
+            list_width
+        };
+        let window_rows = total.min(CHIP_LIST_WINDOW_ROWS);
+        let max_window_start = total.saturating_sub(window_rows);
+        let window_start = self.chip_list_window_start.min(max_window_start);
+        let window_end = window_start.saturating_add(window_rows).min(total);
+        self.chip_list_scroll_bridge.borrow_mut().bounds =
+            ChipWindowBounds::new(window_start, total);
+        let mut rows: Vec<View> = Vec::with_capacity(window_rows + 2);
+        if window_start > 0 {
+            rows.push(
+                Border::new()
+                    .width(row_width)
+                    .height(window_start as f64 * CHIP_ROW_HEIGHT)
+                    .into(),
+            );
+        }
+        for index in window_start..window_end {
+            let row = &self.chips[index];
+            let highlighted = self.chip_list_highlight == Some(index);
+            let mut row_button = Button::new()
+                .style(ButtonStyle::Subtle)
+                .width(row_width)
+                .height(CHIP_ROW_HEIGHT)
+                .min_height(CHIP_ROW_HEIGHT)
+                .padding(Thickness::new(0.0, 0.0, CHIP_ROW_RIGHT_PADDING, 0.0))
+                .horizontal_content_alignment(HorizontalAlignment::Left)
+                .vertical_content_alignment(VerticalAlignment::Center)
+                .is_enabled(idle)
+                .on_click(context.message(Message::ChipPicked(Some(index))))
+                .content(
+                    TextBlock::new()
+                        .text(i18n::string(&row.summary))
+                        .font_size(CHIP_ROW_FONT_SIZE)
+                        .text_trimming(TextTrimming::CharacterEllipsis),
+                );
+            if highlighted {
+                row_button = row_button
+                    .resource_overrides(chip_row_highlight_overrides(dark))
+                    .element_ref(&self.chip_list_focus);
+            }
+            rows.push(row_button.into());
+        }
+        if window_end < total {
+            rows.push(
+                Border::new()
+                    .width(row_width)
+                    .height((total - window_end) as f64 * CHIP_ROW_HEIGHT)
+                    .into(),
+            );
+        }
+        let list = ScrollView::new()
+            .width(list_width)
+            .max_height(CHIP_LIST_MAX_HEIGHT)
+            .content_orientation(ScrollingContentOrientation::Vertical)
+            .vertical_scroll_bar_visibility(ScrollingScrollBarVisibility::Auto)
+            .horizontal_scroll_bar_visibility(ScrollingScrollBarVisibility::Hidden)
+            .element_ref(&self.chip_list_scroll)
+            .content(StackPanel::new().width(row_width).children(rows));
+        // WinUI's FlyoutPresenter reserves 16 DIP of content padding on all
+        // sides, leaving dead bands above and beside the list; cancel all four
+        // sides with a negative margin so the rows run to the popup edges.
+        let flyout = Flyout::rich(
+            Border::new()
+                .margin(Thickness::new(-16.0, -16.0, -16.0, -16.0))
+                .on_preview_key_down(chip_keys.clone())
+                .content(list),
+        )
+        .placement(FlyoutPlacement::BottomEdgeAlignedLeft)
+        .constrain_to_root_bounds(false)
+        .transient(true)
+        .is_open(self.chip_dropdown_open)
+        .on_closed(context.callback(|()| Message::ChipListClosed));
+        let button = Button::new()
+            .automation_name(i18n::tr("芯片名称"))
+            .height(CHIP_DROPDOWN_HEIGHT)
+            .min_height(CHIP_DROPDOWN_HEIGHT)
+            .width(width)
+            .padding(Thickness::xy(10.0, 2.0))
+            .horizontal_content_alignment(HorizontalAlignment::Stretch)
+            .is_enabled(enabled)
+            .on_click(context.message(Message::ChipDropdownClicked))
+            .content(
+                Grid::new()
+                    .columns([GridLength::STAR, GridLength::Pixel(14.0)])
+                    .children((
+                        TextBlock::new()
+                            .text(label)
+                            .font_size(13.5)
+                            .foreground(label_brush)
+                            .text_trimming(TextTrimming::CharacterEllipsis)
+                            .vertical_alignment(VerticalAlignment::Center),
+                        FontIcon::new()
+                            .glyph("\u{E70D}")
+                            .font_size(10.0)
+                            .horizontal_alignment(HorizontalAlignment::Center)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .grid_column(1),
+                    )),
+            )
+            .flyout_with(flyout);
+        // The wrapping Border tunnels preview keys from the focused button.
+        Border::new()
+            .on_preview_key_down(chip_keys)
+            .content(button)
+            .into()
     }
 
     fn hex_tab_button(
@@ -6426,7 +10868,11 @@ impl OmniProgApp {
                         ResourceOverrides::new().set("ButtonBackground", Color::transparent()),
                     )
                     .automation_name("从读出缓冲复制")
-                    .content(TextBlock::new().text(i18n::tr("读出 → 写入")).font_size(11.5))
+                    .content(
+                        TextBlock::new()
+                            .text(i18n::tr("读出 → 写入"))
+                            .font_size(11.5),
+                    )
                     .height(28.0)
                     .padding(Thickness::xy(10.0, 2.0))
                     .is_enabled(self.buffer.is_some() && idle)
@@ -7001,7 +11447,12 @@ fn hex_dual_grid_header(dark: bool, show_ascii: bool) -> Grid {
             .grid_column(if show_ascii { 5 } else { 3 })
             .into(),
     );
-    children.push(hex_dual_separator(dark).grid_row_span(2).grid_column(if show_ascii { 3 } else { 2 }).into());
+    children.push(
+        hex_dual_separator(dark)
+            .grid_row_span(2)
+            .grid_column(if show_ascii { 3 } else { 2 })
+            .into(),
+    );
     if show_ascii {
         children.push(
             hex_header_label("ASCII", dark)
@@ -7056,7 +11507,7 @@ fn format_progress_duration(ms: u64) -> String {
 
 fn format_rate_bytes_per_sec(rate: Option<f64>) -> String {
     let Some(rate) = rate.filter(|rate| rate.is_finite() && *rate > 0.0) else {
-        return "--".to_string();
+        return "--.- KiB/s".to_string();
     };
     const UNITS: [(&str, f64); 4] = [
         ("GiB/s", 1024.0 * 1024.0 * 1024.0),
@@ -7066,35 +11517,93 @@ fn format_rate_bytes_per_sec(rate: Option<f64>) -> String {
     ];
     for (unit, scale) in UNITS {
         if rate >= scale || unit == "B/s" {
-            let value = rate / scale;
-            return if value >= 100.0 {
-                format!("{value:.0} {unit}")
-            } else if value >= 10.0 {
-                format!("{value:.1} {unit}")
-            } else {
-                format!("{value:.2} {unit}")
-            };
+            return format!("{:.1} {unit}", rate / scale);
         }
     }
-    "--".to_string()
+    "--.- KiB/s".to_string()
 }
 
-fn format_progress_metrics(
-    progress: f64,
-    elapsed_ms: u64,
-    eta_ms: Option<u64>,
-    rate_bytes_per_sec: Option<f64>,
-) -> String {
-    let pct = progress.clamp(0.0, 100.0).round();
-    let eta = eta_ms
-        .map(format_progress_duration)
-        .unwrap_or_else(|| "--".to_string());
-    format!(
-        "{pct:.0}% · 已用时间 {} · 预计时间 {} · 瞬时速率 {}",
-        format_progress_duration(elapsed_ms),
-        eta,
-        format_rate_bytes_per_sec(rate_bytes_per_sec)
-    )
+/// Fixed-width clock used by the status bar (`MM:SS`); the ETA placeholder
+/// uses en dashes with nearly the same advance width as digits so values do
+/// not shift neighboring fields.
+fn format_status_clock(ms: u64) -> String {
+    let total_seconds = ms / 1000;
+    format!("{:02}:{:02}", total_seconds / 60, total_seconds % 60)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProgressIoKind {
+    Read,
+    Write,
+}
+
+fn progress_io_kind(phase: &str, message: &str) -> Option<ProgressIoKind> {
+    let message_read =
+        message.contains("读取") || message.contains("校验") || message.contains("查空");
+    let message_write = message.contains("写入")
+        || message.contains("擦除")
+        || message.contains("编程")
+        || message.contains("RMW");
+    match phase {
+        "reading" | "reading backup" | "verifying" | "verifying firmware" | "reading SFDP"
+        | "reading ONFI" | "checking blank" => Some(ProgressIoKind::Read),
+        "erasing" | "programming" | "writing firmware" => Some(ProgressIoKind::Write),
+        _ if message_write => Some(ProgressIoKind::Write),
+        _ if message_read => Some(ProgressIoKind::Read),
+        _ => None,
+    }
+}
+
+fn progress_status_word_for_phase(phase: &str, message: &str) -> Option<&'static str> {
+    match phase {
+        "detecting" => Some("检测中"),
+        "reading" | "reading backup" | "reading SFDP" | "reading ONFI" => Some("读取中"),
+        "verifying" | "verifying firmware" => Some("校验中"),
+        "erasing" => Some("擦除中"),
+        "programming" | "writing firmware" => Some("写入中"),
+        "checking blank" => Some("查空中"),
+        "waiting for chip" => Some("等待芯片"),
+        "waiting for programmer" => Some("等待设备"),
+        "copying" => {
+            if message.contains("校验") {
+                Some("校验中")
+            } else if message.contains("写入")
+                || message.contains("擦除")
+                || message.contains("RMW")
+            {
+                Some("写入中")
+            } else if message.contains("读取") {
+                Some("读取中")
+            } else {
+                Some("复制中")
+            }
+        }
+        _ => None,
+    }
+}
+
+fn status_word_from_label(label: &str) -> &'static str {
+    if label.contains("自动探测") || label.contains("自动检测") {
+        "自动检测"
+    } else if label.contains("固件") {
+        "写入固件中"
+    } else if label.contains("校验") || label.contains("ID") {
+        "校验中"
+    } else if label.contains("查空") {
+        "查空中"
+    } else if label.contains("擦除") {
+        "擦除中"
+    } else if label.contains("写入") || label.contains("烧录") {
+        "写入中"
+    } else if label.contains("读取") || label.contains("读出") {
+        "读取中"
+    } else if label.contains("测速") {
+        "测速中"
+    } else if label.contains("复制") {
+        "复制中"
+    } else {
+        "处理中"
+    }
 }
 
 fn section_title(text: &str) -> TextBlock {
@@ -7130,16 +11639,31 @@ fn card(content: impl Into<View>) -> Border {
         .content(content)
 }
 
-/// Estimated display width of the widest item at `font_size` (CJK glyphs are
-/// near-square, Latin/digits a bit over half the em).
+/// Display width of the widest item at `font_size`, using the same Segoe UI
+/// metrics table as the chip candidate rows (scaled from 13.5 DIP) so compact
+/// top-bar dropdowns do not reserve excess blank space. CJK glyphs remain
+/// near-square.
 fn fit_text_width(items: &[String], font_size: f64) -> f64 {
+    let ascii_scale = font_size / CHIP_ROW_FONT_SIZE;
     let wide = font_size * 1.05;
-    let narrow = font_size * 0.585;
     items
         .iter()
         .map(|item| {
             item.chars()
-                .map(|ch| if (ch as u32) >= 0x2E80 { wide } else { narrow })
+                .map(|ch| {
+                    let code = ch as u32;
+                    if (32..=126).contains(&code) {
+                        CHIP_ROW_ASCII_WIDTHS[(code - 32) as usize] * ascii_scale
+                    } else if ch == '\u{00B7}' {
+                        2.93 * ascii_scale
+                    } else if ch == '\u{2192}' {
+                        11.65 * ascii_scale
+                    } else if code >= 0x2E80 {
+                        wide
+                    } else {
+                        font_size * 0.585
+                    }
+                })
                 .sum::<f64>()
         })
         .fold(0.0_f64, f64::max)
@@ -7170,6 +11694,7 @@ fn dropdown_button(
         .and_then(|index| items.get(index))
         .cloned()
         .unwrap_or_default();
+    // Compact rows match the chip candidate list density (23-DIP rows).
     let menu = Menu::new(
         items
             .iter()
@@ -7182,13 +11707,15 @@ fn dropdown_button(
                 .unwrap_or(usize::MAX);
             on_pick(index)
         }),
-    );
+    )
+    .compact();
     let button = Button::new()
         .automation_name(automation)
         .height(25.0)
         .min_height(25.0)
         .width(dropdown_fit_width(items, TOP_BAR_FONT_SIZE))
         .padding(Thickness::xy(10.0, 2.0))
+        .horizontal_content_alignment(HorizontalAlignment::Stretch)
         .content(
             Grid::new()
                 .columns([GridLength::STAR, GridLength::Pixel(14.0)])
@@ -7211,6 +11738,61 @@ fn dropdown_button(
         Some(tooltip) => button.tooltip(tooltip).menu(menu),
         None => View::from(button).menu(menu),
     }
+}
+
+/// Full-width sidebar selector using the same compact button geometry as the
+/// chip-name dropdown (stock WinUI ComboBox keeps a ~34-DIP minimum height).
+fn sidebar_dropdown_button(
+    context: &mut ViewContext<OmniProgApp>,
+    automation: &str,
+    items: &[String],
+    selected: usize,
+    width: f64,
+    enabled: bool,
+    on_pick: impl Fn(usize) -> Message + 'static,
+) -> View {
+    let label = items.get(selected).cloned().unwrap_or_default();
+    let menu = Menu::new(
+        items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| MenuItem::item(index.to_string(), item.as_str())),
+        context.callback(move |key: Key| {
+            let index = key
+                .as_str()
+                .and_then(|key| key.parse::<usize>().ok())
+                .unwrap_or(usize::MAX);
+            on_pick(index)
+        }),
+    )
+    .compact();
+    Button::new()
+        .automation_name(automation)
+        .height(CHIP_DROPDOWN_HEIGHT)
+        .min_height(CHIP_DROPDOWN_HEIGHT)
+        .width(width)
+        .padding(Thickness::xy(10.0, 2.0))
+        .horizontal_content_alignment(HorizontalAlignment::Stretch)
+        .is_enabled(enabled)
+        .content(
+            Grid::new()
+                .columns([GridLength::STAR, GridLength::Pixel(14.0)])
+                .children((
+                    TextBlock::new()
+                        .text(i18n::string(&label))
+                        .font_size(CHIP_ROW_FONT_SIZE)
+                        .foreground(ThemeBrush::PrimaryText)
+                        .text_trimming(TextTrimming::CharacterEllipsis)
+                        .vertical_alignment(VerticalAlignment::Center),
+                    FontIcon::new()
+                        .glyph("\u{E70D}")
+                        .font_size(10.0)
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .grid_column(1),
+                )),
+        )
+        .menu(menu)
 }
 
 fn top_bar_label(text: &str) -> TextBlock {
@@ -7404,14 +11986,166 @@ fn dialog_button_overrides(dark: bool) -> ResourceOverrides {
                 palette.disabled_foreground,
             )
             .set(format!("{prefix}BorderBrush"), palette.border)
-            .set(format!("{prefix}BorderBrushPointerOver"), palette.border_hover)
-            .set(format!("{prefix}BorderBrushPressed"), palette.border_pressed)
+            .set(
+                format!("{prefix}BorderBrushPointerOver"),
+                palette.border_hover,
+            )
+            .set(
+                format!("{prefix}BorderBrushPressed"),
+                palette.border_pressed,
+            )
             .set(
                 format!("{prefix}BorderBrushDisabled"),
                 palette.border_disabled,
             );
     }
     overrides
+}
+
+/// Fixed-width numbered box for switching between independent programmer
+/// tabs. The selected box is green with a bold number, a non-selected slot
+/// with a live real programmer detected is light blue, and unused slots stay
+/// neutral (disabled while the active tab is busy).
+fn programmer_tab_button(
+    index: usize,
+    tooltip: &str,
+    active: bool,
+    connected_programmer: bool,
+    enabled: bool,
+    dark: bool,
+    callback: impl IntoUnitCallback,
+) -> View {
+    let label = (index + 1).to_string();
+    let (
+        background,
+        hover,
+        pressed,
+        disabled_background,
+        foreground,
+        disabled_foreground,
+        border,
+        border_hover,
+        border_pressed,
+    ) = if active {
+        if dark {
+            (
+                Color::rgb(24, 132, 56),
+                Color::rgb(32, 150, 66),
+                Color::rgb(16, 110, 44),
+                Color::rgb(24, 132, 56),
+                Color::rgb(255, 255, 255),
+                Color::rgb(255, 255, 255),
+                Color::rgb(18, 108, 45),
+                Color::rgb(40, 164, 78),
+                Color::rgb(12, 90, 34),
+            )
+        } else {
+            (
+                Color::rgb(16, 124, 16),
+                Color::rgb(24, 140, 24),
+                Color::rgb(12, 104, 12),
+                Color::rgb(16, 124, 16),
+                Color::rgb(255, 255, 255),
+                Color::rgb(255, 255, 255),
+                Color::rgb(13, 102, 13),
+                Color::rgb(24, 140, 24),
+                Color::rgb(10, 86, 10),
+            )
+        }
+    } else if connected_programmer {
+        if dark {
+            (
+                Color::rgb(116, 186, 240),
+                Color::rgb(140, 201, 246),
+                Color::rgb(96, 169, 228),
+                Color::rgb(88, 144, 190),
+                Color::rgb(10, 30, 52),
+                Color::rgb(20, 40, 60),
+                Color::rgb(72, 146, 208),
+                Color::rgb(140, 201, 246),
+                Color::rgb(60, 128, 188),
+            )
+        } else {
+            (
+                Color::rgb(173, 216, 255),
+                Color::rgb(190, 226, 255),
+                Color::rgb(152, 202, 248),
+                Color::rgb(200, 224, 246),
+                Color::rgb(10, 30, 52),
+                Color::rgb(80, 100, 120),
+                Color::rgb(92, 156, 214),
+                Color::rgb(76, 144, 208),
+                Color::rgb(64, 128, 192),
+            )
+        }
+    } else if dark {
+        (
+            Color::transparent(),
+            Color::rgb(55, 58, 66),
+            Color::rgb(37, 39, 44),
+            Color::transparent(),
+            Color::rgb(130, 134, 142),
+            Color::rgb(105, 109, 118),
+            Color::rgb(78, 82, 92),
+            Color::rgb(100, 106, 118),
+            Color::rgb(70, 74, 84),
+        )
+    } else {
+        (
+            Color::transparent(),
+            Color::rgb(236, 239, 243),
+            Color::rgb(226, 230, 236),
+            Color::transparent(),
+            Color::rgb(130, 130, 130),
+            Color::rgb(160, 163, 170),
+            Color::rgb(196, 201, 210),
+            Color::rgb(170, 178, 190),
+            Color::rgb(150, 160, 175),
+        )
+    };
+    let overrides = ResourceOverrides::new()
+        .set("ButtonBackground", background)
+        .set("ButtonBackgroundPointerOver", hover)
+        .set("ButtonBackgroundPressed", pressed)
+        .set("ButtonBackgroundDisabled", disabled_background)
+        .set("ButtonForeground", foreground)
+        .set("ButtonForegroundPointerOver", foreground)
+        .set("ButtonForegroundPressed", foreground)
+        .set("ButtonForegroundDisabled", disabled_foreground)
+        .set("ButtonBorderBrush", border)
+        .set("ButtonBorderBrushPointerOver", border_hover)
+        .set("ButtonBorderBrushPressed", border_pressed)
+        .set("ButtonBorderBrushDisabled", border);
+    Button::new()
+        .automation_name(format!("{} {}", i18n::tr("编程器标签页"), index + 1))
+        .resource_overrides(overrides)
+        .background(background)
+        .width(PROGRAMMER_TAB_WIDTH)
+        .height(25.0)
+        .min_height(25.0)
+        .padding(Thickness::xy(0.0, 0.0))
+        .horizontal_content_alignment(HorizontalAlignment::Center)
+        .vertical_content_alignment(VerticalAlignment::Center)
+        .content(
+            TextBlock::new()
+                .text(&label)
+                .font_size(TOP_BAR_FONT_SIZE)
+                .font_weight(if active {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .foreground(if enabled {
+                    foreground
+                } else {
+                    disabled_foreground
+                })
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .vertical_alignment(VerticalAlignment::Center),
+        )
+        .is_enabled(enabled)
+        .on_click(callback)
+        .tooltip(tooltip)
 }
 
 fn action_button(
@@ -7600,16 +12334,58 @@ fn transport_backend(index: usize) -> Option<DriverBackend> {
         2 => Some(DriverBackend::Libusb),
         3 => Some(DriverBackend::Wch),
         4 => Some(DriverBackend::Xtw5),
+        5 => Some(DriverBackend::Xtw100),
+        6 => Some(DriverBackend::Ch347),
+        7 => Some(DriverBackend::Xtw3),
+        8 => Some(DriverBackend::MinproI),
+        9 => Some(DriverBackend::Ezp2025),
         _ => None,
     }
 }
 
-fn profiles_for_transport(transport_index: usize) -> &'static [omniprog_core::ProgrammerProfile] {
-    if transport_index == 4 {
-        XTW5_PROFILES
+/// Tab selected for the next auto-probe candidate: a single detected
+/// programmer connects to the current tab, while multiple programmers fill
+/// tabs 1..=PROGRAMMER_TAB_COUNT in order.
+fn auto_probe_next_tab(active_tab: usize, target_tab: usize, single: bool) -> usize {
+    if single {
+        active_tab.min(PROGRAMMER_TAB_COUNT - 1)
     } else {
-        CH341A_PROFILES
+        target_tab.min(PROGRAMMER_TAB_COUNT - 1)
     }
+}
+
+fn profiles_for_transport(transport_index: usize) -> &'static [omniprog_core::ProgrammerProfile] {
+    // Single source of truth shared with the transport worker: Mock (index 0)
+    // uses the CH341A profile list, every real interface resolves through its
+    // DriverBackend.
+    match transport_backend(transport_index) {
+        Some(backend) => profiles_for_backend(backend),
+        None => omniprog_transport::CH341A_PROFILES,
+    }
+}
+
+/// Only CH341A and CH347 expose multiple hardware wiring/VCC declarations;
+/// Mock has no board and XTW-5/XTW100/XTW-3 have a single fixed profile, so its
+/// selector is hidden for those transports instead of showing a meaningless
+/// one-entry dropdown.
+fn transport_shows_profile_selector(transport_index: usize) -> bool {
+    transport_index != 0 && profiles_for_transport(transport_index).len() > 1
+}
+
+/// Selecting a 1.8 V adapter profile does not switch target VCC in software
+/// for CH341A or CH347: both are bus bridges that need a physical LDO/level
+/// adapter. Warn before applying either profile.
+fn one_point_eight_profile_id(transport_index: usize) -> Option<&'static str> {
+    match transport_index {
+        1..=3 => Some("ch341a_1v8_adapter"),
+        6 => Some("ch347_1v8_adapter"),
+        9 => Some("ezp2025_1v8_adapter"),
+        _ => None,
+    }
+}
+
+fn profile_requires_1v8_warning(transport_index: usize, profile_id: &str) -> bool {
+    one_point_eight_profile_id(transport_index).is_some_and(|id| id == profile_id)
 }
 
 fn profile_display_name(id: &str) -> &'static str {
@@ -7618,6 +12394,13 @@ fn profile_display_name(id: &str) -> &'static str {
         "ch341a_5v" => "CH341A 5V 配置",
         "ch341a_1v8_adapter" => "CH341A 1.8V 适配器",
         "xtw5" => "XTW-5",
+        "xtw100" => "XTW100 / XTW100PRO",
+        "minproi" => "Minpro-I",
+        "ezp2025_3v3" => "EZP2025 3.3V 配置",
+        "ezp2025_1v8_adapter" => "EZP2025 1.8V 适配器",
+        "ch347_3v3" => "CH347 3.3V 配置",
+        "ch347_1v8_adapter" => "CH347 1.8V 适配器",
+        "xtw3" => "XTW-3",
         _ => "未知板型",
     }
 }
@@ -7686,6 +12469,19 @@ fn hex_selection_bg(dark: bool) -> Color {
     } else {
         Color::rgb(204, 228, 255)
     }
+}
+
+/// Keyboard-highlight fill for the focused chip candidate row (the same
+/// selection tint the hex view uses), applied over the subtle button style.
+fn chip_row_highlight_overrides(dark: bool) -> ResourceOverrides {
+    let fill = hex_selection_bg(dark);
+    // SubtleButtonStyle resolves its own SubtleButtonBackground* keys; the
+    // regular ButtonBackground* keys would leave the highlighted row visually
+    // unchanged.
+    ResourceOverrides::new()
+        .set("SubtleButtonBackground", fill)
+        .set("SubtleButtonBackgroundPointerOver", fill)
+        .set("SubtleButtonBackgroundPressed", fill)
 }
 
 fn hex_cursor_bg(dark: bool) -> Color {
@@ -8222,23 +13018,139 @@ fn parse_fill_byte(text: &str) -> Result<u8, String> {
     u8::from_str_radix(value, 16).map_err(|_| "填充字节无效".to_string())
 }
 
+fn parse_fill_word(text: &str) -> Result<u16, String> {
+    let trimmed = text.trim();
+    let value = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if value.is_empty() {
+        return Err("填充字为空".to_string());
+    }
+    if value.len() > 4 || !value.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return Err("填充字必须为 1-4 位十六进制（如 FFFF 或 1234）".to_string());
+    }
+    u16::from_str_radix(value, 16).map_err(|_| "填充字无效".to_string())
+}
+
+fn effective_fill_range(
+    range: ByteRange,
+    pattern: FillPattern,
+    region_len: u64,
+) -> Option<ByteRange> {
+    match pattern {
+        FillPattern::Word(_) => {
+            let start = range.offset & !1;
+            let len = (range.len / 2) * 2;
+            if len == 0 {
+                return None;
+            }
+            let end = start.checked_add(len)?;
+            if end > region_len {
+                return None;
+            }
+            Some(ByteRange::new(start, len))
+        }
+        FillPattern::Byte(_) | FillPattern::Random => Some(range),
+    }
+}
+
+fn parse_hex_bytes(text: &str) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    for token in text.split(|ch: char| ch.is_whitespace() || ch == ',' || ch == ';') {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let token = token
+            .strip_prefix("0x")
+            .or_else(|| token.strip_prefix("0X"))
+            .unwrap_or(token);
+        if token.is_empty() || token.len() > 2 || !token.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            return Err(format!("无效的十六进制字节: {token}"));
+        }
+        bytes.push(u8::from_str_radix(token, 16).map_err(|_| "无效的十六进制字节".to_string())?);
+    }
+    Ok(bytes)
+}
+
+fn format_hex_bytes(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn format_u32_from_text(text: &str) -> Result<u32, String> {
+    let value = parse_num(text)?;
+    u32::try_from(value).map_err(|_| "序列号超出 32 位范围".to_string())
+}
+
+fn parse_bounded_hex_bytes(text: &str, label: &str) -> Result<Vec<u8>, String> {
+    let data = parse_hex_bytes(text)?;
+    if data.is_empty() || data.len() > 43 {
+        return Err(format!("{label}数据长度必须为 1-43 字节"));
+    }
+    Ok(data)
+}
+
+fn validate_save_range(state: &SaveRangeDialogState, buffer_len: u64) -> Result<ByteRange, String> {
+    if buffer_len == 0 {
+        return Err("缓冲区不可用".into());
+    }
+    let (first, second) = match state.mode {
+        RangeInputMode::OffsetLength => (&state.offset_text, &state.length_text),
+        RangeInputMode::StartEnd => (&state.start_text, &state.end_text),
+    };
+    let range = parse_range_inputs(state.mode, first, second)?;
+    range
+        .validate(buffer_len, "保存")
+        .map_err(|err| err.to_string())?;
+    Ok(range)
+}
+
+fn validate_load_at_offset(
+    state: &LoadAtOffsetDialogState,
+    buffer_len: u64,
+) -> Result<u64, String> {
+    let offset = parse_num(&state.offset_text)?;
+    if buffer_len == 0 {
+        return Err("写入缓冲不可用".into());
+    }
+    if state.span_len == 0 {
+        return Err("文件不包含数据".into());
+    }
+    if offset >= buffer_len {
+        return Err(format!(
+            "偏移 0x{offset:X} 超出写入缓冲长度 0x{buffer_len:X}"
+        ));
+    }
+    if !state.insert {
+        let end = offset
+            .checked_add(state.span_len)
+            .ok_or_else(|| "偏移 + 文件长度溢出".to_string())?;
+        if end > buffer_len {
+            return Err(format!(
+                "文件范围 0x{offset:X}..0x{end:X} 超出写入缓冲长度 0x{buffer_len:X}"
+            ));
+        }
+    }
+    Ok(offset)
+}
+
 fn parse_num(text: &str) -> Result<u64, String> {
     let s = text.trim().replace('_', "");
     if s.is_empty() {
         return Err("数值为空".to_string());
     }
     let lower = s.to_ascii_lowercase();
-    let (number, multiplier) = if let Some(n) = lower
-        .strip_suffix("kib")
-        .or_else(|| lower.strip_suffix('k'))
-    {
+    let strip_unit = |unit: &str| lower.strip_suffix(unit).map(|prefix| prefix.trim_end());
+    let (number, multiplier) = if let Some(n) = strip_unit("kib").or_else(|| strip_unit("k")) {
         (n, 1024u64)
-    } else if let Some(n) = lower
-        .strip_suffix("mib")
-        .or_else(|| lower.strip_suffix('m'))
-    {
+    } else if let Some(n) = strip_unit("mib").or_else(|| strip_unit("m")) {
         (n, 1024 * 1024)
-    } else if let Some(n) = lower.strip_suffix('g') {
+    } else if let Some(n) = strip_unit("gib").or_else(|| strip_unit("g")) {
         (n, 1024 * 1024 * 1024)
     } else {
         (lower.as_str(), 1)
@@ -8274,11 +13186,54 @@ mod tests {
     }
 
     #[test]
+    fn status_clock_uses_zero_padded_mm_ss_without_units() {
+        assert_eq!(format_status_clock(0), "00:00");
+        assert_eq!(format_status_clock(59_999), "00:59");
+        assert_eq!(format_status_clock(116_000), "01:56");
+        assert_eq!(format_status_clock(6_000_000), "100:00");
+    }
+
+    #[test]
+    fn status_words_and_rate_categories_follow_progress_phase() {
+        assert_eq!(status_word_from_label("自动探测"), "自动检测");
+        assert_eq!(status_word_from_label("读取"), "读取中");
+        assert_eq!(status_word_from_label("差速写入"), "写入中");
+        assert_eq!(status_word_from_label("擦除"), "擦除中");
+        assert_eq!(status_word_from_label("校验"), "校验中");
+        assert_eq!(progress_io_kind("reading", ""), Some(ProgressIoKind::Read));
+        assert_eq!(
+            progress_io_kind("verifying", ""),
+            Some(ProgressIoKind::Read)
+        );
+        assert_eq!(
+            progress_io_kind("programming", ""),
+            Some(ProgressIoKind::Write)
+        );
+        assert_eq!(
+            progress_io_kind("copying", "读取源芯片"),
+            Some(ProgressIoKind::Read)
+        );
+        assert_eq!(
+            progress_io_kind("copying", "目标 RMW 差分写入"),
+            Some(ProgressIoKind::Write)
+        );
+        assert_eq!(
+            progress_status_word_for_phase("copying", "校验目标芯片"),
+            Some("校验中")
+        );
+        assert_eq!(
+            progress_status_word_for_phase("copying", "目标 RMW 差分写入"),
+            Some("写入中")
+        );
+    }
+
+    #[test]
     fn chip_selection_updates_or_inserts_row_in_candidate_list() {
         let row = |id: usize| ChipRow {
             id,
             family: ChipFamily::SpiNor,
             size: 0,
+            voltage: Voltage::V3_3,
             supported: true,
             writable: true,
             detail: String::new(),
@@ -8385,6 +13340,11 @@ mod tests {
             parse_range_inputs(RangeInputMode::StartEnd, "0", "1MiB"),
             Ok(ByteRange::new(0, 0x10_0000))
         );
+        assert_eq!(parse_num("512KiB"), Ok(0x80000));
+        assert_eq!(parse_num("1 MiB"), Ok(0x10_0000));
+        assert_eq!(parse_num("0x10 KiB"), Ok(0x4000));
+        assert_eq!(parse_num("2GiB"), Ok(2 * 1024 * 1024 * 1024));
+        assert!(parse_num("1 2").is_err());
         assert_eq!(
             parse_range_inputs(RangeInputMode::OffsetLength, "0x80", "0"),
             Err("长度不能为 0".to_string())
@@ -8531,6 +13491,70 @@ mod tests {
     }
 
     #[test]
+    fn ch341a_and_ch347_1v8_profiles_require_warning() {
+        for transport in 1..=3 {
+            assert!(profile_requires_1v8_warning(
+                transport,
+                "ch341a_1v8_adapter"
+            ));
+            assert!(!profile_requires_1v8_warning(transport, "ch341a_3v3"));
+            assert!(!profile_requires_1v8_warning(
+                transport,
+                "ch347_1v8_adapter"
+            ));
+        }
+        assert!(profile_requires_1v8_warning(6, "ch347_1v8_adapter"));
+        assert!(!profile_requires_1v8_warning(6, "ch347_3v3"));
+        assert!(!profile_requires_1v8_warning(6, "ch341a_1v8_adapter"));
+        assert!(!profile_requires_1v8_warning(0, "ch341a_1v8_adapter"));
+        assert!(!profile_requires_1v8_warning(4, "ch347_1v8_adapter"));
+        assert_eq!(one_point_eight_profile_id(0), None);
+        for transport in 1..=3 {
+            assert_eq!(
+                one_point_eight_profile_id(transport),
+                Some("ch341a_1v8_adapter")
+            );
+        }
+        assert_eq!(one_point_eight_profile_id(6), Some("ch347_1v8_adapter"));
+        assert_eq!(one_point_eight_profile_id(4), None);
+        assert_eq!(one_point_eight_profile_id(7), None);
+    }
+
+    #[test]
+    fn programmer_tab_strip_fits_four_fixed_width_boxes() {
+        assert_eq!(PROGRAMMER_TAB_COUNT, 4);
+        let boxes_width = PROGRAMMER_TAB_COUNT as f64 * PROGRAMMER_TAB_WIDTH
+            + (PROGRAMMER_TAB_COUNT - 1) as f64 * PROGRAMMER_TAB_SPACING;
+        assert!(PROGRAMMER_TAB_STRIP_WIDTH >= boxes_width + 4.0);
+        assert!(PROGRAMMER_TAB_STRIP_WIDTH <= boxes_width + 8.0);
+    }
+
+    #[test]
+    fn auto_probe_assigns_multi_devices_to_sequential_tabs() {
+        // A single device stays in the tab the user is currently viewing.
+        assert_eq!(auto_probe_next_tab(2, 0, true), 2);
+        // Multiple devices fill tabs 1..4 sequentially regardless of the
+        // tab that started the probe.
+        assert_eq!(auto_probe_next_tab(3, 0, false), 0);
+        assert_eq!(auto_probe_next_tab(3, 1, false), 1);
+        assert_eq!(auto_probe_next_tab(0, 2, false), 2);
+        assert_eq!(auto_probe_next_tab(0, 3, false), 3);
+        assert_eq!(auto_probe_next_tab(0, 9, false), PROGRAMMER_TAB_COUNT - 1);
+    }
+
+    #[test]
+    fn board_selector_only_shows_for_multi_profile_transports() {
+        assert!(!transport_shows_profile_selector(0));
+        assert!(transport_shows_profile_selector(1));
+        assert!(transport_shows_profile_selector(2));
+        assert!(transport_shows_profile_selector(3));
+        assert!(!transport_shows_profile_selector(4));
+        assert!(!transport_shows_profile_selector(5));
+        assert!(transport_shows_profile_selector(6));
+        assert!(!transport_shows_profile_selector(7));
+    }
+
+    #[test]
     fn transport_profiles_include_xtw5_for_xtw5_backend() {
         let profiles = profiles_for_transport(4);
         assert_eq!(profiles.len(), 1);
@@ -8546,6 +13570,22 @@ mod tests {
                 .iter()
                 .all(|profile| profile.id.starts_with("ch341a"))
         );
+        assert_eq!(profiles_for_transport(6)[0].id, "ch347_3v3");
+        assert_eq!(profiles_for_transport(7)[0].id, "xtw3");
+        assert!(!transport_shows_profile_selector(8));
+        assert_eq!(transport_backend(6), Some(DriverBackend::Ch347));
+        assert_eq!(transport_backend(7), Some(DriverBackend::Xtw3));
+        assert_eq!(transport_backend(8), Some(DriverBackend::MinproI));
+        assert_eq!(transport_backend(9), Some(DriverBackend::Ezp2025));
+        assert_eq!(profiles_for_transport(8)[0].id, "minproi");
+        assert_eq!(profiles_for_transport(9)[0].id, "ezp2025_3v3");
+        for backend in DriverBackend::ALL {
+            let index = backend_transport_index(backend);
+            assert_eq!(transport_backend(index), Some(backend));
+            assert_eq!(profiles_for_transport(index), profiles_for_backend(backend));
+        }
+        assert!(transport_shows_profile_selector(9));
+        assert_eq!(one_point_eight_profile_id(9), Some("ezp2025_1v8_adapter"));
     }
 
     #[test]
@@ -8591,5 +13631,41 @@ mod tests {
             base,
             hex_source_revision(1, false, 0, 0, 100, None, None, 0x1000, 0x2000)
         );
+    }
+
+    #[test]
+    fn chip_candidate_text_width_matches_segoe_metrics() {
+        for (text, expected) in [
+            (
+                "XM25QW256C / XM25RH256C · SPI NOR · 32.00 MiB · 3.3 V",
+                352.2,
+            ),
+            (
+                "W25Q128.JW.DTR / W25Q128JWxM-DTR · SPI NOR · 16.00 MiB · 1.8 V",
+                413.2,
+            ),
+            ("W25Q80 · SPI NOR · 1.00 MiB · 3.3 V", 214.4),
+        ] {
+            let measured = chip_row_text_width(text);
+            assert!(
+                (measured - expected).abs() < 1.5,
+                "{text:?}: estimated {measured:.1} DIP vs measured {expected:.1} DIP"
+            );
+        }
+    }
+
+    #[test]
+    fn ezp_speed_selector_maps_auto_train_and_vendor_indices() {
+        assert_eq!(ezp_speed_selector_index(false, 0), 1);
+        assert_eq!(ezp_speed_selector_index(false, 7), 8);
+        assert_eq!(ezp_speed_selector_index(false, 99), 8);
+        assert_eq!(ezp_speed_selector_index(true, 3), 0);
+
+        assert_eq!(ezp_speed_index_from_selector(0), None);
+        assert_eq!(ezp_speed_index_from_selector(1), Some(0));
+        assert_eq!(ezp_speed_index_from_selector(8), Some(7));
+        assert_eq!(ezp_speed_index_from_selector(99), Some(7));
+        assert_eq!(EZP_SPEED_LABELS[0], "12MHz");
+        assert_eq!(EZP_SPEED_LABELS[7], "95KHz");
     }
 }

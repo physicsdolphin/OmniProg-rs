@@ -8,14 +8,15 @@
 
 use omniprog_core::buffer::DualBuffer;
 use omniprog_core::bus::{
-    MemoryPattern, SpiChannelSetting, SpiChannelState, SpiSpeed, SpiVcc, spi_channel_label,
+    MemoryPattern, SocketMode, SocketState, SpiChannelSetting, SpiChannelState, SpiSpeed, SpiVcc,
+    spi_channel_label,
 };
 use omniprog_core::control::{CancelToken, Progress};
 use omniprog_core::database::ChipDatabase;
 use omniprog_core::error::Error;
 use omniprog_core::fmt_size;
-use omniprog_core::image::ImageLayout;
-use omniprog_core::model::{ChipFamily, ChipGeometry, ChipSpec};
+use omniprog_core::image::{FillPattern, ImageLayout};
+use omniprog_core::model::{ChipFamily, ChipGeometry, ChipSpec, Voltage};
 use omniprog_core::operation::{
     Backup, BufferVerifyStatus, DetectionResult, DifferentialMode, OperationKind, OperationOptions,
     OperationOutcome, OperationReport, ProgrammerSession, WriteMode, differential_segments,
@@ -34,6 +35,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub type EventSink = Arc<dyn Fn(Event) + Send + Sync>;
+
+/// Number of independent programmer tabs kept by the application.
+pub const PROGRAMMER_TAB_COUNT: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmAction {
@@ -55,6 +59,42 @@ pub enum BufferRegion {
     Spare,
 }
 
+/// EZP2025 fuse/lock byte group addressed by the raw fuse commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FuseKind {
+    Fuse,
+    Lock,
+}
+
+enum TrainingOutcome {
+    Speed(omniprog_core::SpiTrainingResult),
+    SpeedIndex(omniprog_core::SpeedIndexTrainingResult),
+}
+
+/// One physical programmer discovered by the multi-tab auto probe scan.
+/// The UI connects these candidates in order and assigns each successful
+/// connection to the next programmer tab (tab 1, tab 2, ...).
+#[derive(Debug, Clone)]
+pub struct AutoProbeDevice {
+    /// Backend that owns this device; the UI connects with this directly
+    /// instead of reconstructing it from the transport selector index.
+    pub backend: DriverBackend,
+    /// Board profile resolved for this backend. Compatible active profile
+    /// selections (for example EZP2025 1.8 V adapter) are preserved.
+    pub profile_id: String,
+    /// Stable `DeviceEntry.id` used to open this exact device even when
+    /// several identical programmers share one backend.
+    pub device_id: String,
+    /// Device index passed as a fallback to `open_device_with`.
+    pub device_index: usize,
+    /// Position in `devices` (dropdown index = position + 1).
+    pub device_position: usize,
+    /// Formatted device entries for the UI device selector.
+    pub devices: Vec<String>,
+    /// Short label for logs/tooltips.
+    pub summary: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum Command {
     RefreshDevices {
@@ -64,7 +104,10 @@ pub enum Command {
         mock: bool,
         backend: DriverBackend,
         profile_id: String,
+        /// Numeric fallback index for manual connections and older backends.
         device: Option<usize>,
+        /// Stable device identity from `DeviceEntry.id`; preferred when set.
+        device_id: Option<String>,
     },
     /// Probe real CH341A driver backends in turn and connect once; fall back
     /// to the mock programmer when no physical device is accessible.
@@ -72,21 +115,39 @@ pub enum Command {
         profile_id: String,
     },
     Disconnect,
+    /// Switch the active programmer tab. Each tab owns its session, chip,
+    /// buffers, options and channel contexts.
+    SwitchTab {
+        tab: usize,
+    },
     /// Change the connected XTW-5's target SPI clock.
     SetSpiSpeed {
         speed: SpiSpeed,
+    },
+    /// Select the EZP2025 vendor programming speed index (0..7).
+    SetSpeedIndex {
+        index: u8,
     },
     /// Select the XTW-5 SPI channel explicitly (auto or fixed channel 0/1).
     SetXtwChannel {
         setting: SpiChannelSetting,
     },
+    /// Select the XTW-3 socket mode (普通 / 一拖二).
+    SetXtw3Mode {
+        mode: SocketMode,
+    },
+    /// Query XTW-3 per-channel chip presence (cmd 0x38) for the selected chip.
+    RefreshXtw3Sockets,
+    /// Query XTW-5 per-channel chip presence (cmd 0x38) for the selected chip.
+    RefreshXtw5Channels,
     /// Override the XTW-5 `0x39` voltage_code byte (None = follow chip).
     SetXtwVcc {
         vcc: Option<SpiVcc>,
     },
-    /// Auto-train the XTW-5 target SPI clock on a 4 KiB non-FF reference
-    /// segment and select the highest stable rate.
-    TrainXtwSpi,
+    /// Auto-train the target SPI clock/speed on a 4 KiB non-FF reference
+    /// segment (XTW-5 / XTW100 / CH347 / EZP2025, host-side) and select the
+    /// highest stable rate.
+    TrainSpi,
     /// Enable/disable doubling the XTW-5 write-data SPI clock (v14 `.8B`).
     SetXtwWriteBoost {
         enabled: bool,
@@ -99,16 +160,26 @@ pub enum Command {
     FlashXtw5Firmware {
         path: PathBuf,
     },
+    /// Flash an XTW-3 `.iap` firmware package via BOOT mode.
+    FlashXtw3Firmware {
+        path: PathBuf,
+    },
     /// Production copy the full chip from one XTW-5 SPI channel to the other
     /// using a differential RMW write on the destination chip.
     ProductionCopy {
         source_channel: u8,
         destination_channel: u8,
     },
-    /// CH341A or XTW-5 USB device arrived or was removed (from OS notifications).
+    /// CH341A, XTW-5, XTW100/Minpro-I, CH347, XTW-3 or EZP2025 USB/HID device
+    /// arrived or was removed (from OS notifications).
     UsbDeviceChanged {
         arrived: bool,
+        ch341a: bool,
         xtw5: bool,
+        xtw100: bool,
+        ch347: bool,
+        xtw3: bool,
+        ezp2025: bool,
     },
     SearchChips {
         query: String,
@@ -116,10 +187,18 @@ pub enum Command {
         limit: usize,
     },
     SelectChip(usize),
+    /// Resolve a chip-shrink prompt: keep the leading part of the existing
+    /// read/write buffers or clear both to 0xFF.
+    ResolveBufferShrink {
+        keep_prefix: bool,
+    },
     DetectChip,
     DetectNor,
     DetectNand,
     ProbeI2c,
+    /// Quiet chip-presence probe used by the EZP2025 batch burn-on-insert
+    /// timer; does not select a chip or emit log lines.
+    ProbePresence,
     Read {
         range: ByteRange,
     },
@@ -139,10 +218,18 @@ pub enum Command {
         path: PathBuf,
         offset: u64,
     },
+    /// Load a file into the write buffer at an explicit offset, either
+    /// overwriting or inserting (shifting the tail right and truncating).
+    LoadFileAtOffset {
+        path: PathBuf,
+        offset: u64,
+        insert: bool,
+    },
     SaveFile {
         path: PathBuf,
         range: ByteRange,
         source: BufferSource,
+        full_length_ff: bool,
     },
     CopyReadToWrite,
     /// Overwrite bytes in the write buffer at an absolute offset.
@@ -159,11 +246,39 @@ pub enum Command {
         data: Vec<u8>,
         insert: bool,
     },
-    /// Fill a range of the write buffer with one byte value.
+    /// Fill a range of the write buffer with a byte, little-endian word or
+    /// random non-0xFF pattern.
     FillBuffer {
         region: BufferRegion,
         range: ByteRange,
-        value: u8,
+        pattern: FillPattern,
+        seed: u64,
+    },
+    /// Patch a 32-bit little-endian serial number into the write buffer at an
+    /// absolute offset (vendor Extend/SN behavior).
+    WriteSerialNumber {
+        offset: u64,
+        value: u32,
+    },
+    /// Read the target's raw ID through the programmer read-ID command.
+    ReadChipId,
+    /// Read EZP2025 fuse or lock bytes.
+    ReadFuse {
+        kind: FuseKind,
+        length: u8,
+    },
+    /// Write EZP2025 fuse bytes.
+    WriteFuse {
+        data: Vec<u8>,
+    },
+    /// Write EZP2025 lock bytes.
+    WriteLock {
+        data: Vec<u8>,
+    },
+    /// Write EZP2025 fuse and/or lock bytes in one operation (auto flow).
+    WriteFuseLock {
+        fuse: Option<Vec<u8>>,
+        lock: Option<Vec<u8>>,
     },
     Verify {
         range: ByteRange,
@@ -207,6 +322,7 @@ pub struct ChipRow {
     pub id: usize,
     pub family: ChipFamily,
     pub size: u64,
+    pub voltage: Voltage,
     pub supported: bool,
     pub writable: bool,
     pub detail: String,
@@ -304,6 +420,7 @@ impl ChipRow {
             id: chip.id,
             family: chip.family,
             size: chip.size_bytes,
+            voltage: chip.voltage,
             supported: chip.is_supported(),
             writable: chip.writable,
             detail: detail.join("\n"),
@@ -396,6 +513,47 @@ fn geometry_lines(chip: &ChipSpec) -> Vec<String> {
             format!("字宽: {} B", org_bits / 8),
             format!("地址位数: {address_bits}"),
         ],
+        ChipGeometry::SpiEeprom25 {
+            page_size,
+            address_bytes,
+            a8_command,
+            chip_erase,
+        } => vec![
+            format!("页大小: {page_size} B"),
+            format!("字地址字节: {address_bytes}"),
+            format!("A8 指令模式: {}", if *a8_command { "是" } else { "否" }),
+            format!("支持整片擦除: {}", if *chip_erase { "是" } else { "否" }),
+        ],
+        ChipGeometry::SpiEeprom95 {
+            page_size,
+            address_bytes,
+            a8_command,
+        } => vec![
+            format!("页大小: {page_size} B"),
+            format!("字地址字节: {address_bytes}"),
+            format!("A8 指令模式: {}", if *a8_command { "是" } else { "否" }),
+        ],
+        ChipGeometry::DataFlash45 {
+            page_size,
+            page_address_bits,
+            full_erase,
+        } => {
+            let pages = chip.size_bytes / u64::from(*page_size);
+            vec![
+                format!("页大小: {page_size} B（含保留字节）"),
+                format!("页数: {pages}"),
+                format!("页地址位宽: {page_address_bits}"),
+                format!(
+                    "整片擦除模式: {}",
+                    if *full_erase {
+                        "整片擦除指令"
+                    } else {
+                        "扇区擦除（8 页/扇区）"
+                    }
+                ),
+            ]
+        }
+        ChipGeometry::SwdArm { page_size } => vec![format!("编程页大小: {page_size} B")],
         ChipGeometry::SpiNand {
             page_size,
             oob_size,
@@ -440,12 +598,6 @@ pub struct BufferSnapshot {
 #[derive(Debug, Clone)]
 pub enum Event {
     Devices(Vec<String>),
-    /// Selected interface entry (0 = Mock, 1 = WinUSB, 2 = libusb, 3 = WCH)
-    /// together with the device list currently visible through it.
-    TransportSelected {
-        transport_index: usize,
-        devices: Vec<String>,
-    },
     Connected {
         summary: String,
         write_boost_supported: bool,
@@ -456,8 +608,25 @@ pub enum Event {
         channel_setting: SpiChannelSetting,
         channel_active: Option<u8>,
         channel_available: [bool; 2],
+        /// Connected XTW-5 firmware takes 0x3A speed codes 6/7, so the rate
+        /// selector may offer 562.5 and 281.25 kHz below 1.125 MHz.
+        low_spi_speed_supported: bool,
     },
     Disconnected,
+    /// Active programmer tab switched in the worker; `connected` reflects
+    /// whether the target tab still owns a live session (hotplug can release
+    /// an inactive tab's handle before it is shown again).
+    TabSwitched {
+        tab: usize,
+        connected: bool,
+    },
+    /// Result of scanning all programmer backends from the green 自动探测
+    /// button. The UI connects each entry sequentially and assigns successful
+    /// devices to tabs 1..4 in order.
+    AutoProbeDevices {
+        devices: Vec<AutoProbeDevice>,
+        total: usize,
+    },
     SpiSpeedApplied {
         speed: SpiSpeed,
         ok: bool,
@@ -468,9 +637,14 @@ pub enum Event {
     },
     SpiTrainingFinished {
         speed: SpiSpeed,
-        /// Whether the 36 MHz (18 MHz + read boost) candidate passed and is
-        /// now active on the programmer.
+        /// Whether the XTW-5 36 MHz (18 MHz + read boost) candidate passed and
+        /// is now active on the programmer; always false for XTW100/CH347.
         read_boost: bool,
+    },
+    /// EZP2025 speed-index training finished; the best vendor speed index is
+    /// now active on the programmer and selected in the UI.
+    SpeedIndexTrainingFinished {
+        index: u8,
     },
     /// Auto training failed or was cancelled, so the UI must leave Auto train
     /// mode and return to the previous manual speed.
@@ -491,6 +665,14 @@ pub enum Event {
         read_boost_supported: bool,
         write_boost_supported: bool,
         ok: bool,
+    },
+    Xtw3ModeApplied {
+        mode: SocketMode,
+        state: Option<SocketState>,
+        ok: bool,
+    },
+    Xtw3SocketStatus {
+        state: SocketState,
     },
     /// Emitted after an XTW-5 firmware update attempt so the UI can re-apply
     /// the selected SPI speed and refresh device-dependent state.
@@ -513,12 +695,30 @@ pub enum Event {
     ChipCleared {
         channel: u8,
     },
+    /// The newly selected chip is smaller than the existing read/write
+    /// buffers, so the UI asks whether to keep the leading part or clear both.
+    BufferShrinkPrompt {
+        channel: u8,
+        chip_name: String,
+        old_size: u64,
+        new_size: u64,
+    },
     Detection {
         channel: u8,
         family: String,
         id: String,
         candidates: Vec<ChipRow>,
         notes: Vec<String>,
+    },
+    PresenceProbe {
+        present: bool,
+    },
+    FuseRead {
+        kind: FuseKind,
+        data: Vec<u8>,
+    },
+    ChipIdRead {
+        data: Vec<u8>,
     },
     I2cProbe {
         summary: String,
@@ -575,6 +775,9 @@ pub enum Event {
         elapsed_ms: u64,
         rate_bytes_per_sec: Option<f64>,
     },
+    /// Emitted for each write operation before OperationFinished so the UI can
+    /// produce a concise completion summary / background notification.
+    WriteCompleted(WriteNotice),
     ConfirmPreview {
         action: ConfirmAction,
         lines: Vec<String>,
@@ -586,6 +789,20 @@ pub enum Event {
         blocks: Vec<u64>,
         summary: String,
     },
+}
+
+/// Compact summary of a completed write operation for background feedback.
+#[derive(Debug, Clone)]
+pub struct WriteNotice {
+    pub ok: bool,
+    pub chip_name: String,
+    pub chip_size: u64,
+    pub image_name: String,
+    pub crc32: Option<u32>,
+    /// `Some(true)` = verification passed, `Some(false)` = failed,
+    /// `None` = verification was not requested/not applicable.
+    pub verify_pass: Option<bool>,
+    pub elapsed_ms: u64,
 }
 
 #[derive(Clone)]
@@ -622,6 +839,37 @@ impl ServiceHandle {
             token.cancel();
         }
     }
+
+    /// Requests a pause at the worker's next safe protocol checkpoint. The
+    /// worker finishes the in-flight host command and reports progress before
+    /// acknowledging via `is_pause_acknowledged`.
+    pub fn pause(&self) {
+        if let Ok(guard) = self.cancel_slot.lock()
+            && let Some(token) = guard.as_ref()
+        {
+            token.pause();
+        }
+    }
+
+    /// True only after the worker has reached a safe checkpoint and actually
+    /// paused.
+    pub fn is_pause_acknowledged(&self) -> bool {
+        self.cancel_slot
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|token| token.is_paused()))
+            .unwrap_or(false)
+    }
+
+    /// Resumes a paused operation, or aborts an unacknowledged pause request
+    /// so the worker continues without stopping.
+    pub fn resume(&self) {
+        if let Ok(guard) = self.cancel_slot.lock()
+            && let Some(token) = guard.as_ref()
+        {
+            token.resume();
+        }
+    }
 }
 
 struct NotificationContext {
@@ -643,6 +891,12 @@ fn register_usb_notifications(tx: Sender<Command>) {
         data2: 0x6530,
         data3: 0x11D2,
         data4: [0x90, 0x1F, 0x00, 0xC0, 0x4F, 0xB9, 0x51, 0xED],
+    };
+    const HID_DEVICE_INTERFACE_GUID: GUID = GUID {
+        data1: 0x4D1E_55B2,
+        data2: 0xF16F,
+        data3: 0x11CF,
+        data4: [0x88, 0xCB, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30],
     };
     const SYMBOLIC_LINK_OFFSET: usize = std::mem::offset_of!(CM_NOTIFY_EVENT_DATA, u)
         + std::mem::offset_of!(CM_NOTIFY_EVENT_DATA_0, DeviceInterface)
@@ -687,44 +941,81 @@ fn register_usb_notifications(tx: Sender<Command>) {
             return 0;
         }
         let link = String::from_utf16_lossy(&units).to_ascii_uppercase();
+        // The callback runs on an OS thread; mpsc::Sender::send is non-blocking.
+        let context = unsafe { &*(context as *const NotificationContext) };
+        if link.contains("VID_C251") && link.contains("PID_1C01") {
+            let _ = context.tx.send(Command::UsbDeviceChanged {
+                arrived,
+                ch341a: false,
+                xtw5: false,
+                xtw100: false,
+                ch347: false,
+                xtw3: false,
+                ezp2025: true,
+            });
+            return 0;
+        }
+        if link.contains("VID_1FC8") && link.contains("PID_300B") {
+            let _ = context.tx.send(Command::UsbDeviceChanged {
+                arrived,
+                ch341a: false,
+                xtw5: false,
+                xtw100: true,
+                ch347: false,
+                xtw3: false,
+                ezp2025: false,
+            });
+            return 0;
+        }
         if !link.contains("VID_1A86") {
             return 0;
         }
-        let xtw5 = if link.contains("PID_5512") {
-            false
-        } else if link.contains("PID_1001") {
-            true
-        } else {
+        let ch341a = link.contains("PID_5512");
+        let xtw5 = link.contains("PID_1001");
+        let ch347 =
+            link.contains("PID_55DB") || link.contains("PID_55DD") || link.contains("PID_55DE");
+        let xtw3 = link.contains("PID_5722");
+        if !(ch341a || xtw5 || ch347 || xtw3) {
             return 0;
-        };
-        // The callback runs on an OS thread; mpsc::Sender::send is non-blocking.
-        let context = unsafe { &*(context as *const NotificationContext) };
-        let _ = context.tx.send(Command::UsbDeviceChanged { arrived, xtw5 });
+        }
+        let _ = context.tx.send(Command::UsbDeviceChanged {
+            arrived,
+            ch341a,
+            xtw5,
+            xtw100: false,
+            ch347,
+            xtw3,
+            ezp2025: false,
+        });
         0
     }
 
     let context = Box::into_raw(Box::new(NotificationContext { tx })) as *const std::ffi::c_void;
-    let filter = CM_NOTIFY_FILTER {
-        cbSize: std::mem::size_of::<CM_NOTIFY_FILTER>() as u32,
-        Flags: 0,
-        FilterType: CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE,
-        Reserved: 0,
-        u: CM_NOTIFY_FILTER_0 {
-            DeviceInterface: CM_NOTIFY_FILTER_0_0 {
-                ClassGuid: USB_DEVICE_INTERFACE_GUID,
+    let mut registered = false;
+    for guid in [USB_DEVICE_INTERFACE_GUID, HID_DEVICE_INTERFACE_GUID] {
+        let filter = CM_NOTIFY_FILTER {
+            cbSize: std::mem::size_of::<CM_NOTIFY_FILTER>() as u32,
+            Flags: 0,
+            FilterType: CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE,
+            Reserved: 0,
+            u: CM_NOTIFY_FILTER_0 {
+                DeviceInterface: CM_NOTIFY_FILTER_0_0 { ClassGuid: guid },
             },
-        },
-    };
-    let mut notify = std::ptr::null_mut();
-    let rc = unsafe { CM_Register_Notification(&filter, context, Some(callback), &mut notify) };
-    if rc != 0 || notify.is_null() {
+        };
+        let mut notify = std::ptr::null_mut();
+        let rc = unsafe { CM_Register_Notification(&filter, context, Some(callback), &mut notify) };
+        if rc == 0 && !notify.is_null() {
+            registered = true;
+        }
+    }
+    if !registered {
         // Registration failed, so the callback can never run.
         unsafe {
             drop(Box::from_raw(context as *mut NotificationContext));
         }
     }
-    // On success the context and notification handle live for the process
-    // lifetime; the OS reclaims both at exit.
+    // On success the context and notification handles live for the process
+    // lifetime; the OS reclaims them at exit.
 }
 
 #[cfg(not(windows))]
@@ -756,6 +1047,64 @@ impl Default for ChannelSlot {
     }
 }
 
+struct WorkerTabState {
+    transport: Option<Transport>,
+    last_backend: Option<DriverBackend>,
+    connected_backend: Option<DriverBackend>,
+    /// Stable identity of the physical device owned by this tab, when known.
+    connected_device_id: Option<String>,
+    profile_id: String,
+    session: Option<ProgrammerSession>,
+    chip: Option<ChipSpec>,
+    buffers: Option<DualBuffer>,
+    read_source: String,
+    write_source: String,
+    image_rev: u64,
+    last_backup: Option<Backup>,
+    mock_seed: bool,
+    xtw_read_boost_active: bool,
+    xtw_write_boost_active: bool,
+    programmer_speed_index: u8,
+    channel_slots: [ChannelSlot; 2],
+    active_channel: u8,
+}
+
+impl WorkerTabState {
+    fn new() -> Self {
+        Self {
+            transport: None,
+            last_backend: None,
+            connected_backend: None,
+            connected_device_id: None,
+            profile_id: "ch341a_3v3".into(),
+            session: None,
+            chip: None,
+            buffers: None,
+            read_source: "空白缓冲区 (0xFF)".into(),
+            write_source: "空白缓冲区 (0xFF)".into(),
+            image_rev: 0,
+            last_backup: None,
+            mock_seed: true,
+            xtw_read_boost_active: false,
+            xtw_write_boost_active: false,
+            programmer_speed_index: 0,
+            channel_slots: [ChannelSlot::default(), ChannelSlot::default()],
+            active_channel: 0,
+        }
+    }
+
+    fn clear_session(&mut self) {
+        if let Some(mut session) = self.session.take() {
+            let _ = session.close();
+        }
+        self.transport = None;
+        self.connected_backend = None;
+        self.connected_device_id = None;
+        self.xtw_read_boost_active = false;
+        self.xtw_write_boost_active = false;
+    }
+}
+
 struct Worker {
     sink: EventSink,
     cancel_slot: Arc<Mutex<Option<CancelToken>>>,
@@ -765,6 +1114,7 @@ struct Worker {
     /// backend has been selected. Used to refresh automatically on hotplug.
     last_backend: Option<DriverBackend>,
     connected_backend: Option<DriverBackend>,
+    connected_device_id: Option<String>,
     profile_id: String,
     session: Option<ProgrammerSession>,
     chip: Option<ChipSpec>,
@@ -778,10 +1128,15 @@ struct Worker {
     xtw_read_boost_active: bool,
     /// Last write-boost state successfully applied to the connected XTW-5.
     xtw_write_boost_active: bool,
+    /// Selected EZP2025 programming-speed index, applied on connect/configure.
+    programmer_speed_index: u8,
     /// Per-channel chip selection and read/write buffers (XTW-5 SPI1/SPI2).
     channel_slots: [ChannelSlot; 2],
     /// Logical channel index whose state is currently mirrored in the fields above.
     active_channel: u8,
+    /// Saved state for the programmer tabs other than the active one.
+    saved_tabs: [WorkerTabState; PROGRAMMER_TAB_COUNT],
+    active_tab: usize,
 }
 
 impl Worker {
@@ -803,6 +1158,7 @@ impl Worker {
             transport: None,
             last_backend: None,
             connected_backend: None,
+            connected_device_id: None,
             profile_id: "ch341a_3v3".into(),
             session: None,
             chip: None,
@@ -814,8 +1170,11 @@ impl Worker {
             mock_seed: true,
             xtw_read_boost_active: false,
             xtw_write_boost_active: false,
+            programmer_speed_index: 0,
             channel_slots: [ChannelSlot::default(), ChannelSlot::default()],
             active_channel: 0,
+            saved_tabs: std::array::from_fn(|_| WorkerTabState::new()),
+            active_tab: 0,
         }
     }
 
@@ -871,16 +1230,6 @@ impl Worker {
         true
     }
 
-    fn clear_channel_slots(&mut self, initial_channel: u8) {
-        self.channel_slots = [ChannelSlot::default(), ChannelSlot::default()];
-        self.active_channel = initial_channel.min(1);
-        self.chip = None;
-        self.buffers = None;
-        self.read_source = "空白缓冲区 (0xFF)".into();
-        self.write_source = "空白缓冲区 (0xFF)".into();
-        self.last_backup = None;
-    }
-
     fn chip_for_channel(&self, channel: u8) -> Option<ChipSpec> {
         let channel = channel.min(1);
         if self.event_channel() == channel && self.active_channel == channel {
@@ -902,6 +1251,87 @@ impl Worker {
         }
     }
 
+    fn take_active_tab_state(&mut self) -> WorkerTabState {
+        WorkerTabState {
+            transport: self.transport.take(),
+            last_backend: self.last_backend.take(),
+            connected_backend: self.connected_backend.take(),
+            connected_device_id: self.connected_device_id.take(),
+            profile_id: std::mem::take(&mut self.profile_id),
+            session: self.session.take(),
+            chip: self.chip.take(),
+            buffers: self.buffers.take(),
+            read_source: std::mem::take(&mut self.read_source),
+            write_source: std::mem::take(&mut self.write_source),
+            image_rev: std::mem::replace(&mut self.image_rev, 0),
+            last_backup: self.last_backup.take(),
+            mock_seed: std::mem::replace(&mut self.mock_seed, true),
+            xtw_read_boost_active: std::mem::replace(&mut self.xtw_read_boost_active, false),
+            xtw_write_boost_active: std::mem::replace(&mut self.xtw_write_boost_active, false),
+            programmer_speed_index: std::mem::replace(&mut self.programmer_speed_index, 0),
+            channel_slots: std::mem::take(&mut self.channel_slots),
+            active_channel: std::mem::replace(&mut self.active_channel, 0),
+        }
+    }
+
+    fn install_active_tab_state(&mut self, state: WorkerTabState) {
+        self.transport = state.transport;
+        self.last_backend = state.last_backend;
+        self.connected_backend = state.connected_backend;
+        self.connected_device_id = state.connected_device_id;
+        self.profile_id = state.profile_id;
+        self.session = state.session;
+        self.chip = state.chip;
+        self.buffers = state.buffers;
+        self.read_source = state.read_source;
+        self.write_source = state.write_source;
+        self.image_rev = state.image_rev;
+        self.last_backup = state.last_backup;
+        self.mock_seed = state.mock_seed;
+        self.xtw_read_boost_active = state.xtw_read_boost_active;
+        self.xtw_write_boost_active = state.xtw_write_boost_active;
+        self.programmer_speed_index = state.programmer_speed_index;
+        self.channel_slots = state.channel_slots;
+        self.active_channel = state.active_channel;
+    }
+
+    fn cmd_switch_tab(&mut self, tab: usize) {
+        if tab >= PROGRAMMER_TAB_COUNT || tab == self.active_tab {
+            self.emit(Event::TabSwitched {
+                tab: self.active_tab,
+                connected: self.transport.is_some(),
+            });
+            return;
+        }
+        // A long device operation must not have its active context swapped out
+        // from under it. The UI also disables tab switches while busy; this is
+        // the worker-side safety net.
+        if self
+            .cancel_slot
+            .lock()
+            .ok()
+            .is_some_and(|slot| slot.is_some())
+        {
+            self.emit(Event::TabSwitched {
+                tab: self.active_tab,
+                connected: self.transport.is_some(),
+            });
+            return;
+        }
+        let old_state = self.take_active_tab_state();
+        let target_state = std::mem::replace(&mut self.saved_tabs[tab], WorkerTabState::new());
+        self.saved_tabs[self.active_tab] = old_state;
+        self.install_active_tab_state(target_state);
+        self.active_tab = tab;
+        if let Ok(mut slot) = self.cancel_slot.lock() {
+            *slot = None;
+        }
+        self.emit(Event::TabSwitched {
+            tab,
+            connected: self.transport.is_some(),
+        });
+    }
+
     fn run(&mut self, rx: Receiver<Command>) {
         while let Ok(command) = rx.recv() {
             let _sleep_guard = SleepInhibitor::acquire();
@@ -909,6 +1339,11 @@ impl Worker {
         }
         if let Some(session) = self.session.as_mut() {
             let _ = session.close();
+        }
+        for tab in &mut self.saved_tabs {
+            if let Some(session) = tab.session.as_mut() {
+                let _ = session.close();
+            }
         }
     }
 
@@ -920,33 +1355,50 @@ impl Worker {
                 backend,
                 profile_id,
                 device,
-            } => self.cmd_connect(mock, backend, profile_id, device),
+                device_id,
+            } => self.cmd_connect(mock, backend, profile_id, device, device_id),
             Command::AutoConnect { profile_id } => self.cmd_auto_connect(profile_id),
             Command::Disconnect => self.cmd_disconnect(),
+            Command::SwitchTab { tab } => self.cmd_switch_tab(tab),
             Command::SetSpiSpeed { speed } => self.cmd_set_spi_speed(speed),
+            Command::SetSpeedIndex { index } => self.cmd_set_speed_index(index),
             Command::SetXtwChannel { setting } => self.cmd_set_xtw_channel(setting),
+            Command::SetXtw3Mode { mode } => self.cmd_set_xtw3_mode(mode),
+            Command::RefreshXtw3Sockets => self.cmd_refresh_xtw3_sockets(),
+            Command::RefreshXtw5Channels => self.cmd_refresh_xtw5_channels(),
             Command::SetXtwVcc { vcc } => self.cmd_set_xtw_vcc(vcc),
-            Command::TrainXtwSpi => self.cmd_train_xtw_spi(),
+            Command::TrainSpi => self.cmd_train_spi(),
             Command::SetXtwWriteBoost { enabled } => self.cmd_set_xtw_write_boost(enabled),
             Command::SetXtwReadBoost { enabled } => self.cmd_set_xtw_read_boost(enabled),
             Command::FlashXtw5Firmware { path } => self.cmd_flash_xtw5_firmware(&path),
+            Command::FlashXtw3Firmware { path } => self.cmd_flash_xtw3_firmware(&path),
             Command::ProductionCopy {
                 source_channel,
                 destination_channel,
             } => self.cmd_production_copy(source_channel, destination_channel),
-            Command::UsbDeviceChanged { arrived, xtw5 } => {
-                self.cmd_usb_device_changed(arrived, xtw5)
-            }
+            Command::UsbDeviceChanged {
+                arrived,
+                ch341a,
+                xtw5,
+                xtw100,
+                ch347,
+                xtw3,
+                ezp2025,
+            } => self.cmd_usb_device_changed(arrived, ch341a, xtw5, xtw100, ch347, xtw3, ezp2025),
             Command::SearchChips {
                 query,
                 family,
                 limit,
             } => self.cmd_search(&query, family, limit),
             Command::SelectChip(id) => self.select_chip_by_id(id),
+            Command::ResolveBufferShrink { keep_prefix } => {
+                self.cmd_resolve_buffer_shrink(keep_prefix)
+            }
             Command::DetectChip => self.cmd_detect_chip(),
             Command::DetectNor => self.cmd_detect(ChipFamily::SpiNor),
             Command::DetectNand => self.cmd_detect(ChipFamily::SpiNand),
             Command::ProbeI2c => self.cmd_probe_i2c(),
+            Command::ProbePresence => self.cmd_probe_presence(),
             Command::Read { range } => self.cmd_read(range),
             Command::ReadSecurityRegister { index } => self.cmd_read_security_register(index),
             Command::WriteSecurityRegister { index, data } => {
@@ -954,11 +1406,17 @@ impl Worker {
             }
             Command::EraseSecurityRegister { index } => self.cmd_erase_security_register(index),
             Command::LoadFile { path, offset } => self.cmd_load_file(&path, offset),
+            Command::LoadFileAtOffset {
+                path,
+                offset,
+                insert,
+            } => self.cmd_load_file_at_offset(&path, offset, insert),
             Command::SaveFile {
                 path,
                 range,
                 source,
-            } => self.cmd_save_file(&path, range, source),
+                full_length_ff,
+            } => self.cmd_save_file(&path, range, source, full_length_ff),
             Command::CopyReadToWrite => self.cmd_copy_read_to_write(),
             Command::WriteBuffer {
                 region,
@@ -974,8 +1432,28 @@ impl Worker {
             Command::FillBuffer {
                 region,
                 range,
-                value,
-            } => self.cmd_fill_buffer(region, range, value),
+                pattern,
+                seed,
+            } => self.cmd_fill_buffer(region, range, pattern, seed),
+            Command::WriteSerialNumber { offset, value } => {
+                self.cmd_write_serial_number(offset, value)
+            }
+            Command::ReadChipId => self.cmd_read_chip_id(),
+            Command::ReadFuse { kind, length } => self.cmd_read_fuse(kind, length),
+            Command::WriteFuse { data } => self.cmd_write_fuse_lock("写入熔丝", Some(&data), None),
+            Command::WriteLock { data } => {
+                self.cmd_write_fuse_lock("写入加密位", None, Some(&data))
+            }
+            Command::WriteFuseLock { fuse, lock } => {
+                let label = if fuse.is_some() && lock.is_some() {
+                    "写入熔丝/加密位"
+                } else if fuse.is_some() {
+                    "写入熔丝"
+                } else {
+                    "写入加密位"
+                };
+                self.cmd_write_fuse_lock(label, fuse.as_deref(), lock.as_deref())
+            }
             Command::Verify { range, fast_verify } => self.cmd_verify(range, fast_verify),
             Command::VerifyChipId => self.cmd_verify_chip_id(),
             Command::BlankCheck { range } => self.cmd_blank_check(range),
@@ -1017,9 +1495,19 @@ impl Worker {
         self.last_backend = Some(backend);
         match omniprog_transport::list_devices_with(backend) {
             Ok(devices) => {
-                if devices.is_empty()
-                    && self.transport == Some(Transport::Real)
+                // Drop only tabs whose recorded physical device is gone. Other
+                // devices of the same model/backend remain connected.
+                for tab in &mut self.saved_tabs {
+                    if tab.transport == Some(Transport::Real)
+                        && tab.connected_backend == Some(backend)
+                        && !device_still_present(tab.connected_device_id.as_deref(), &devices)
+                    {
+                        tab.clear_session();
+                    }
+                }
+                if self.transport == Some(Transport::Real)
                     && self.connected_backend == Some(backend)
+                    && !device_still_present(self.connected_device_id.as_deref(), &devices)
                 {
                     self.clear_session();
                     self.emit(Event::Disconnected);
@@ -1031,36 +1519,98 @@ impl Worker {
         }
     }
 
-    fn cmd_usb_device_changed(&mut self, arrived: bool, xtw5: bool) {
-        let backend_is_xtw5 = |backend: DriverBackend| matches!(backend, DriverBackend::Xtw5);
+    #[allow(clippy::too_many_arguments)]
+    fn cmd_usb_device_changed(
+        &mut self,
+        arrived: bool,
+        ch341a: bool,
+        xtw5: bool,
+        xtw100: bool,
+        ch347: bool,
+        xtw3: bool,
+        ezp2025: bool,
+    ) {
+        let backend_affected = |backend: DriverBackend| {
+            if xtw5 {
+                matches!(backend, DriverBackend::Xtw5)
+            } else if xtw100 {
+                matches!(backend, DriverBackend::Xtw100 | DriverBackend::MinproI)
+            } else if ch347 {
+                matches!(backend, DriverBackend::Ch347)
+            } else if xtw3 {
+                matches!(backend, DriverBackend::Xtw3)
+            } else if ezp2025 {
+                matches!(backend, DriverBackend::Ezp2025)
+            } else if ch341a {
+                matches!(
+                    backend,
+                    DriverBackend::WinUsb | DriverBackend::Libusb | DriverBackend::Wch
+                )
+            } else {
+                false
+            }
+        };
         if arrived {
             // Let the driver finish publishing the new device interface
-            // before enumerating.
-            if self
-                .last_backend
-                .is_some_and(|backend| backend_is_xtw5(backend) == xtw5)
-            {
-                thread::sleep(Duration::from_millis(250));
+            // before enumerating. USB mass-storage volumes take longer to
+            // mount a drive letter than raw USB device interfaces.
+            if self.last_backend.is_some_and(backend_affected) {
+                thread::sleep(Duration::from_millis(if xtw3 { 900 } else { 250 }));
                 if let Some(backend) = self.last_backend {
                     self.cmd_refresh_devices(backend);
                 }
             }
             return;
         }
-        if self.transport == Some(Transport::Real)
-            && self
+        // Cache one fresh enumeration per backend for this notification so
+        // every tab can be matched against its recorded device identity.
+        let mut probed: Vec<(DriverBackend, Option<Vec<omniprog_transport::DeviceEntry>>)> =
+            Vec::new();
+        let mut still_present = |backend: DriverBackend, device_id: Option<&str>| -> bool {
+            // XTW-3 is a mass-storage device whose drive letter can briefly
+            // linger after USB removal, so tear it down directly.
+            if xtw3 {
+                return false;
+            }
+            let index = match probed.iter().position(|(cached, _)| *cached == backend) {
+                Some(index) => index,
+                None => {
+                    let devices = omniprog_transport::list_devices_with(backend).ok();
+                    probed.push((backend, devices));
+                    probed.len() - 1
+                }
+            };
+            probed[index]
+                .1
+                .as_deref()
+                .is_some_and(|devices| device_still_present(device_id, devices))
+        };
+        for tab in &mut self.saved_tabs {
+            if tab.transport != Some(Transport::Real)
+                || !tab.connected_backend.is_some_and(backend_affected)
+            {
+                continue;
+            }
+            let present = tab
                 .connected_backend
-                .is_some_and(|backend| backend_is_xtw5(backend) == xtw5)
+                .is_some_and(|backend| still_present(backend, tab.connected_device_id.as_deref()));
+            if !present {
+                tab.clear_session();
+            }
+        }
+        if self.transport == Some(Transport::Real)
+            && self.connected_backend.is_some_and(backend_affected)
         {
             // A firmware-update reset or USB re-enumeration can queue a
             // removal notification that arrives after the device is already
-            // back. Only tear down the session if the backend is really empty.
-            if let Some(backend) = self.connected_backend
-                && omniprog_transport::list_devices_with(backend)
-                    .ok()
-                    .is_some_and(|devices| !devices.is_empty())
-            {
-                self.cmd_refresh_devices(backend);
+            // back. Only tear down the session if its device is really gone.
+            let present = self
+                .connected_backend
+                .is_some_and(|backend| still_present(backend, self.connected_device_id.as_deref()));
+            if present {
+                if let Some(backend) = self.connected_backend {
+                    self.cmd_refresh_devices(backend);
+                }
                 return;
             }
             // Release the old handle promptly; some drivers (WCH WDM in
@@ -1078,6 +1628,7 @@ impl Worker {
         }
         self.transport = None;
         self.connected_backend = None;
+        self.connected_device_id = None;
         self.xtw_read_boost_active = false;
         self.xtw_write_boost_active = false;
         if let Ok(mut slot) = self.cancel_slot.lock() {
@@ -1092,27 +1643,239 @@ impl Worker {
     }
 
     fn cmd_set_spi_speed(&mut self, speed: SpiSpeed) {
-        let result = if self.connected_backend != Some(DriverBackend::Xtw5) {
-            Err("当前连接的编程器不是 XTW-5".to_string())
+        let result = if !matches!(
+            self.connected_backend,
+            Some(DriverBackend::Xtw5 | DriverBackend::Xtw100 | DriverBackend::Ch347)
+        ) {
+            Err("当前连接的编程器不支持修改 SPI 速率".to_string())
         } else {
             match self.session.as_mut() {
                 None => Err("编程器会话尚未建立".to_string()),
                 Some(session) if !session.supports_spi_speed() => {
                     Err("当前编程器不支持修改 SPI 速率".to_string())
                 }
-                Some(session) => session.set_spi_speed(speed).map_err(|err| {
-                    format!("{err}（XTW-5 旧版 1.1.1 固件未实现 0x3A SPI 速率命令）")
+                Some(session) => session.set_spi_speed(speed).map_err(|err| match err {
+                    // The firmware's own refusal of a step; the 1.1.1 hint
+                    // would only mislead here.
+                    Error::Unsupported(message) => message,
+                    other if self.connected_backend == Some(DriverBackend::Xtw5) => {
+                        format!("{other}（XTW-5 旧版 1.1.1 固件未实现 0x3A SPI 速率命令）")
+                    }
+                    other => other.to_string(),
                 }),
             }
         };
+        let label = match self.connected_backend {
+            Some(DriverBackend::Xtw100) => "XTW100",
+            Some(DriverBackend::Ch347) => "CH347",
+            _ => "XTW-5",
+        };
         match result {
             Ok(()) => {
-                self.log(format!("XTW-5 SPI 速率已设置为 {}: 成功", speed.label()));
+                self.log(format!("{label} SPI 速率已设置为 {}: 成功", speed.label()));
                 self.emit(Event::SpiSpeedApplied { speed, ok: true });
             }
             Err(message) => {
                 self.error("修改SPI速率失败", &message);
                 self.emit(Event::SpiSpeedApplied { speed, ok: false });
+            }
+        }
+    }
+
+    fn apply_programmer_speed(&mut self) {
+        let index = self.programmer_speed_index;
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if !session.supports_speed_index() {
+            return;
+        }
+        let label = session
+            .speed_index_labels()
+            .get(index as usize)
+            .copied()
+            .unwrap_or("?");
+        match session.set_speed_index(index) {
+            Ok(()) => self.log(format!("EZP2025 编程速度已应用: {label}（索引 {index}）")),
+            Err(err) => self.error("设置编程速度失败", &err.to_string()),
+        }
+    }
+
+    fn cmd_set_speed_index(&mut self, index: u8) {
+        if index >= 8 {
+            self.error("设置编程速度失败", &format!("索引 {index} 超出 0..7"));
+            return;
+        }
+        self.programmer_speed_index = index;
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.supports_speed_index())
+        {
+            self.apply_programmer_speed();
+        } else {
+            self.log(format!("已选择 EZP2025 编程速度索引 {index}，连接后应用"));
+        }
+    }
+
+    fn cmd_set_xtw3_mode(&mut self, mode: SocketMode) {
+        let result = if self.connected_backend != Some(DriverBackend::Xtw3) {
+            Err("当前连接的编程器不是 XTW-3".to_string())
+        } else {
+            match self.session.as_mut() {
+                None => Err("编程器会话尚未建立".to_string()),
+                Some(session) if !session.supports_socket_mode() => {
+                    Err("当前编程器不支持 XTW-3 烧录模式选择".to_string())
+                }
+                Some(session) => session.set_socket_mode(mode).map_err(|err| err.to_string()),
+            }
+        };
+        let state = self
+            .session
+            .as_ref()
+            .and_then(|session| session.socket_state());
+        match result {
+            Ok(()) => {
+                self.log(format!(
+                    "XTW-3 烧录模式已切换为 {}（一拖二模式对 CH1/CH2 发送同一通道广播，普通模式使用 CH1）",
+                    mode.label()
+                ));
+                self.emit(Event::Xtw3ModeApplied {
+                    mode,
+                    state,
+                    ok: true,
+                });
+            }
+            Err(message) => {
+                self.error("切换 XTW-3 烧录模式失败", &message);
+                self.emit(Event::Xtw3ModeApplied {
+                    mode,
+                    state,
+                    ok: false,
+                });
+            }
+        }
+    }
+
+    fn cmd_refresh_xtw3_sockets(&mut self) {
+        if self.connected_backend != Some(DriverBackend::Xtw3) {
+            self.error("XTW-3 通道检测失败", "当前连接的编程器不是 XTW-3");
+            return;
+        }
+        let chip = self.chip.clone();
+        let result = match self.session.as_mut() {
+            None => Err(Error::Usb("编程器会话尚未建立".into())),
+            Some(session) if !session.supports_socket_mode() => Err(Error::Unsupported(
+                "当前编程器不支持 XTW-3 通道状态查询".into(),
+            )),
+            Some(session) => session.refresh_socket_status(chip.as_ref()),
+        };
+        match result {
+            Ok(state) if state.presence_known => {
+                let ch1 = if state.available[0] {
+                    "有芯片"
+                } else {
+                    "无芯片"
+                };
+                let ch2 = if state.available[1] {
+                    "有芯片"
+                } else {
+                    "无芯片"
+                };
+                self.log(format!(
+                    "XTW-3 通道检测（{}，芯片类型按所选型号或默认 25 FLASH）: CH1 {}，CH2 {}",
+                    state.mode.label(),
+                    ch1,
+                    ch2
+                ));
+                if state.mode == SocketMode::Dual && state.available != [true, true] {
+                    self.log("提示: 一拖二模式需要 CH1 与 CH2 均检测到芯片，否则操作会被拒绝");
+                }
+                self.emit(Event::Xtw3SocketStatus { state });
+            }
+            Ok(state) => {
+                self.log(format!(
+                    "XTW-3 通道检测: 设备未返回 0x38 双通道状态（可能未放入芯片或固件不返回该查询）；当前模式 {}",
+                    state.mode.label()
+                ));
+                self.emit(Event::Xtw3SocketStatus { state });
+            }
+            Err(err) => {
+                self.error("XTW-3 通道检测失败", &err.to_string());
+            }
+        }
+    }
+
+    fn cmd_refresh_xtw5_channels(&mut self) {
+        if self.connected_backend != Some(DriverBackend::Xtw5) {
+            self.error("XTW-5 通道检测失败", "当前连接的编程器不是 XTW-5");
+            return;
+        }
+        let chip = self.chip.clone();
+        let result = match self.session.as_mut() {
+            None => Err(Error::Usb("编程器会话尚未建立".into())),
+            Some(session) if !session.supports_spi_channel_selection() => Err(Error::Unsupported(
+                "当前编程器不支持 XTW-5 通道状态查询".into(),
+            )),
+            Some(session) => session.refresh_spi_channel_presence(chip.as_ref()),
+        };
+        match result {
+            Ok(Some(state)) => {
+                let previous_active = self.active_channel;
+                let switched =
+                    state.active != previous_active && self.switch_channel_context(state.active);
+                let boost_capable = state.boost_capable;
+                let write_boost_supported = self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.supports_write_boost())
+                    && boost_capable;
+                let read_boost_supported = self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.supports_read_boost())
+                    && boost_capable;
+                self.log(format!(
+                    "XTW-5 通道检测（0x38，芯片类型按所选型号或默认 SPI NOR）: CH1 {}，CH2 {}，当前活动 {}",
+                    if state.available[0] {
+                        "有芯片"
+                    } else {
+                        "无芯片"
+                    },
+                    if state.available[1] {
+                        "有芯片"
+                    } else {
+                        "无芯片"
+                    },
+                    spi_channel_label(state.active)
+                ));
+                if !boost_capable {
+                    self.xtw_read_boost_active = false;
+                    self.xtw_write_boost_active = false;
+                }
+                self.emit(Event::XtwChannelApplied {
+                    setting: state.setting,
+                    active: state.active,
+                    available: state.available,
+                    boost_capable,
+                    read_boost_supported,
+                    write_boost_supported,
+                    ok: true,
+                });
+                if switched {
+                    self.emit_current_chip_event();
+                    if self.buffers.is_some() {
+                        self.emit_buffer();
+                    }
+                }
+            }
+            Ok(None) => {
+                self.log(
+                    "XTW-5 通道检测: 设备返回 0x38 通用应答（未检测到芯片、两通道 ID 不一致或固件不支持）；保留 0x31 检测状态",
+                );
+            }
+            Err(err) => {
+                self.error("XTW-5 通道检测失败", &err.to_string());
             }
         }
     }
@@ -1228,21 +1991,33 @@ impl Worker {
         }
     }
 
-    fn cmd_train_xtw_spi(&mut self) {
+    fn cmd_train_spi(&mut self) {
         let Some(chip) = self.chip.clone() else {
             self.error("SPI训练失败", "尚未选择芯片");
             self.emit(Event::SpiTrainingFailed);
             return;
         };
-        let supported = self.connected_backend == Some(DriverBackend::Xtw5)
-            && self
-                .session
-                .as_ref()
-                .is_some_and(|session| session.supports_spi_training());
+        let supports_speed = self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.supports_spi_training());
+        let supports_index = self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.supports_spi_speed_index_training());
+        let supported = matches!(
+            self.connected_backend,
+            Some(
+                DriverBackend::Xtw5
+                    | DriverBackend::Xtw100
+                    | DriverBackend::Ch347
+                    | DriverBackend::Ezp2025
+            )
+        ) && (supports_speed || supports_index);
         if !supported {
             self.error(
                 "SPI训练失败",
-                "当前连接的编程器不是支持 SPI 自动训练的 XTW-5",
+                "当前连接的编程器不支持 SPI 自动训练（仅 XTW-5 / XTW100 / CH347 / EZP2025）",
             );
             self.emit(Event::SpiTrainingFailed);
             return;
@@ -1257,12 +2032,20 @@ impl Worker {
         let mut progress = progress_callback(Arc::clone(&self.sink), &chip);
         let result = {
             let session = self.session.as_mut().unwrap();
-            session.train_spi_speed(&chip, &mut log, &mut progress)
+            if supports_index {
+                session
+                    .train_spi_speed_index(&chip, &mut log, &mut progress)
+                    .map(TrainingOutcome::SpeedIndex)
+            } else {
+                session
+                    .train_spi_speed(&chip, &mut log, &mut progress)
+                    .map(TrainingOutcome::Speed)
+            }
         };
         self.clear_cancel();
         let elapsed_ms = started.elapsed().as_millis() as u64;
         match result {
-            Ok(outcome) => {
+            Ok(TrainingOutcome::Speed(outcome)) => {
                 self.xtw_read_boost_active = outcome.best_read_boost;
                 let mut lines = vec![format!(
                     "参考段: 0x{:X} - 0x{:X}，CRC32=0x{:08X}",
@@ -1318,6 +2101,47 @@ impl Worker {
                 self.emit(Event::SpiTrainingFinished {
                     speed: outcome.best_speed,
                     read_boost: outcome.best_read_boost,
+                });
+                self.emit(Event::OperationFinished {
+                    ok: true,
+                    title: "SPI训练完成".into(),
+                    lines,
+                    error: None,
+                    has_backup: false,
+                    elapsed_ms,
+                    rate_bytes_per_sec: None,
+                });
+            }
+            Ok(TrainingOutcome::SpeedIndex(outcome)) => {
+                self.programmer_speed_index = outcome.best_index;
+                let mut lines = vec![format!(
+                    "参考段: 0x{:X} - 0x{:X}，CRC32=0x{:08X}",
+                    outcome.reference_offset,
+                    outcome.reference_offset + outcome.reference_len,
+                    outcome.reference_crc32
+                )];
+                for attempt in &outcome.attempts {
+                    let status = if attempt.passed { "通过" } else { "失败" };
+                    let detail = attempt
+                        .error
+                        .as_deref()
+                        .map(|err| format!("，{err}"))
+                        .unwrap_or_default();
+                    lines.push(format!(
+                        "{}: {status}（{}/{} 次一致{detail}）",
+                        attempt.label, attempt.matched_reads, attempt.total_reads
+                    ));
+                }
+                lines.push(format!(
+                    "最高稳定速率: {}（已自动选择）",
+                    outcome.best_label
+                ));
+                self.log(format!(
+                    "SPI 训练结果建议: 使用 {}（已自动选择）",
+                    outcome.best_label
+                ));
+                self.emit(Event::SpeedIndexTrainingFinished {
+                    index: outcome.best_index,
                 });
                 self.emit(Event::OperationFinished {
                     ok: true,
@@ -1727,17 +2551,165 @@ impl Worker {
         self.cmd_refresh_devices(DriverBackend::Xtw5);
     }
 
+    fn cmd_flash_xtw3_firmware(&mut self, path: &Path) {
+        if self.transport == Some(Transport::Mock)
+            || self
+                .connected_backend
+                .is_some_and(|backend| backend != DriverBackend::Xtw3)
+        {
+            let message = "当前连接的编程器不是 XTW-3，无法执行 XTW-3 固件更新".to_string();
+            self.emit(Event::OperationFinished {
+                ok: false,
+                title: "XTW-3 固件更新失败".into(),
+                lines: vec![message.clone()],
+                error: Some(message),
+                has_backup: false,
+                elapsed_ms: 0,
+                rate_bytes_per_sec: None,
+            });
+            return;
+        }
+
+        // Release the currently open mailbox handles before the BOOT flow
+        // reopens the re-enumerated XTW-3 volume itself.
+        self.clear_session();
+        self.emit(Event::OperationStarted {
+            label: "XTW-3 固件更新".into(),
+        });
+        self.log(format!("XTW-3 固件更新: {}", path.display()));
+        let started = Instant::now();
+        let result = {
+            let mut on_progress = |progress: omniprog_transport::FirmwareFlashProgress| {
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let rate = if elapsed_ms > 0 && progress.done > 0 {
+                    Some((progress.done as f64 * 1024.0 * 1000.0) / elapsed_ms as f64)
+                } else {
+                    None
+                };
+                let eta_ms = match progress.phase {
+                    FirmwareFlashPhase::Writing => {
+                        if progress.done >= progress.total {
+                            Some(0)
+                        } else if progress.done > 0 && elapsed_ms > 0 {
+                            let remaining = (progress.total - progress.done) as f64;
+                            Some(
+                                (remaining * elapsed_ms as f64 / progress.done as f64).round()
+                                    as u64,
+                            )
+                        } else {
+                            None
+                        }
+                    }
+                    FirmwareFlashPhase::Verifying | FirmwareFlashPhase::WaitingForDevice => Some(0),
+                };
+                let message = match progress.phase {
+                    FirmwareFlashPhase::Writing => {
+                        format!("{}/{} 块", progress.done, progress.total)
+                    }
+                    FirmwareFlashPhase::Verifying => {
+                        if progress.done > 0 {
+                            "校验通过".into()
+                        } else {
+                            "校验中".into()
+                        }
+                    }
+                    FirmwareFlashPhase::WaitingForDevice => {
+                        if progress.done > 0 {
+                            "设备已就绪".into()
+                        } else {
+                            "等待设备重启".into()
+                        }
+                    }
+                };
+                self.emit(Event::Progress {
+                    phase: progress.phase.progress_key().into(),
+                    done: progress.done,
+                    total: progress.total,
+                    message,
+                    elapsed_ms,
+                    eta_ms,
+                    rate_bytes_per_sec: rate,
+                    offset: None,
+                    segment: None,
+                    chip_size: 0,
+                });
+            };
+            omniprog_transport::xtw3::flash_iap_firmware_file(path, &mut on_progress)
+        };
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+
+        match result {
+            Ok(device_info) => {
+                self.log(format!("XTW-3 固件更新成功，设备已重启：{device_info}"));
+                let mut lines = vec![
+                    format!("固件文件: {}", path.display()),
+                    format!("设备信息: {device_info}"),
+                    format!("耗时: {:.1} s", elapsed_ms as f64 / 1000.0),
+                ];
+                match omniprog_transport::open_with(DriverBackend::Xtw3, None, &self.profile_id) {
+                    Ok(dev) => {
+                        self.connected_backend = Some(DriverBackend::Xtw3);
+                        self.finish_real_connect(dev);
+                        self.log("XTW-3 固件更新后已重新连接");
+                    }
+                    Err(err) => {
+                        let warning = format!("固件已更新，但自动重连失败: {err}");
+                        self.log(warning.clone());
+                        lines.push(warning);
+                        self.emit(Event::Disconnected);
+                    }
+                }
+                self.emit(Event::OperationFinished {
+                    ok: true,
+                    title: "XTW-3 固件更新成功".into(),
+                    lines,
+                    error: None,
+                    has_backup: false,
+                    elapsed_ms,
+                    rate_bytes_per_sec: None,
+                });
+                self.emit(Event::XtwFirmwareUpdated { ok: true });
+            }
+            Err(err) => {
+                let message = err.to_string();
+                self.log(format!("XTW-3 固件更新失败: {message}"));
+                self.emit(Event::Disconnected);
+                self.emit(Event::OperationFinished {
+                    ok: false,
+                    title: "XTW-3 固件更新失败".into(),
+                    lines: vec![
+                        format!("固件文件: {}", path.display()),
+                        format!("错误: {message}"),
+                        "若更新中断或设备未自动恢复，请重新插拔 XTW-3 后再次连接，并确认选择了正确的 .iap 固件包。".into(),
+                    ],
+                    error: Some(message),
+                    has_backup: false,
+                    elapsed_ms,
+                    rate_bytes_per_sec: None,
+                });
+                self.emit(Event::XtwFirmwareUpdated { ok: false });
+            }
+        }
+        self.cmd_refresh_devices(DriverBackend::Xtw3);
+    }
+
     fn cmd_connect(
         &mut self,
         mock: bool,
         backend: DriverBackend,
         profile_id: String,
         device: Option<usize>,
+        device_id: Option<String>,
     ) {
         self.clear_session();
         self.profile_id = profile_id.clone();
         if mock {
-            self.switch_channel_context(0);
+            if self.switch_channel_context(0) {
+                self.emit_current_chip_event();
+                if self.buffers.is_some() {
+                    self.emit_buffer();
+                }
+            }
             self.transport = Some(Transport::Mock);
             let summary = format!("Mock 模拟器已连接 · 板型 {profile_id}");
             self.emit(Event::Connected {
@@ -1750,20 +2722,39 @@ impl Worker {
                 channel_setting: SpiChannelSetting::Auto,
                 channel_active: None,
                 channel_available: [false; 2],
+                low_spi_speed_supported: false,
             });
             self.log(summary);
             if let Some(chip) = self.chip.clone() {
                 self.create_mock_session(&chip);
             } else if let Some(chip) = self.default_mock_chip() {
-                self.apply_selected_chip(chip, true);
+                self.apply_selected_chip(chip);
             } else {
                 self.error("Mock 模拟器", "数据库中没有可模拟的 SPI NOR 芯片");
             }
         } else {
             self.last_backend = Some(backend);
-            match omniprog_transport::open_with(backend, device, &profile_id) {
+            // Resolve the selected numeric slot to its stable device id twice:
+            // once when the UI did not supply one (manual connect), and again
+            // so hotplug can tell identically named devices apart per tab.
+            let device_id = device_id.or_else(|| {
+                device.and_then(|wanted| {
+                    omniprog_transport::list_devices_with(backend)
+                        .ok()?
+                        .into_iter()
+                        .find(|entry| entry.index == wanted)
+                        .map(|entry| entry.id)
+                })
+            });
+            match omniprog_transport::open_device_with(
+                backend,
+                device_id.as_deref(),
+                device,
+                &profile_id,
+            ) {
                 Ok(dev) => {
                     self.connected_backend = Some(backend);
+                    self.connected_device_id = device_id;
                     self.finish_real_connect(dev);
                 }
                 Err(err) => {
@@ -1779,19 +2770,23 @@ impl Worker {
         self.session = Some(ProgrammerSession::new(dev));
         self.transport = Some(Transport::Real);
         let summary = format!("{} · {}", info.name, info.detail);
-        // A real connection starts without a chip on either channel: only the
-        // automatic probe below may select one for the active channel.
+        // Reconnecting, replugging or changing programmer model/backend keeps
+        // the per-channel chip selection and read/write buffers. Only align
+        // the active channel with the newly connected programmer.
         let initial_channel = self
             .session
             .as_ref()
             .and_then(|session| session.spi_channel_state())
             .map(|state| state.active.min(1))
             .unwrap_or(0);
-        self.clear_channel_slots(initial_channel);
-        self.emit(Event::ChipCleared {
-            channel: self.event_channel(),
-        });
+        if self.switch_channel_context(initial_channel) {
+            self.emit_current_chip_event();
+            if self.buffers.is_some() {
+                self.emit_buffer();
+            }
+        }
         self.log(format!("已连接 {summary}"));
+        self.apply_programmer_speed();
         self.auto_probe_after_connect();
         let channel_supported = self
             .session
@@ -1827,6 +2822,13 @@ impl Worker {
             .session
             .as_ref()
             .is_some_and(|session| session.supports_vcc_override());
+        // Every XTW-5 firmware takes the first five 0x3A codes; only a build
+        // whose handler also stores codes 6/7 offers the two lowest steps.
+        // XTW100 and CH347 have their own eight-step tables and do not use this flag.
+        let low_spi_speed_supported = self.connected_backend == Some(DriverBackend::Xtw5)
+            && self.session.as_mut().is_some_and(|session| {
+                session.programmer_mut().spi_speed_steps().len() > SpiSpeed::XTW5_UNIVERSAL_STEPS
+            });
         if channel_supported && !boost_capable {
             self.log(format!(
                 "提示: 当前 XTW-5 活动通道为 {}，SPI2 固定最高 18 MHz，读取翻倍/写入翻倍仅对通道 0（SPI1）有效，已禁用翻倍选项",
@@ -1844,13 +2846,24 @@ impl Worker {
             channel_setting,
             channel_active,
             channel_available,
+            low_spi_speed_supported,
         });
     }
 
     fn cmd_auto_connect(&mut self, profile_id: String) {
+        // Reassigning tabs is an explicit full scan; release all existing
+        // handles first so opening a device already owned by another tab
+        // cannot fail with a sharing violation.
         self.clear_session();
+        for tab in &mut self.saved_tabs {
+            tab.clear_session();
+        }
         self.profile_id = profile_id.clone();
-        self.log("自动探测: 依次尝试 CH341A WinUSB / libusb / WCH 与 XTW-5 并连接一次");
+        self.log(
+            "自动探测: 扫描全部编程器接口（CH341A WinUSB / libusb / WCH、XTW-5、XTW100、Minpro-I、EZP2025、CH347、XTW-3）",
+        );
+        let mut detected: Vec<AutoProbeDevice> = Vec::new();
+        let mut total_devices = 0usize;
         for backend in DriverBackend::ALL {
             let devices = match omniprog_transport::list_devices_with(backend) {
                 Ok(devices) if devices.is_empty() => {
@@ -1867,34 +2880,35 @@ impl Worker {
                     continue;
                 }
             };
-            let device_list = format_device_entries(devices);
-            match omniprog_transport::open_with(backend, None, &profile_id) {
-                Ok(dev) => {
-                    self.log(format!("自动探测 {}: 连接成功", backend.combo_label()));
-                    self.emit(Event::TransportSelected {
-                        transport_index: backend_transport_index(backend),
-                        devices: device_list,
-                    });
-                    self.last_backend = Some(backend);
-                    self.connected_backend = Some(backend);
-                    self.finish_real_connect(dev);
-                    return;
-                }
-                Err(err) => {
-                    self.log(format!(
-                        "自动探测 {}: 跳过（{}）",
-                        backend.combo_label(),
-                        probe_error_brief(&err)
-                    ));
-                }
+            total_devices += devices.len();
+            for device in &devices {
+                self.log(format!(
+                    "自动探测 {}: 发现设备 #{} {} — {}",
+                    backend.combo_label(),
+                    device.index,
+                    device.name,
+                    device.detail
+                ));
             }
+            detected.extend(build_auto_probe_candidates(backend, devices, &profile_id));
         }
-        self.log("自动探测: 未找到可用实机设备，回退到 Mock 模拟器");
-        self.emit(Event::TransportSelected {
-            transport_index: 0,
-            devices: Vec::new(),
+        if total_devices > 1 {
+            self.log(format!(
+                "自动探测: 共识别到 {total_devices} 台编程器设备（{} 个接口），按顺序分配到标签页",
+                detected
+                    .iter()
+                    .map(|device| device.backend.id())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+            ));
+        }
+        if total_devices == 0 {
+            self.log("自动探测: 未找到可用实机设备，回退到 Mock 模拟器");
+        }
+        self.emit(Event::AutoProbeDevices {
+            devices: detected,
+            total: total_devices,
         });
-        self.cmd_connect(true, DriverBackend::WinUsb, profile_id, None);
     }
 
     fn default_mock_chip(&self) -> Option<ChipSpec> {
@@ -1951,19 +2965,17 @@ impl Worker {
             self.error("选择芯片失败", &format!("数据库中没有索引 {id}"));
             return;
         };
-        self.apply_selected_chip(chip, true);
+        self.apply_selected_chip(chip);
     }
 
-    fn apply_selected_chip(&mut self, chip: ChipSpec, reset_image: bool) {
+    fn apply_selected_chip(&mut self, chip: ChipSpec) {
         self.chip = Some(chip.clone());
         let channel = self.event_channel();
         self.emit(Event::ChipSelected {
             channel,
             chip: ChipRow::from_chip(&chip),
         });
-        if reset_image {
-            self.reset_buffers(&chip);
-        }
+        self.prepare_buffers_for_chip(&chip);
         if self.transport == Some(Transport::Mock) {
             self.create_mock_session(&chip);
         }
@@ -1977,8 +2989,130 @@ impl Worker {
         }
     }
 
-    fn reset_buffers(&mut self, chip: &ChipSpec) {
-        match ImageLayout::for_chip(chip).and_then(DualBuffer::new) {
+    /// Apply the chip-change buffer rules: same capacity keeps both buffers,
+    /// a larger capacity keeps the existing prefix and pads the tail with
+    /// 0xFF, and a smaller capacity either resets pristine buffers directly or
+    /// asks the UI before preserving the prefix or clearing both buffers.
+    fn prepare_buffers_for_chip(&mut self, chip: &ChipSpec) {
+        let layout = match ImageLayout::for_chip(chip) {
+            Ok(layout) => layout,
+            Err(err) => {
+                self.buffers = None;
+                self.error("创建缓冲区失败", &err.to_string());
+                return;
+            }
+        };
+        let Some(old_layout) = self.buffers.as_ref().map(DualBuffer::layout) else {
+            self.create_blank_buffers(layout);
+            return;
+        };
+        if layout.main_size >= old_layout.main_size {
+            if layout != old_layout {
+                let resized = match self.buffers.as_mut() {
+                    Some(buffers) => buffers.resize_preserve_prefix(layout),
+                    None => Ok(()),
+                };
+                if let Err(err) = resized {
+                    self.error("调整缓冲区失败", &err.to_string());
+                    return;
+                }
+            }
+            if layout.main_size > old_layout.main_size {
+                self.log(format!(
+                    "芯片容量增大: {} → {}，已在读取/写入缓冲末尾补 0xFF",
+                    fmt_size(old_layout.main_size),
+                    fmt_size(layout.main_size)
+                ));
+            } else {
+                self.log(format!(
+                    "芯片容量相同（{}），已保留读取/写入缓冲",
+                    fmt_size(layout.main_size)
+                ));
+            }
+            if layout != old_layout {
+                self.emit_buffer();
+            }
+            return;
+        }
+        let pristine = self.buffers.as_ref().is_some_and(DualBuffer::is_pristine);
+        if pristine {
+            self.create_blank_buffers(layout);
+            self.log(format!(
+                "芯片容量缩小: {} → {}，空缓冲区已按新容量重置",
+                fmt_size(old_layout.main_size),
+                fmt_size(layout.main_size)
+            ));
+            return;
+        }
+        let channel = self.event_channel();
+        self.log(format!(
+            "芯片容量缩小: {} → {}，等待选择保留前半部分或清空双缓冲",
+            fmt_size(old_layout.main_size),
+            fmt_size(layout.main_size)
+        ));
+        self.emit(Event::BufferShrinkPrompt {
+            channel,
+            chip_name: chip.name.clone(),
+            old_size: old_layout.main_size,
+            new_size: layout.main_size,
+        });
+    }
+
+    fn cmd_resolve_buffer_shrink(&mut self, keep_prefix: bool) {
+        let Some(chip) = self.chip.clone() else {
+            self.log("缓冲调整请求已失效：当前未选择芯片");
+            return;
+        };
+        let Ok(layout) = ImageLayout::for_chip(&chip) else {
+            self.error("调整缓冲区失败", "无法计算芯片缓冲区布局");
+            return;
+        };
+        let Some(old_size) = self
+            .buffers
+            .as_ref()
+            .map(|buffers| buffers.layout().main_size)
+        else {
+            self.create_blank_buffers(layout);
+            return;
+        };
+        if layout.main_size >= old_size {
+            // A newer chip selection superseded the prompt.
+            return;
+        }
+        if keep_prefix {
+            let result = self
+                .buffers
+                .as_mut()
+                .ok_or_else(|| "缺少缓冲区".to_string())
+                .and_then(|buffers| {
+                    buffers
+                        .resize_preserve_prefix(layout)
+                        .map_err(|err| err.to_string())
+                });
+            if let Err(err) = result {
+                self.error("调整缓冲区失败", &err);
+                return;
+            }
+            self.log(format!(
+                "已按 {} 容量 {} 保留读取/写入缓冲的前半部分（原 {}）",
+                chip.name,
+                fmt_size(layout.main_size),
+                fmt_size(old_size)
+            ));
+            self.emit_buffer();
+        } else {
+            self.create_blank_buffers(layout);
+            self.log(format!(
+                "已按 {} 容量 {} 清空读取/写入双缓冲（原 {}）",
+                chip.name,
+                fmt_size(layout.main_size),
+                fmt_size(old_size)
+            ));
+        }
+    }
+
+    fn create_blank_buffers(&mut self, layout: ImageLayout) {
+        match DualBuffer::new(layout) {
             Ok(buffers) => {
                 self.buffers = Some(buffers);
                 self.read_source = "空白缓冲区 (0xFF)".into();
@@ -2166,7 +3300,13 @@ impl Worker {
         ));
     }
 
-    fn cmd_fill_buffer(&mut self, region: BufferRegion, range: ByteRange, value: u8) {
+    fn cmd_fill_buffer(
+        &mut self,
+        region: BufferRegion,
+        range: ByteRange,
+        pattern: FillPattern,
+        seed: u64,
+    ) {
         let Some(buffers) = self.buffers.as_mut() else {
             self.error("填充失败", "缓冲区不可用");
             return;
@@ -2181,24 +3321,407 @@ impl Worker {
             return;
         }
         let result = match region {
-            BufferRegion::Main => buffers.write_buffer_mut().fill(range, value),
-            BufferRegion::Spare => {
-                let data = vec![value; range.len as usize];
-                buffers.write_buffer_mut().write_spare(range.offset, &data)
+            BufferRegion::Main => buffers
+                .write_buffer_mut()
+                .fill_pattern(range, pattern, seed),
+            BufferRegion::Spare => buffers
+                .write_buffer_mut()
+                .fill_spare_pattern(range, pattern, seed),
+        };
+        let filled = match result {
+            Ok(filled) => filled,
+            Err(err) => {
+                self.error("填充失败", &err.to_string());
+                return;
             }
         };
-        if let Err(err) = result {
-            self.error("填充失败", &err.to_string());
-            return;
-        }
-        self.write_source = format!("填充 0x{value:02X}");
+        let mode_text = match pattern {
+            FillPattern::Byte(value) => format!("填充值 0x{value:02X}"),
+            FillPattern::Word(value) => format!("字填充值 0x{value:04X}（小端）"),
+            FillPattern::Random => "随机非 0xFF 填充".to_string(),
+        };
+        self.write_source = match pattern {
+            FillPattern::Byte(value) => format!("填充 0x{value:02X}"),
+            FillPattern::Word(value) => format!("字填充 0x{value:04X}"),
+            FillPattern::Random => "随机填充".to_string(),
+        };
         self.emit_buffer();
         self.log(format!(
-            "已填充写入缓冲：0x{:X}..0x{:X}，{} 字节，填充值 0x{value:02X}",
-            range.offset,
-            range.end().unwrap_or(range.offset),
-            range.len
+            "已填充写入缓冲：0x{:X}..0x{:X}，{} 字节，{}",
+            filled.offset,
+            filled.end().unwrap_or(filled.offset),
+            filled.len,
+            mode_text
         ));
+    }
+
+    fn cmd_write_serial_number(&mut self, offset: u64, value: u32) {
+        let started = Instant::now();
+        let failure = |worker: &mut Self, message: String| {
+            let lines = vec![
+                "操作: 写入序列号".to_string(),
+                format!("地址: 0x{offset:X}"),
+                format!("序列号: {value}"),
+                format!("错误: {message}"),
+            ];
+            worker.log(format!("写入序列号失败: {message}"));
+            worker.emit(Event::OperationFinished {
+                ok: false,
+                title: "写入序列号失败".to_string(),
+                lines,
+                error: Some(message),
+                has_backup: false,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                rate_bytes_per_sec: None,
+            });
+        };
+        let Some(chip_size) = self.chip.as_ref().map(|chip| chip.size_bytes) else {
+            failure(self, "尚未选择芯片".into());
+            return;
+        };
+        let Some(end) = offset.checked_add(4) else {
+            failure(self, "序列号地址溢出".into());
+            return;
+        };
+        if end > chip_size {
+            failure(
+                self,
+                format!("序列号地址 0x{offset:X}..0x{end:X} 超出芯片容量 0x{chip_size:X}"),
+            );
+            return;
+        }
+        let Some(buffers) = self.buffers.as_ref() else {
+            failure(self, "缓冲区不可用".into());
+            return;
+        };
+        if offset + 4 > buffers.layout().main_size {
+            failure(self, "序列号地址超出写入缓冲范围".into());
+            return;
+        }
+        let bytes = value.to_le_bytes();
+        if let Some(buffers) = self.buffers.as_mut()
+            && let Err(err) = buffers.write_buffer_mut().write_range(offset, &bytes)
+        {
+            failure(self, err.to_string());
+            return;
+        }
+        self.write_source = format!("序列号 {value}");
+        self.emit_buffer();
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let lines = vec![
+            "操作: 写入序列号".to_string(),
+            format!("地址: 0x{offset:X}"),
+            format!("序列号: {value} (0x{value:08X})"),
+            format!("写入字节: {bytes:02X?}"),
+            "结果: 已写入写入缓冲".to_string(),
+        ];
+        self.log(format!(
+            "序列号已写入写入缓冲：地址 0x{offset:X}，值 {value} (0x{value:08X})，低位在前"
+        ));
+        self.emit(Event::OperationFinished {
+            ok: true,
+            title: "序列号写入完成".to_string(),
+            lines,
+            error: None,
+            has_backup: false,
+            elapsed_ms,
+            rate_bytes_per_sec: None,
+        });
+    }
+
+    fn cmd_read_chip_id(&mut self) {
+        let label = "读取芯片 ID";
+        let failure = |worker: &mut Self, message: String| {
+            let lines = vec![format!("操作: {label}"), format!("错误: {message}")];
+            worker.log(format!("{label}失败: {message}"));
+            worker.emit(Event::OperationFinished {
+                ok: false,
+                title: format!("{label}失败"),
+                lines,
+                error: Some(message),
+                has_backup: false,
+                elapsed_ms: 0,
+                rate_bytes_per_sec: None,
+            });
+        };
+        let Some(chip) = self.chip.clone() else {
+            failure(self, "尚未选择芯片".into());
+            return;
+        };
+        if self.session.is_none() {
+            failure(self, "尚未连接编程器".into());
+            return;
+        }
+        if !self.begin_operation(label) {
+            failure(self, "尚未连接编程器".into());
+            return;
+        }
+        let started = Instant::now();
+        let result = self
+            .session
+            .as_mut()
+            .unwrap()
+            .read_chip_id(&chip)
+            .map_err(|err| err.to_string());
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        self.clear_cancel();
+        match result {
+            Ok(bytes) => {
+                let id_text = format_hex_bytes(&bytes);
+                let hex = if bytes.len() >= 3 {
+                    Some(format!(
+                        "0x{:02X}{:02X}{:02X}",
+                        bytes[0], bytes[1], bytes[2]
+                    ))
+                } else {
+                    None
+                };
+                let mut lines = vec![
+                    format!("操作: {label}"),
+                    format!("类型: {}", chip.family.label()),
+                    format!("ID: {id_text}"),
+                ];
+                if let Some(hex) = &hex {
+                    lines.push(format!("ID 数值: {hex}"));
+                }
+                lines.push("结果: 读取完成".to_string());
+                self.log(match &hex {
+                    Some(hex) => format!("读取芯片 ID 完成: {id_text} (ID = {hex})"),
+                    None => format!("读取芯片 ID 完成: {id_text}"),
+                });
+                self.emit(Event::ChipIdRead {
+                    data: bytes.clone(),
+                });
+                self.emit(Event::OperationFinished {
+                    ok: true,
+                    title: "读取芯片 ID 完成".to_string(),
+                    lines,
+                    error: None,
+                    has_backup: false,
+                    elapsed_ms,
+                    rate_bytes_per_sec: None,
+                });
+            }
+            Err(message) => {
+                let lines = vec![
+                    format!("操作: {label}"),
+                    format!("类型: {}", chip.family.label()),
+                    format!("错误: {message}"),
+                ];
+                self.log(format!("{label}失败: {message}"));
+                self.emit(Event::OperationFinished {
+                    ok: false,
+                    title: format!("{label}失败"),
+                    lines,
+                    error: Some(message),
+                    has_backup: false,
+                    elapsed_ms,
+                    rate_bytes_per_sec: None,
+                });
+            }
+        }
+    }
+
+    fn cmd_read_fuse(&mut self, kind: FuseKind, length: u8) {
+        let label = match kind {
+            FuseKind::Fuse => "读取熔丝",
+            FuseKind::Lock => "读取加密位",
+        };
+        let fail = |worker: &mut Self, message: String| {
+            let lines = vec![format!("操作: {label}"), format!("错误: {message}")];
+            worker.log(format!("{label}失败: {message}"));
+            worker.emit(Event::OperationFinished {
+                ok: false,
+                title: format!("{label}失败"),
+                lines,
+                error: Some(message),
+                has_backup: false,
+                elapsed_ms: 0,
+                rate_bytes_per_sec: None,
+            });
+        };
+        let Some(chip) = self.chip.clone() else {
+            fail(self, "尚未选择芯片".into());
+            return;
+        };
+        if self.session.is_none() {
+            fail(self, "尚未连接编程器".into());
+            return;
+        }
+        if !self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.supports_fuse_lock())
+        {
+            fail(self, "当前编程器不支持熔丝/加密位操作".into());
+            return;
+        }
+        if !self.begin_operation(label) {
+            fail(self, "尚未连接编程器".into());
+            return;
+        }
+        let length = match kind {
+            FuseKind::Lock => 1,
+            FuseKind::Fuse => length,
+        };
+        let started = Instant::now();
+        let result = self
+            .session
+            .as_mut()
+            .unwrap()
+            .read_fuse_bytes(&chip, length)
+            .map_err(|err| err.to_string());
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        self.clear_cancel();
+        match result {
+            Ok(data) => {
+                let hex = format_hex_bytes(&data);
+                let crc = omniprog_core::crc32(&data);
+                let lines = vec![
+                    format!("操作: {label}"),
+                    format!("类型: {}", chip.family.label()),
+                    format!("长度: {} 字节", data.len()),
+                    format!("数据: {hex}"),
+                    format!("CRC32: 0x{crc:08X}"),
+                    "结果: 读取完成".to_string(),
+                ];
+                self.emit(Event::FuseRead {
+                    kind,
+                    data: data.clone(),
+                });
+                self.log(format!(
+                    "{label}完成: {} 字节，数据 {hex}，CRC32=0x{crc:08X}",
+                    data.len()
+                ));
+                self.emit(Event::OperationFinished {
+                    ok: true,
+                    title: format!("{label}完成"),
+                    lines,
+                    error: None,
+                    has_backup: false,
+                    elapsed_ms,
+                    rate_bytes_per_sec: None,
+                });
+            }
+            Err(message) => {
+                let lines = vec![format!("操作: {label}"), format!("错误: {message}")];
+                self.log(format!("{label}失败: {message}"));
+                self.emit(Event::OperationFinished {
+                    ok: false,
+                    title: format!("{label}失败"),
+                    lines,
+                    error: Some(message),
+                    has_backup: false,
+                    elapsed_ms,
+                    rate_bytes_per_sec: None,
+                });
+            }
+        }
+    }
+
+    fn cmd_write_fuse_lock(&mut self, label: &str, fuse: Option<&[u8]>, lock: Option<&[u8]>) {
+        let fail = |worker: &mut Self, message: String| {
+            let lines = vec![format!("操作: {label}"), format!("错误: {message}")];
+            worker.log(format!("{label}失败: {message}"));
+            worker.emit(Event::OperationFinished {
+                ok: false,
+                title: format!("{label}失败"),
+                lines,
+                error: Some(message),
+                has_backup: false,
+                elapsed_ms: 0,
+                rate_bytes_per_sec: None,
+            });
+        };
+        if fuse.is_none() && lock.is_none() {
+            fail(self, "没有指定熔丝或加密位数据".into());
+            return;
+        }
+        let Some(chip) = self.chip.clone() else {
+            fail(self, "尚未选择芯片".into());
+            return;
+        };
+        if self.session.is_none() {
+            fail(self, "尚未连接编程器".into());
+            return;
+        }
+        if !self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.supports_fuse_lock())
+        {
+            fail(self, "当前编程器不支持熔丝/加密位操作".into());
+            return;
+        }
+        if !self.begin_operation(label) {
+            fail(self, "尚未连接编程器".into());
+            return;
+        }
+        let started = Instant::now();
+        let result = (|| -> std::result::Result<(), Error> {
+            let session = self.session.as_mut().unwrap();
+            if let Some(data) = fuse {
+                session.write_fuse_bytes(&chip, data)?;
+            }
+            if let Some(data) = lock {
+                session.write_lock_bytes(&chip, data)?;
+            }
+            Ok(())
+        })();
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        self.clear_cancel();
+        match result {
+            Ok(()) => {
+                let mut lines = vec![format!("操作: {label}")];
+                if let Some(data) = fuse {
+                    lines.push(format!(
+                        "熔丝数据: {}（{} 字节）",
+                        format_hex_bytes(data),
+                        data.len()
+                    ));
+                }
+                if let Some(data) = lock {
+                    lines.push(format!(
+                        "加密位数据: {}（{} 字节）",
+                        format_hex_bytes(data),
+                        data.len()
+                    ));
+                }
+                lines.push("结果: 写入完成".to_string());
+                let detail = [
+                    fuse.map(|d| format!("熔丝 {}", format_hex_bytes(d))),
+                    lock.map(|d| format!("加密位 {}", format_hex_bytes(d))),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("，");
+                self.log(format!("{label}完成: {detail}"));
+                self.emit(Event::OperationFinished {
+                    ok: true,
+                    title: format!("{label}完成"),
+                    lines,
+                    error: None,
+                    has_backup: false,
+                    elapsed_ms,
+                    rate_bytes_per_sec: None,
+                });
+            }
+            Err(err) => {
+                let message = err.to_string();
+                let lines = vec![format!("操作: {label}"), format!("错误: {message}")];
+                self.log(format!("{label}失败: {message}"));
+                self.emit(Event::OperationFinished {
+                    ok: false,
+                    title: format!("{label}失败"),
+                    lines,
+                    error: Some(message),
+                    has_backup: false,
+                    elapsed_ms,
+                    rate_bytes_per_sec: None,
+                });
+            }
+        }
     }
 
     fn cmd_detect(&mut self, family: ChipFamily) {
@@ -2250,6 +3773,32 @@ impl Worker {
             }
             Err(err) => self.error("检测失败", &err.to_string()),
         }
+    }
+
+    fn cmd_probe_presence(&mut self) {
+        let present = match self.session.as_mut() {
+            Some(session) if session.supports_memory_ops() => {
+                match session.programmer_mut().detect_memory() {
+                    Ok(detection) => match detection.family {
+                        ChipFamily::SpiNor => {
+                            let valid_id = detection.id.as_deref().is_some_and(|id| {
+                                id.len() >= 3
+                                    && !id.iter().all(|byte| *byte == 0x00 || *byte == 0xFF)
+                            });
+                            valid_id
+                                || detection
+                                    .notes
+                                    .iter()
+                                    .any(|note| note.contains("检测到 SPI 芯片"))
+                        }
+                        _ => true,
+                    },
+                    Err(_) => false,
+                }
+            }
+            _ => false,
+        };
+        self.emit(Event::PresenceProbe { present });
     }
 
     fn cmd_detect_chip(&mut self) {
@@ -2832,7 +4381,78 @@ impl Worker {
         }
     }
 
-    fn cmd_save_file(&mut self, path: &Path, range: ByteRange, source: BufferSource) {
+    fn cmd_load_file_at_offset(&mut self, path: &Path, offset: u64, insert: bool) {
+        let result = match self.buffers.as_mut() {
+            Some(buffers) => buffers
+                .write_buffer_mut()
+                .load_file_at(path, offset, insert),
+            None => {
+                self.error("加载文件失败", "请先选择芯片");
+                return;
+            }
+        };
+        match result {
+            Ok(outcome) => {
+                let buffer_crc = self
+                    .buffers
+                    .as_ref()
+                    .map(|buffers| buffers.write_buffer().crc32())
+                    .unwrap_or(0);
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                if outcome.insert {
+                    self.write_source = format!("已插入 {name} @0x{offset:X}");
+                    let truncated = outcome.truncated_tail_bytes;
+                    let dropped = outcome.truncated_file_bytes;
+                    let mut notes = Vec::new();
+                    if truncated > 0 {
+                        notes.push(format!("尾部截断 0x{truncated:X} 字节"));
+                    }
+                    if dropped > 0 {
+                        notes.push(format!("文件超出空间丢弃 0x{dropped:X} 字节"));
+                    }
+                    let notes = if notes.is_empty() {
+                        String::new()
+                    } else {
+                        format!("，{}", notes.join("，"))
+                    };
+                    self.emit_buffer();
+                    self.log(format!(
+                        "已插入 {} 到写入缓冲：偏移 0x{:X}，插入长度 0x{:X}，数据 {} 字节（{} 段）{}，写入缓冲 CRC32=0x{:08X}",
+                        path.display(),
+                        offset,
+                        outcome.span_len,
+                        outcome.data_bytes,
+                        outcome.ranges.len(),
+                        notes,
+                        buffer_crc
+                    ));
+                } else {
+                    self.write_source = format!("已加载 {name} (+0x{offset:X})");
+                    self.emit_buffer();
+                    self.log(format!(
+                        "已加载 {} 到写入缓冲：偏移 0x{:X}，{} 字节，{} 段，写入缓冲 CRC32=0x{:08X}",
+                        path.display(),
+                        offset,
+                        outcome.data_bytes,
+                        outcome.ranges.len(),
+                        buffer_crc
+                    ));
+                }
+            }
+            Err(err) => self.error("加载文件失败", &err.to_string()),
+        }
+    }
+
+    fn cmd_save_file(
+        &mut self,
+        path: &Path,
+        range: ByteRange,
+        source: BufferSource,
+        full_length_ff: bool,
+    ) {
         let Some(buffers) = self.buffers.as_ref() else {
             self.error("保存文件失败", "尚未选择芯片");
             return;
@@ -2845,21 +4465,36 @@ impl Worker {
             BufferSource::Read => (buffers.read_buffer().crc32_range(range).ok(), "读出缓冲"),
             BufferSource::Write => (buffers.write_buffer().crc32_range(range).ok(), "写入缓冲"),
         };
-        let result = match source {
-            BufferSource::Read => buffers.read_buffer().save_file(path, range, hex),
-            BufferSource::Write => buffers.write_buffer().save_file(path, range, hex),
+        let result = match (source, full_length_ff) {
+            (BufferSource::Read, false) => buffers.read_buffer().save_file(path, range, hex),
+            (BufferSource::Write, false) => buffers.write_buffer().save_file(path, range, hex),
+            (BufferSource::Read, true) => buffers
+                .read_buffer()
+                .save_file_padded(path, range, hex, 0xFF),
+            (BufferSource::Write, true) => buffers
+                .write_buffer()
+                .save_file_padded(path, range, hex, 0xFF),
         };
         match result {
             Ok(()) => {
                 let crc_text = range_crc
                     .map(|crc| format!("，CRC32=0x{crc:08X}"))
                     .unwrap_or_default();
+                let pad_text = if full_length_ff {
+                    format!(
+                        "（完整长度 0x{:X}，范围外填充 FF）",
+                        buffers.layout().main_size
+                    )
+                } else {
+                    String::new()
+                };
                 self.log(format!(
-                    "已保存{label} 0x{:X} - 0x{:X} ({}) 到 {}{}",
+                    "已保存{label} 0x{:X} - 0x{:X} ({}) 到 {}{}{}",
                     range.offset,
                     range.end().unwrap_or(range.offset),
                     fmt_size(range.len),
                     path.display(),
+                    pad_text,
                     crc_text
                 ));
             }
@@ -3059,6 +4694,28 @@ impl Worker {
         {
             buffers.invalidate_read(range);
         }
+        let image_crc32 = self
+            .buffers
+            .as_ref()
+            .and_then(|buffers| buffers.write_buffer().crc32_range(range).ok())
+            .or(outcome.report.verify_crc32);
+        let verify_pass = if verify && outcome.report.verified && ok {
+            Some(true)
+        } else if verify && !ok && outcome.report.verify_crc32.is_some() {
+            Some(false)
+        } else {
+            None
+        };
+        let notice = WriteNotice {
+            ok,
+            chip_name: chip.name.clone(),
+            chip_size: chip.size_bytes,
+            image_name: write_image_source_label(&self.write_source),
+            crc32: image_crc32,
+            verify_pass,
+            elapsed_ms: outcome.report.elapsed_ms,
+        };
+        self.emit(Event::WriteCompleted(notice));
         self.finish_operation("写入完成", "写入失败", outcome);
         if mutated || differential || skip_blank {
             self.emit_buffer();
@@ -3375,7 +5032,6 @@ impl Worker {
         };
         self.finish_operation("测速完成", "测速失败", outcome);
     }
-
 }
 
 #[cfg(windows)]
@@ -3418,16 +5074,66 @@ impl SleepInhibitor {
 fn format_device_entries(devices: Vec<omniprog_transport::DeviceEntry>) -> Vec<String> {
     devices
         .into_iter()
-        .map(|d| format!("#{} {} · {} {}", d.index, d.id, d.name, d.detail))
+        .map(|d| format!("#{} {} · {}", d.index, d.name, d.detail))
         .collect()
 }
 
-fn backend_transport_index(backend: DriverBackend) -> usize {
+/// Build the ordered auto-probe candidate list for one backend. Every
+/// physical device becomes one candidate carrying its stable id and its
+/// position in the backend's device selector, so identical devices on the
+/// same backend can be assigned to distinct tabs.
+fn build_auto_probe_candidates(
+    backend: DriverBackend,
+    devices: Vec<omniprog_transport::DeviceEntry>,
+    requested_profile: &str,
+) -> Vec<AutoProbeDevice> {
+    let device_list = format_device_entries(devices.clone());
+    let open_profile =
+        omniprog_transport::resolve_profile_for_backend(backend, requested_profile).to_string();
+    devices
+        .into_iter()
+        .enumerate()
+        .map(|(position, device)| AutoProbeDevice {
+            backend,
+            profile_id: open_profile.clone(),
+            device_id: device.id.clone(),
+            device_index: device.index,
+            device_position: position,
+            devices: device_list.clone(),
+            summary: format!(
+                "{} #{} {}",
+                backend.combo_label(),
+                device.index,
+                device.name
+            ),
+        })
+        .collect()
+}
+
+/// Whether a tab's recorded physical device is still present in a fresh
+/// enumeration. Legacy/manual sessions without a recorded id fall back to the
+/// backend-level presence check.
+fn device_still_present(
+    connected_device_id: Option<&str>,
+    devices: &[omniprog_transport::DeviceEntry],
+) -> bool {
+    match connected_device_id {
+        Some(id) => devices.iter().any(|device| device.id == id),
+        None => !devices.is_empty(),
+    }
+}
+
+pub fn backend_transport_index(backend: DriverBackend) -> usize {
     match backend {
         DriverBackend::WinUsb => 1,
         DriverBackend::Libusb => 2,
         DriverBackend::Wch => 3,
         DriverBackend::Xtw5 => 4,
+        DriverBackend::Xtw100 => 5,
+        DriverBackend::MinproI => 8,
+        DriverBackend::Ezp2025 => 9,
+        DriverBackend::Ch347 => 6,
+        DriverBackend::Xtw3 => 7,
     }
 }
 
@@ -3443,15 +5149,16 @@ fn probe_error_brief(err: &Error) -> &'static str {
     }
 }
 
+fn format_hex_bytes(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn format_detection_id(id: Option<&[u8]>) -> String {
-    id.map(|bytes| {
-        bytes
-            .iter()
-            .map(|b| format!("{b:02X}"))
-            .collect::<Vec<_>>()
-            .join(" ")
-    })
-    .unwrap_or_else(|| "-".into())
+    id.map(format_hex_bytes).unwrap_or_else(|| "-".into())
 }
 
 fn progress_unit_scale(chip: &ChipSpec) -> f64 {
@@ -3534,6 +5241,30 @@ fn progress_callback(sink: EventSink, chip: &ChipSpec) -> impl FnMut(Progress) {
             segment: p.segment,
             chip_size,
         });
+    }
+}
+
+/// Reduce the internal write-source label (for example
+/// `已加载 firmware.bin (+0x0)`) to the file name shown in completion notices.
+fn write_image_source_label(source: &str) -> String {
+    let trimmed = source.trim();
+    for prefix in ["已加载 ", "已插入 "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let name = rest
+                .split_once(" (+")
+                .map(|(name, _)| name)
+                .or_else(|| rest.split_once(" @").map(|(name, _)| name))
+                .unwrap_or(rest)
+                .trim();
+            if !name.is_empty() {
+                return name.to_string();
+            }
+        }
+    }
+    if trimmed.is_empty() {
+        "未知".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -3893,7 +5624,7 @@ mod tests {
     #[test]
     fn buffer_edit_paste_insert_and_fill_update_write_buffer() {
         let (mut worker, _events) = worker_with_mock(Some([0xEF, 0x40, 0x15]));
-        worker.apply_selected_chip(spi_nor_chip(0x1000, 0x1000, false), true);
+        worker.apply_selected_chip(spi_nor_chip(0x1000, 0x1000, false));
 
         worker.cmd_write_buffer(BufferRegion::Main, 4, &[0xAA, 0xBB]);
         {
@@ -3919,17 +5650,60 @@ mod tests {
             );
         }
 
-        worker.cmd_fill_buffer(BufferRegion::Main, ByteRange::new(0x20, 4), 0x0A);
+        worker.cmd_fill_buffer(
+            BufferRegion::Main,
+            ByteRange::new(0x20, 4),
+            FillPattern::Byte(0x0A),
+            0,
+        );
         {
             let buffers = worker.buffers.as_ref().unwrap();
             assert_eq!(buffers.write_buffer().get(0x20, 4).unwrap(), &[0x0A; 4]);
+        }
+
+        // Word fill aligns an odd offset down and writes little-endian words.
+        worker.cmd_fill_buffer(
+            BufferRegion::Main,
+            ByteRange::new(0x21, 4),
+            FillPattern::Word(0x1234),
+            0,
+        );
+        {
+            let buffers = worker.buffers.as_ref().unwrap();
+            assert_eq!(
+                buffers.write_buffer().get(0x20, 4).unwrap(),
+                &[0x34, 0x12, 0x34, 0x12]
+            );
+        }
+
+        // Random fill never produces 0xFF.
+        worker.cmd_fill_buffer(
+            BufferRegion::Main,
+            ByteRange::new(0x30, 16),
+            FillPattern::Random,
+            0x1234_5678,
+        );
+        {
+            let buffers = worker.buffers.as_ref().unwrap();
+            let random = buffers.write_buffer().get(0x30, 16).unwrap();
+            assert!(random.iter().all(|byte| *byte != 0xFF));
+        }
+
+        // Serial number patches four little-endian bytes into the write buffer.
+        worker.cmd_write_serial_number(0x40, 0x1234_5678);
+        {
+            let buffers = worker.buffers.as_ref().unwrap();
+            assert_eq!(
+                buffers.write_buffer().get(0x40, 4).unwrap(),
+                &[0x78, 0x56, 0x34, 0x12]
+            );
         }
     }
 
     #[test]
     fn manual_read_logs_all_ff_selection() {
         let (mut worker, events) = worker_with_mock(Some([0xEF, 0x40, 0x15]));
-        worker.apply_selected_chip(spi_nor_chip(0x1000, 0x1000, false), true);
+        worker.apply_selected_chip(spi_nor_chip(0x1000, 0x1000, false));
 
         worker.cmd_read(ByteRange::new(0, 0x100));
 
@@ -3975,5 +5749,291 @@ mod tests {
             row.detail
         );
         assert!(row.source_details.is_empty());
+    }
+
+    #[test]
+    fn chip_change_keeps_same_capacity_and_pads_growth_with_ff() {
+        let (mut worker, events) = worker_with_mock(Some([0xEF, 0x40, 0x15]));
+        worker.apply_selected_chip(spi_nor_chip(0x1000, 0x1000, false));
+        worker.cmd_write_buffer(BufferRegion::Main, 0x20, &[0xAA, 0xBB]);
+
+        // Same capacity, different chip: contents stay untouched.
+        let mut same = spi_nor_chip(0x1000, 0x1000, false);
+        same.id = 77;
+        same.name = "OTHER25Q".into();
+        worker.apply_selected_chip(same);
+        {
+            let buffers = worker.buffers.as_ref().unwrap();
+            assert_eq!(buffers.layout().main_size, 0x1000);
+            assert_eq!(buffers.write_buffer().get(0x20, 2).unwrap(), &[0xAA, 0xBB]);
+        }
+
+        // Larger chip: keep the prefix and pad the new tail with 0xFF.
+        let mut larger = spi_nor_chip(0x2000, 0x1000, false);
+        larger.id = 78;
+        worker.apply_selected_chip(larger);
+        {
+            let buffers = worker.buffers.as_ref().unwrap();
+            assert_eq!(buffers.layout().main_size, 0x2000);
+            assert_eq!(buffers.read_buffer().main().len(), 0x2000);
+            assert_eq!(buffers.write_buffer().get(0x20, 2).unwrap(), &[0xAA, 0xBB]);
+            assert!(
+                buffers
+                    .write_buffer()
+                    .get(0x1F00, 0x100)
+                    .unwrap()
+                    .iter()
+                    .all(|b| *b == 0xFF)
+            );
+        }
+        let events = events.lock().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::Log(line) if line.contains("末尾补 0xFF")))
+        );
+    }
+
+    #[test]
+    fn chip_shrink_prompts_and_respects_prefix_or_clear_choice() {
+        let (mut worker, events) = worker_with_mock(Some([0xEF, 0x40, 0x15]));
+        worker.apply_selected_chip(spi_nor_chip(0x2000, 0x1000, false));
+        worker.cmd_write_buffer(BufferRegion::Main, 0x10, &[0x11, 0x22]);
+        worker.cmd_write_buffer(BufferRegion::Main, 0x1F00, &[0x33, 0x44]);
+
+        let mut smaller = spi_nor_chip(0x1000, 0x1000, false);
+        smaller.id = 88;
+        worker.apply_selected_chip(smaller.clone());
+        // The old buffers stay intact until the user answers the prompt.
+        assert_eq!(worker.buffers.as_ref().unwrap().layout().main_size, 0x2000);
+        {
+            let events = events.lock().unwrap();
+            assert!(events.iter().any(|event| matches!(
+                event,
+                Event::BufferShrinkPrompt {
+                    old_size: 0x2000,
+                    new_size: 0x1000,
+                    ..
+                }
+            )));
+        }
+
+        worker.cmd_resolve_buffer_shrink(true);
+        {
+            let buffers = worker.buffers.as_ref().unwrap();
+            assert_eq!(buffers.layout().main_size, 0x1000);
+            assert_eq!(buffers.write_buffer().get(0x10, 2).unwrap(), &[0x11, 0x22]);
+            assert!(buffers.write_buffer().get(0x1000, 1).is_err());
+            // The truncated edit range is clipped away as well.
+            assert!(
+                buffers
+                    .write_buffer()
+                    .written_ranges()
+                    .iter()
+                    .all(|range| range.offset < 0x1000)
+            );
+        }
+
+        // Clear choice resets both buffers to 0xFF at the new capacity.
+        let mut bigger = spi_nor_chip(0x2000, 0x1000, false);
+        bigger.id = 89;
+        worker.apply_selected_chip(bigger);
+        worker.cmd_write_buffer(BufferRegion::Main, 0x10, &[0x55]);
+        worker.apply_selected_chip(smaller);
+        worker.cmd_resolve_buffer_shrink(false);
+        {
+            let buffers = worker.buffers.as_ref().unwrap();
+            assert_eq!(buffers.layout().main_size, 0x1000);
+            assert!(buffers.is_pristine());
+            assert!(buffers.write_buffer().main().iter().all(|b| *b == 0xFF));
+        }
+    }
+
+    #[test]
+    fn chip_shrink_with_pristine_buffers_resets_without_prompt() {
+        let (mut worker, events) = worker_with_mock(Some([0xEF, 0x40, 0x15]));
+        worker.apply_selected_chip(spi_nor_chip(0x2000, 0x1000, false));
+        let mut smaller = spi_nor_chip(0x1000, 0x1000, false);
+        smaller.id = 91;
+        worker.apply_selected_chip(smaller);
+        assert_eq!(worker.buffers.as_ref().unwrap().layout().main_size, 0x1000);
+        let events = events.lock().unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::BufferShrinkPrompt { .. }))
+        );
+    }
+
+    #[test]
+    fn chip_row_exposes_voltage_for_1v8_linkage() {
+        let mut chip = spi_nor_chip(0x1000, 0x1000, false);
+        chip.voltage = Voltage::V1_8;
+        assert_eq!(ChipRow::from_chip(&chip).voltage, Voltage::V1_8);
+    }
+
+    #[test]
+    fn tab_switch_preserves_independent_programmer_state() {
+        let (mut worker, events) = worker_with_mock(Some([0xEF, 0x40, 0x15]));
+        let mut chip_a = spi_nor_chip(0x1000, 0x1000, false);
+        chip_a.id = 101;
+        chip_a.name = "TAB_A".into();
+        worker.apply_selected_chip(chip_a);
+        worker.cmd_write_buffer(BufferRegion::Main, 0x20, &[0xAA, 0x55]);
+
+        worker.cmd_switch_tab(1);
+        assert!(worker.session.is_none());
+        assert!(worker.chip.is_none());
+        assert!(worker.buffers.is_none());
+
+        let mut chip_b = spi_nor_chip(0x2000, 0x1000, false);
+        chip_b.id = 102;
+        chip_b.name = "TAB_B".into();
+        worker.apply_selected_chip(chip_b);
+        worker.cmd_write_buffer(BufferRegion::Main, 0x40, &[0x12, 0x34, 0x56]);
+
+        worker.cmd_switch_tab(0);
+        assert!(worker.session.is_some());
+        assert_eq!(worker.chip.as_ref().unwrap().name, "TAB_A");
+        assert_eq!(
+            worker
+                .buffers
+                .as_ref()
+                .unwrap()
+                .write_buffer()
+                .get(0x20, 2)
+                .unwrap(),
+            &[0xAA, 0x55]
+        );
+
+        worker.cmd_switch_tab(1);
+        assert!(worker.session.is_none());
+        assert_eq!(worker.chip.as_ref().unwrap().name, "TAB_B");
+        assert_eq!(
+            worker
+                .buffers
+                .as_ref()
+                .unwrap()
+                .write_buffer()
+                .get(0x40, 3)
+                .unwrap(),
+            &[0x12, 0x34, 0x56]
+        );
+
+        let events = events.lock().unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::TabSwitched {
+                tab: 0,
+                connected: true
+            }
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::TabSwitched {
+                tab: 1,
+                connected: false
+            }
+        )));
+    }
+
+    #[test]
+    fn mock_connect_and_disconnect_keep_buffers() {
+        let (mut worker, _events) = worker_with_mock(Some([0xEF, 0x40, 0x15]));
+        worker.apply_selected_chip(spi_nor_chip(0x1000, 0x1000, false));
+        worker.cmd_write_buffer(BufferRegion::Main, 0x30, &[0x5A, 0xA5]);
+
+        worker.cmd_disconnect();
+        worker.cmd_connect(true, DriverBackend::WinUsb, "ch341a_3v3".into(), None, None);
+
+        let buffers = worker.buffers.as_ref().unwrap();
+        assert_eq!(buffers.layout().main_size, 0x1000);
+        assert_eq!(buffers.write_buffer().get(0x30, 2).unwrap(), &[0x5A, 0xA5]);
+        assert!(worker.chip.is_some());
+    }
+
+    #[test]
+    fn tracked_device_identity_distinguishes_identical_programmers() {
+        let devices = vec![
+            omniprog_transport::DeviceEntry {
+                index: 0,
+                id: "ezp2025:path-a".into(),
+                name: "EZP2025".into(),
+                detail: String::new(),
+            },
+            omniprog_transport::DeviceEntry {
+                index: 1,
+                id: "ezp2025:path-b".into(),
+                name: "EZP2025".into(),
+                detail: String::new(),
+            },
+        ];
+        assert!(device_still_present(Some("ezp2025:path-a"), &devices));
+        assert!(device_still_present(Some("ezp2025:path-b"), &devices));
+        assert!(!device_still_present(Some("ezp2025:path-c"), &devices));
+        assert!(device_still_present(None, &devices));
+        assert!(!device_still_present(None, &[]));
+        assert!(!device_still_present(Some("ezp2025:path-a"), &[]));
+    }
+
+    #[test]
+    fn backend_transport_indices_are_unique() {
+        let mut seen = std::collections::BTreeSet::new();
+        for backend in DriverBackend::ALL {
+            let index = backend_transport_index(backend);
+            assert!((1..=9).contains(&index));
+            assert!(seen.insert(index), "duplicate transport index {index}");
+        }
+    }
+
+    #[test]
+    fn auto_probe_candidates_keep_distinct_ids_for_identical_devices() {
+        let devices = vec![
+            omniprog_transport::DeviceEntry {
+                index: 0,
+                id: "ezp2025:path-a".into(),
+                name: "EZP2025".into(),
+                detail: "first".into(),
+            },
+            omniprog_transport::DeviceEntry {
+                index: 1,
+                id: "ezp2025:path-b".into(),
+                name: "EZP2025".into(),
+                detail: "second".into(),
+            },
+        ];
+        let candidates =
+            build_auto_probe_candidates(DriverBackend::Ezp2025, devices, "ezp2025_1v8_adapter");
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].device_id, "ezp2025:path-a");
+        assert_eq!(candidates[1].device_id, "ezp2025:path-b");
+        assert_eq!(candidates[0].device_position, 0);
+        assert_eq!(candidates[1].device_position, 1);
+        assert_eq!(candidates[0].device_index, 0);
+        assert_eq!(candidates[1].device_index, 1);
+        assert!(
+            candidates
+                .iter()
+                .all(|candidate| candidate.backend == DriverBackend::Ezp2025)
+        );
+        assert!(
+            candidates
+                .iter()
+                .all(|candidate| candidate.profile_id == "ezp2025_1v8_adapter")
+        );
+    }
+
+    #[test]
+    fn auto_probe_candidates_fall_back_to_backend_profile() {
+        let devices = vec![omniprog_transport::DeviceEntry {
+            index: 0,
+            id: "ch347:path".into(),
+            name: "CH347T".into(),
+            detail: String::new(),
+        }];
+        let candidates =
+            build_auto_probe_candidates(DriverBackend::Ch347, devices, "ezp2025_1v8_adapter");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].profile_id, "ch347_3v3");
     }
 }
