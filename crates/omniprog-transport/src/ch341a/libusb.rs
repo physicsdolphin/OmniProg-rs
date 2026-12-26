@@ -14,309 +14,18 @@
 
 use super::core::Link;
 use super::{DeviceEntry, wire::*};
+use crate::libusb0::{
+    IO_TIMEOUT_MS, LIBUSB0_IN_TRANSFERS, Libusb0Api, map_bulk_error, map_submit_error,
+};
 use omniprog_core::bus::{BusStats, ProgrammerInfo, ProgrammerProfile};
 use omniprog_core::error::{Error, Result};
 use std::collections::VecDeque;
-use std::ffi::{CStr, c_char, c_int, c_ulong, c_void};
-use std::mem::size_of;
+use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
-use windows_sys::Win32::Foundation::{FreeLibrary, GetLastError, HMODULE};
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
-
-const IO_TIMEOUT_MS: u32 = 10_000;
-const LIBUSB0_PATH_MAX: usize = 512;
-/// libusb-win32 maps timeout/abort errors to `-ETRANSFER_TIMEDOUT` (116).
-const LIBUSB0_ERROR_TIMEDOUT: c_int = -116;
-/// Queued IN transfers, same count used by reference IMSProg.
-const LIBUSB0_IN_TRANSFERS: usize = 32;
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct DeviceDescriptor {
-    b_length: u8,
-    b_descriptor_type: u8,
-    bcd_usb: u16,
-    b_device_class: u8,
-    b_device_sub_class: u8,
-    b_device_protocol: u8,
-    b_max_packet_size0: u8,
-    id_vendor: u16,
-    id_product: u16,
-    bcd_device: u16,
-    i_manufacturer: u8,
-    i_product: u8,
-    i_serial_number: u8,
-    b_num_configurations: u8,
-}
-
-const _: () = assert!(size_of::<DeviceDescriptor>() == 18);
-
-/// `struct usb_device` from libusb-win32's header. The header wraps all USB
-/// structs in `pshpack1.h`, so the layout is byte-packed.
-#[repr(C, packed(1))]
-struct UsbDevice {
-    next: *mut UsbDevice,
-    prev: *mut UsbDevice,
-    filename: [c_char; LIBUSB0_PATH_MAX],
-    bus: *mut UsbBus,
-    descriptor: DeviceDescriptor,
-    config: *mut c_void,
-    dev: *mut c_void,
-    devnum: u8,
-    num_children: u8,
-    children: *mut *mut UsbDevice,
-}
-
-/// `struct usb_bus` from libusb-win32's byte-packed header.
-#[repr(C, packed(1))]
-struct UsbBus {
-    next: *mut UsbBus,
-    prev: *mut UsbBus,
-    dirname: [c_char; LIBUSB0_PATH_MAX],
-    devices: *mut UsbDevice,
-    location: c_ulong,
-    root_dev: *mut UsbDevice,
-}
-
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<UsbDevice>() == 580);
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<UsbBus>() == 548);
-
-type InitFn = unsafe extern "system" fn();
-type FindFn = unsafe extern "system" fn() -> c_int;
-type GetBussesFn = unsafe extern "system" fn() -> *mut UsbBus;
-type OpenFn = unsafe extern "system" fn(*mut UsbDevice) -> *mut c_void;
-type CloseFn = unsafe extern "system" fn(*mut c_void) -> c_int;
-type ClaimInterfaceFn = unsafe extern "system" fn(*mut c_void, c_int) -> c_int;
-type ReleaseInterfaceFn = unsafe extern "system" fn(*mut c_void, c_int) -> c_int;
-type BulkWriteFn =
-    unsafe extern "system" fn(*mut c_void, c_int, *mut c_char, c_int, c_int) -> c_int;
-type BulkReadFn = unsafe extern "system" fn(*mut c_void, c_int, *mut c_char, c_int, c_int) -> c_int;
-type BulkSetupAsyncFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void, u8) -> c_int;
-type SubmitAsyncFn = unsafe extern "system" fn(*mut c_void, *mut c_char, c_int) -> c_int;
-type ReapAsyncFn = unsafe extern "system" fn(*mut c_void, c_int) -> c_int;
-type CancelAsyncFn = unsafe extern "system" fn(*mut c_void) -> c_int;
-type FreeAsyncFn = unsafe extern "system" fn(*mut *mut c_void) -> c_int;
-type StrerrorFn = unsafe extern "system" fn() -> *const c_char;
-
-struct Libusb0Api {
-    module: HMODULE,
-    init: InitFn,
-    find_busses: FindFn,
-    find_devices: FindFn,
-    get_busses: GetBussesFn,
-    open: OpenFn,
-    close: CloseFn,
-    claim_interface: ClaimInterfaceFn,
-    release_interface: ReleaseInterfaceFn,
-    bulk_write: BulkWriteFn,
-    bulk_read: BulkReadFn,
-    bulk_setup_async: BulkSetupAsyncFn,
-    submit_async: SubmitAsyncFn,
-    reap_async: ReapAsyncFn,
-    cancel_async: CancelAsyncFn,
-    free_async: FreeAsyncFn,
-    strerror: StrerrorFn,
-}
-
-unsafe fn load_symbol<T: Copy>(module: HMODULE, name: &CStr) -> Result<T> {
-    let proc = unsafe { GetProcAddress(module, name.as_ptr().cast()) };
-    let Some(proc) = proc else {
-        return Err(Error::DriverUnavailable {
-            device: "CH341A".into(),
-            hint: format!(
-                "libusb0.dll 缺少导出函数 {}；请安装/更新 libusb-win32 驱动（libusb0.sys）",
-                name.to_string_lossy()
-            ),
-        });
-    };
-    if size_of::<T>() != size_of::<usize>() {
-        return Err(Error::Internal("unexpected function pointer size".into()));
-    }
-    let raw = proc as usize;
-    Ok(unsafe { std::mem::transmute_copy(&raw) })
-}
-
-impl Libusb0Api {
-    fn load() -> Result<Self> {
-        let module = unsafe { LoadLibraryA(c"libusb0.dll".as_ptr().cast()) };
-        if module.is_null() {
-            let code = unsafe { GetLastError() };
-            return Err(Error::DriverUnavailable {
-                device: "CH341A".into(),
-                hint: format!(
-                    "未找到 libusb0.dll（Win32 错误 {code}）。请安装 libusb-win32 驱动（libusb0.sys，驱动通常把 64 位 libusb0.dll 安装到 System32），或把 64 位 libusb0.dll 放到程序目录/PATH 中。"
-                ),
-            });
-        }
-        match unsafe { Self::load_symbols(module) } {
-            Ok(api) => Ok(api),
-            Err(err) => {
-                unsafe {
-                    FreeLibrary(module);
-                }
-                Err(err)
-            }
-        }
-    }
-
-    unsafe fn load_symbols(module: HMODULE) -> Result<Self> {
-        Ok(Self {
-            module,
-            init: unsafe { load_symbol(module, c"usb_init")? },
-            find_busses: unsafe { load_symbol(module, c"usb_find_busses")? },
-            find_devices: unsafe { load_symbol(module, c"usb_find_devices")? },
-            get_busses: unsafe { load_symbol(module, c"usb_get_busses")? },
-            open: unsafe { load_symbol(module, c"usb_open")? },
-            close: unsafe { load_symbol(module, c"usb_close")? },
-            claim_interface: unsafe { load_symbol(module, c"usb_claim_interface")? },
-            release_interface: unsafe { load_symbol(module, c"usb_release_interface")? },
-            bulk_write: unsafe { load_symbol(module, c"usb_bulk_write")? },
-            bulk_read: unsafe { load_symbol(module, c"usb_bulk_read")? },
-            bulk_setup_async: unsafe { load_symbol(module, c"usb_bulk_setup_async")? },
-            submit_async: unsafe { load_symbol(module, c"usb_submit_async")? },
-            reap_async: unsafe { load_symbol(module, c"usb_reap_async")? },
-            cancel_async: unsafe { load_symbol(module, c"usb_cancel_async")? },
-            free_async: unsafe { load_symbol(module, c"usb_free_async")? },
-            strerror: unsafe { load_symbol(module, c"usb_strerror")? },
-        })
-    }
-
-    fn error_text(&self) -> String {
-        let ptr = unsafe { (self.strerror)() };
-        if ptr.is_null() {
-            return String::new();
-        }
-        let text = unsafe { CStr::from_ptr(ptr) }
-            .to_string_lossy()
-            .trim()
-            .to_string();
-        if text == "No error" {
-            String::new()
-        } else {
-            text
-        }
-    }
-
-    fn refresh(&self) -> Result<()> {
-        unsafe {
-            (self.init)();
-        }
-        let busses = unsafe { (self.find_busses)() };
-        if busses < 0 {
-            return Err(self.driver_error("枚举 USB 总线失败", Some(busses)));
-        }
-        let devices = unsafe { (self.find_devices)() };
-        if devices < 0 {
-            return Err(self.driver_error("枚举 USB 设备失败", Some(devices)));
-        }
-        Ok(())
-    }
-
-    fn driver_error(&self, action: &str, code: Option<c_int>) -> Error {
-        let mut hint = format!("libusb0 {action}");
-        if let Some(code) = code {
-            hint.push_str(&format!("（错误码 {code}）"));
-        }
-        let detail = self.error_text();
-        if !detail.is_empty() {
-            hint.push('：');
-            hint.push_str(&detail);
-        }
-        hint.push_str(
-            "。请确认 CH341A 已绑定 libusb-win32 驱动（libusb0.sys），且未被其他程序占用。",
-        );
-        Error::DriverUnavailable {
-            device: "CH341A".into(),
-            hint,
-        }
-    }
-
-    fn collect_matches(&self) -> Result<Vec<UsbDeviceMatch>> {
-        self.refresh()?;
-        let mut matches = Vec::new();
-        let mut bus = unsafe { (self.get_busses)() };
-        let mut bus_guard = 0usize;
-        while !bus.is_null() && bus_guard < 1024 {
-            bus_guard += 1;
-            let bus_name = unsafe { c_field_to_string(ptr::addr_of!((*bus).dirname).cast()) };
-            let mut device = unsafe { ptr::addr_of!((*bus).devices).read_unaligned() };
-            let mut device_guard = 0usize;
-            while !device.is_null() && device_guard < 4096 {
-                device_guard += 1;
-                let descriptor = unsafe { ptr::addr_of!((*device).descriptor).read_unaligned() };
-                if descriptor.id_vendor == VID_WCH && descriptor.id_product == PID_CH341A {
-                    let devnum = unsafe { ptr::addr_of!((*device).devnum).read_unaligned() };
-                    matches.push(UsbDeviceMatch {
-                        device,
-                        descriptor,
-                        id: format!("{bus_name}:{devnum}"),
-                    });
-                }
-                device = unsafe { ptr::addr_of!((*device).next).read_unaligned() };
-            }
-            bus = unsafe { ptr::addr_of!((*bus).next).read_unaligned() };
-        }
-        Ok(matches)
-    }
-}
-
-struct UsbDeviceMatch {
-    device: *mut UsbDevice,
-    descriptor: DeviceDescriptor,
-    id: String,
-}
-
-unsafe fn c_field_to_string(field: *const c_char) -> String {
-    if field.is_null() {
-        return String::new();
-    }
-    unsafe { CStr::from_ptr(field) }
-        .to_string_lossy()
-        .into_owned()
-}
-
-impl Drop for Libusb0Api {
-    fn drop(&mut self) {
-        if !self.module.is_null() {
-            unsafe {
-                FreeLibrary(self.module);
-            }
-        }
-    }
-}
-
-fn map_bulk_error(api: &Libusb0Api, code: c_int) -> Error {
-    if code == LIBUSB0_ERROR_TIMEDOUT {
-        Error::Timeout {
-            phase: "libusb0 bulk transfer",
-            timeout_ms: u64::from(IO_TIMEOUT_MS),
-        }
-    } else {
-        let mut msg = format!("libusb0 批量传输失败（错误码 {code}）");
-        let detail = api.error_text();
-        if !detail.is_empty() {
-            msg.push('：');
-            msg.push_str(&detail);
-        }
-        Error::Usb(msg)
-    }
-}
-
-fn map_submit_error(api: &Libusb0Api, direction: &str, code: c_int) -> Error {
-    let mut msg = format!("libusb0 提交 {direction} 异步传输失败（错误码 {code}）");
-    let detail = api.error_text();
-    if !detail.is_empty() {
-        msg.push('：');
-        msg.push_str(&detail);
-    }
-    Error::Usb(msg)
-}
 
 pub(super) fn list_devices() -> Result<Vec<DeviceEntry>> {
-    let api = Libusb0Api::load()?;
-    let matches = api.collect_matches()?;
+    let api = Libusb0Api::load("CH341A")?;
+    let matches = api.collect_matches(VID_WCH, PID_CH341A)?;
     let mut out = Vec::with_capacity(matches.len());
     for (index, matched) in matches.iter().enumerate() {
         out.push(DeviceEntry {
@@ -333,32 +42,19 @@ pub(super) fn list_devices() -> Result<Vec<DeviceEntry>> {
 }
 
 pub(super) fn open_link(index: Option<usize>, profile: &ProgrammerProfile) -> Result<Libusb0Link> {
-    let api = Libusb0Api::load()?;
-    let matches = api.collect_matches()?;
+    let api = Libusb0Api::load("CH341A")?;
+    let matches = api.collect_matches(VID_WCH, PID_CH341A)?;
     let wanted = index.unwrap_or(0);
     let Some(matched) = matches.get(wanted) else {
         return Err(Error::DeviceNotFound(
             "CH341A (1a86:5512) not found via libusb0.sys".into(),
         ));
     };
-    let handle = unsafe { (api.open)(matched.device) };
-    if handle.is_null() {
-        return Err(api.driver_error("打开 CH341A 失败", None));
-    }
-    let claim_rc = unsafe { (api.claim_interface)(handle, 0) };
-    if claim_rc != 0 {
-        unsafe {
-            (api.close)(handle);
-        }
-        return Err(api.driver_error("占用接口 0 失败", Some(claim_rc)));
-    }
+    let handle = api.open_claimed(matched)?;
     let (out_ctx, in_ctxs) = match setup_async_contexts(&api, handle) {
         Ok(contexts) => contexts,
         Err(err) => {
-            unsafe {
-                (api.release_interface)(handle, 0);
-                (api.close)(handle);
-            }
+            api.release_close(handle);
             return Err(err);
         }
     };
@@ -659,20 +355,5 @@ impl Link for Libusb0Link {
             self.cancel_pending(&mut out_active, &mut in_active);
         }
         result
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn libusb0_struct_sizes_match_header_packing() {
-        assert_eq!(size_of::<DeviceDescriptor>(), 18);
-        #[cfg(target_pointer_width = "64")]
-        {
-            assert_eq!(size_of::<UsbDevice>(), 580);
-            assert_eq!(size_of::<UsbBus>(), 548);
-        }
     }
 }

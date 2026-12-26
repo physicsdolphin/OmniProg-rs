@@ -25,10 +25,25 @@ pub enum DriverBackend {
     Libusb,
     Wch,
     Xtw5,
+    Xtw100,
+    MinproI,
+    Ch347,
+    Xtw3,
+    Ezp2025,
 }
 
 impl DriverBackend {
-    pub const ALL: [Self; 4] = [Self::WinUsb, Self::Libusb, Self::Wch, Self::Xtw5];
+    pub const ALL: [Self; 9] = [
+        Self::WinUsb,
+        Self::Libusb,
+        Self::Wch,
+        Self::Xtw5,
+        Self::Xtw100,
+        Self::MinproI,
+        Self::Ch347,
+        Self::Xtw3,
+        Self::Ezp2025,
+    ];
 
     pub const fn id(self) -> &'static str {
         match self {
@@ -36,6 +51,11 @@ impl DriverBackend {
             Self::Libusb => "libusb",
             Self::Wch => "wch",
             Self::Xtw5 => "xtw5",
+            Self::Xtw100 => "xtw100",
+            Self::MinproI => "minproi",
+            Self::Ch347 => "ch347",
+            Self::Xtw3 => "xtw3",
+            Self::Ezp2025 => "ezp2025",
         }
     }
 
@@ -45,6 +65,11 @@ impl DriverBackend {
             Self::Libusb => "libusb",
             Self::Wch => "WCH 驱动",
             Self::Xtw5 => "WinUSB",
+            Self::Xtw100 => "libusb",
+            Self::MinproI => "libusb",
+            Self::Ch347 => "WCH 驱动",
+            Self::Xtw3 => "USB 大容量存储",
+            Self::Ezp2025 => "HID",
         }
     }
 
@@ -54,6 +79,11 @@ impl DriverBackend {
             Self::Libusb => "CH341A (libusb)",
             Self::Wch => "CH341A (WCH 驱动)",
             Self::Xtw5 => "XTW-5 (WinUSB)",
+            Self::Xtw100 => "XTW100 (libusb-win32)",
+            Self::MinproI => "Minpro-I (libusb-win32)",
+            Self::Ch347 => "CH347 (WCH 驱动)",
+            Self::Xtw3 => "XTW-3 (U盘模式)",
+            Self::Ezp2025 => "EZP2025 (HID)",
         }
     }
 
@@ -63,6 +93,11 @@ impl DriverBackend {
             "libusb" => Some(Self::Libusb),
             "wch" | "ch341dll" | "wchdll" => Some(Self::Wch),
             "xtw5" | "xtw-5" => Some(Self::Xtw5),
+            "xtw100" | "xtw-100" | "xtw100pro" | "xtwpro" => Some(Self::Xtw100),
+            "minproi" | "minpro-i" | "minpro_i" | "minpro" => Some(Self::MinproI),
+            "ch347" | "ch347t" | "ch347f" | "ch347-wch" => Some(Self::Ch347),
+            "xtw3" | "xtw-3" | "ch32v_msc" => Some(Self::Xtw3),
+            "ezp2025" | "ezp-2025" | "ezp" => Some(Self::Ezp2025),
             _ => None,
         }
     }
@@ -91,6 +126,11 @@ pub fn list_devices_with(backend: DriverBackend) -> Result<Vec<DeviceEntry>> {
         DriverBackend::Libusb => libusb::list_devices(),
         DriverBackend::Wch => wch::list_devices(),
         DriverBackend::Xtw5 => crate::xtw5::list_devices(),
+        DriverBackend::Xtw100 => crate::xtw100::list_devices(),
+        DriverBackend::MinproI => crate::minproi::list_devices(),
+        DriverBackend::Ch347 => crate::ch347::list_devices(),
+        DriverBackend::Xtw3 => crate::xtw3::list_devices(),
+        DriverBackend::Ezp2025 => crate::ezp2025::list_devices(),
     }
 }
 
@@ -106,6 +146,21 @@ pub fn open_with(
     if backend == DriverBackend::Xtw5 {
         return crate::xtw5::open(index);
     }
+    if backend == DriverBackend::Xtw100 {
+        return crate::xtw100::open(index);
+    }
+    if backend == DriverBackend::MinproI {
+        return crate::minproi::open(index);
+    }
+    if backend == DriverBackend::Ch347 {
+        return crate::ch347::open(index);
+    }
+    if backend == DriverBackend::Xtw3 {
+        return crate::xtw3::open(index);
+    }
+    if backend == DriverBackend::Ezp2025 {
+        return crate::ezp2025::open(index);
+    }
     let profile = profile_or_err(profile_id)?;
     match backend {
         DriverBackend::WinUsb => Ok(Box::new(core::ProtocolCore::new(winusb::open_link(
@@ -117,6 +172,49 @@ pub fn open_with(
         DriverBackend::Wch => Ok(Box::new(core::ProtocolCore::new(wch::open_link(
             index, profile,
         )?))),
-        DriverBackend::Xtw5 => unreachable!(),
+        DriverBackend::Xtw5
+        | DriverBackend::Xtw100
+        | DriverBackend::MinproI
+        | DriverBackend::Ch347
+        | DriverBackend::Xtw3
+        | DriverBackend::Ezp2025 => unreachable!(),
     }
+}
+
+/// Open a device by its stable [`DeviceEntry::id`] when available, falling
+/// back to the numeric index. Path-based transports open directly from the
+/// recorded identity so two identical programmers can stay open in separate
+/// tabs; the remaining backends resolve the id against a fresh enumeration.
+pub fn open_device_with(
+    backend: DriverBackend,
+    device_id: Option<&str>,
+    index: Option<usize>,
+    profile_id: &str,
+) -> Result<Box<dyn Programmer>> {
+    let Some(device_id) = device_id else {
+        return open_with(backend, index, profile_id);
+    };
+    match backend {
+        DriverBackend::Ezp2025 => return crate::ezp2025::open_by_id(device_id),
+        DriverBackend::Ch347 => return crate::ch347::open_by_id(device_id),
+        DriverBackend::Xtw3 => return crate::xtw3::open_by_id(device_id),
+        DriverBackend::Wch => {
+            let profile = profile_or_err(profile_id)?;
+            return Ok(Box::new(core::ProtocolCore::new(wch::open_link_by_id(
+                device_id, profile,
+            )?)));
+        }
+        _ => {}
+    }
+    let devices = list_devices_with(backend)?;
+    let entry = devices
+        .into_iter()
+        .find(|entry| entry.id == device_id)
+        .ok_or_else(|| {
+            Error::DeviceNotFound(format!(
+                "设备 {device_id} 已不在线（{}）",
+                backend.combo_label()
+            ))
+        })?;
+    open_with(backend, Some(entry.index), profile_id)
 }
