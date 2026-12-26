@@ -121,7 +121,7 @@ impl<'a> Microwire<'a> {
         let mut done = 0u64;
         const CHUNK_WORDS: u64 = 1024;
         while done < count {
-            cancel.check()?;
+            cancel.checkpoint()?;
             let now = (count - done).min(CHUNK_WORDS);
             let req = MicrowireRequest::read(
                 self.org_bits,
@@ -196,7 +196,7 @@ impl<'a> Microwire<'a> {
         self.enable_write(true)?;
         let total = words.len() as u64;
         for (index, word) in words.iter().enumerate() {
-            cancel.check()?;
+            cancel.checkpoint()?;
             let mut req = MicrowireRequest::write(
                 self.org_bits,
                 self.address_bits,
@@ -226,7 +226,7 @@ impl<'a> Microwire<'a> {
         }
         self.enable_write(true)?;
         for index in 0..count {
-            cancel.check()?;
+            cancel.checkpoint()?;
             // ERASE opcode is 11.
             let req = self.request(0b11, (start_word + index) as u16);
             self.prog.microwire_transfer(&req)?;

@@ -1980,6 +1980,58 @@ fn realtime_differential_write_segments_by_erase_unit() {
 }
 
 #[test]
+fn realtime_differential_progress_keeps_local_done_total_and_global_offset() {
+    let chip = spi_nor_chip(64 * 1024, 4096, false);
+    let mut mock = MockProgrammer::for_chip(&chip).unwrap();
+    mock.as_spi_nor_mut().unwrap().memory = vec![0xAA; 64 * 1024];
+    let mut session = ProgrammerSession::new(Box::new(mock));
+    let layout = ImageLayout::for_chip(&chip).unwrap();
+    let mut buffers = DualBuffer::new(layout).unwrap();
+    buffers
+        .write_buffer_mut()
+        .write_range(0x1000 + 5, &[0x55, 0x22, 0x0A])
+        .unwrap();
+    let options = OperationOptions {
+        verify: false,
+        write_mode: WriteMode::Differential,
+        ..Default::default()
+    };
+    let mut events = Vec::new();
+    let outcome = session.write_differential_realtime(
+        &chip,
+        ByteRange::full(chip.size_bytes),
+        &mut buffers,
+        options,
+        &mut |event| events.push(event),
+    );
+    outcome.into_result().unwrap();
+
+    assert!(
+        events.iter().any(|p| p.phase == Phase::Reading
+            && p.total == 4096
+            && p.done <= p.total
+            && p.offset
+                .is_some_and(|offset| (0x1000..=0x2000).contains(&offset))),
+        "segment read progress should keep local done/total while offset maps the whole chip: {:?}",
+        events
+    );
+    assert!(
+        events
+            .iter()
+            .any(|p| matches!(p.phase, Phase::Erasing | Phase::Programming)
+                && p.total > 0
+                && p.total <= 4096),
+        "RMW erase/program progress should stay local to the segment work: {:?}",
+        events
+    );
+    assert!(
+        events.iter().all(|p| p.total != chip.size_bytes),
+        "small-bar done/total must not be replaced by overall chip length: {:?}",
+        events
+    );
+}
+
+#[test]
 fn auto_differential_reuses_covered_baseline_for_partial_patch() {
     let chip = spi_nor_chip(64 * 1024, 4096, false);
     let mut mock = MockProgrammer::for_chip(&chip).unwrap();

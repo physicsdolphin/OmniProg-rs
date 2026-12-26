@@ -16,19 +16,21 @@ pub mod protocols;
 pub mod range;
 pub mod security;
 pub mod sfdp;
+pub mod training;
 
 pub use buffer::{BufferDiff, DualBuffer, ReadBuffer, WriteBuffer};
 pub use bus::{
     BusStats, FastBlankCheckResult, MemoryDetection, MemoryPattern, MemoryPatternCheckResult,
     MicrowireRequest, Programmer, ProgrammerCapabilities, ProgrammerInfo, ProgrammerProfile,
+    SocketMode, SocketState, SpeedIndexTrainingAttempt, SpeedIndexTrainingResult,
     SpiChannelSetting, SpiChannelState, SpiSpeed, SpiTrainingAttempt, SpiTrainingResult, SpiVcc,
     spi_channel_label,
 };
-pub use control::{CancelToken, Phase, Progress};
+pub use control::{CancelToken, PAUSE_ACK_TIMEOUT, Phase, Progress};
 pub use crc32::{Crc32, crc32};
 pub use database::ChipDatabase;
 pub use error::{Error, ErrorCode, Result};
-pub use image::{Image, ImageLayout};
+pub use image::{FillPattern, Image, ImageLayout, fill_pattern_bytes};
 pub use model::{
     ChipFamily, ChipGeometry, ChipSpec, EraseMap, EraseOp, EraseUnit, FourByteStyle, Voltage,
 };

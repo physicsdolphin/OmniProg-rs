@@ -24,6 +24,7 @@ pub enum ChipFamily {
     Avr,
     Mcu,
     SpiStack,
+    SwdArm,
     Unknown(u8),
 }
 
@@ -44,6 +45,7 @@ impl ChipFamily {
             11 => Self::Avr,
             12 => Self::Mcu,
             13 => Self::SpiStack,
+            14 => Self::SwdArm,
             other => Self::Unknown(other),
         }
     }
@@ -64,6 +66,7 @@ impl ChipFamily {
             Self::Avr => 11,
             Self::Mcu => 12,
             Self::SpiStack => 13,
+            Self::SwdArm => 14,
             Self::Unknown(v) => v,
         }
     }
@@ -84,6 +87,7 @@ impl ChipFamily {
             Self::Avr => "AVR MCU",
             Self::Mcu => "Vendor MCU",
             Self::SpiStack => "SPI Stack",
+            Self::SwdArm => "SWD ARM",
             Self::Unknown(_) => "Unknown",
         }
     }
@@ -351,6 +355,38 @@ pub enum ChipGeometry {
         org_bits: u8,
         address_bits: u8,
     },
+    /// 25-series SPI EEPROM (AT250x0, 25AA/25LC, FRAM and flash-like AT25F).
+    SpiEeprom25 {
+        page_size: u32,
+        /// Instruction address bytes (1, 2 or 3).
+        address_bytes: u8,
+        /// Uses 0x0B/0x0A (with the address-8 bit) for accesses above 255.
+        a8_command: bool,
+        /// Supports the 0x62 whole-chip erase command (AT25F-style parts).
+        chip_erase: bool,
+    },
+    /// 95-series SPI EEPROM (ST M95xx / BR95xx).
+    SpiEeprom95 {
+        page_size: u32,
+        /// Instruction address bytes (1, 2 or 3).
+        address_bytes: u8,
+        /// Uses 0x0B/0x0A (with the address-8 bit) for accesses above 255.
+        a8_command: bool,
+    },
+    /// Atmel/Adesto AT45DB DataFlash.
+    DataFlash45 {
+        /// Full page size including the reserved trailing bytes (264 or 528).
+        page_size: u32,
+        /// Page-number address bits carried in the DataFlash address field.
+        page_address_bits: u8,
+        /// Prefer the whole-chip erase sequence instead of 8-page sectors.
+        full_erase: bool,
+    },
+    /// ARM Cortex-M SWD target flash exposed by the XTW-3 SWD ARM mode.
+    SwdArm {
+        /// Programming/read alignment unit reported for the target flash.
+        page_size: u32,
+    },
     SpiNand {
         page_size: u32,
         /// Bytes appended to every page, including ECC parity.
@@ -371,6 +407,10 @@ impl ChipGeometry {
             Self::SpiNor { .. } => "SPI NOR",
             Self::I2cEeprom { .. } => "I2C EEPROM",
             Self::Microwire { .. } => "Microwire",
+            Self::SpiEeprom25 { .. } => "SPI EEPROM 25xx",
+            Self::SpiEeprom95 { .. } => "SPI EEPROM 95xx",
+            Self::DataFlash45 { .. } => "DataFlash 45xx",
+            Self::SwdArm { .. } => "SWD ARM",
             Self::SpiNand { .. } => "SPI NAND",
             Self::Unsupported { .. } => "unsupported",
         }
@@ -439,6 +479,10 @@ impl ChipSpec {
         match &self.geometry {
             ChipGeometry::SpiNor { page_size, .. }
             | ChipGeometry::I2cEeprom { page_size, .. }
+            | ChipGeometry::SpiEeprom25 { page_size, .. }
+            | ChipGeometry::SpiEeprom95 { page_size, .. }
+            | ChipGeometry::DataFlash45 { page_size, .. }
+            | ChipGeometry::SwdArm { page_size }
             | ChipGeometry::SpiNand { page_size, .. } => Some(*page_size),
             ChipGeometry::Microwire { org_bits, .. } => Some((*org_bits / 8) as u32),
             ChipGeometry::Unsupported { .. } => None,

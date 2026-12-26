@@ -556,13 +556,13 @@ pub fn write_security_register(
             chip.name, chip.manufacturer
         )));
     }
-    cancel.check()?;
+    cancel.checkpoint()?;
     if profile.four_byte {
         prog.spi_transfer(&[0xb7], 0)?; // EN4B
     }
     let write_result = (|| -> Result<()> {
         for (chunk_index, chunk) in data.chunks(256).enumerate() {
-            cancel.check()?;
+            cancel.checkpoint()?;
             if profile.opcodes.otp_mode {
                 prog.spi_transfer(&[profile.opcodes.enter_otp], 0)?;
             }
@@ -607,7 +607,7 @@ pub fn erase_security_register(
             chip.name, chip.manufacturer
         )));
     }
-    cancel.check()?;
+    cancel.checkpoint()?;
     if profile.opcodes.otp_mode {
         prog.spi_transfer(&[profile.opcodes.enter_otp], 0)?;
     }
@@ -659,7 +659,7 @@ pub fn read_security_register(
             profile.registers.len()
         ))
     })?;
-    cancel.check()?;
+    cancel.checkpoint()?;
 
     if profile.four_byte {
         prog.spi_transfer(&[0xb7], 0)?; // EN4B

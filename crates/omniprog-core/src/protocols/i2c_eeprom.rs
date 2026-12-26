@@ -112,7 +112,7 @@ impl<'a> I2cEeprom<'a> {
         let mut pos = range.offset;
         let end = range.offset + range.len;
         while pos < end {
-            cancel.check()?;
+            cancel.checkpoint()?;
             let bank_left = self.bank_size - (pos % self.bank_size);
             // CH341A stream transfers hold at most 16 data bytes per I2C command.
             let len = (end - pos).min(bank_left).min(16) as usize;
@@ -152,7 +152,7 @@ impl<'a> I2cEeprom<'a> {
         let mut index = 0usize;
         let end = range.offset + range.len;
         while pos < end {
-            cancel.check()?;
+            cancel.checkpoint()?;
             let page_left = page - (pos % page);
             let bank_left = self.bank_size - (pos % self.bank_size);
             let len = (end - pos).min(page_left).min(bank_left).min(16) as usize;

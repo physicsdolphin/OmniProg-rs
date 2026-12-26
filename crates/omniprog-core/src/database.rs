@@ -338,6 +338,97 @@ fn parse_record(record: &[u8], id: usize, source: &str) -> Result<ChipSpec> {
                 size_bytes > 0,
             )
         }
+        ChipFamily::SpiEeprom25 | ChipFamily::SpiEeprom95 => {
+            let address_bytes = match algorithm & 0x0F {
+                0 => 1u8,
+                1 => 2,
+                2 => 3,
+                other => {
+                    return Ok(ChipSpec {
+                        id,
+                        family,
+                        manufacturer,
+                        name,
+                        size_bytes,
+                        voltage,
+                        jedec_id,
+                        raw_algorithm: algorithm,
+                        speed_factor,
+                        geometry: ChipGeometry::Unsupported {
+                            reason: format!("unknown SPI EEPROM address width code 0x{other:x}"),
+                        },
+                        writable: false,
+                        source: source.to_string(),
+                        metadata: Vec::new(),
+                    });
+                }
+            };
+            if size_bytes == 0 || chunk_size == 0 || chunk_size > 4096 {
+                (
+                    ChipGeometry::Unsupported {
+                        reason: format!(
+                            "invalid SPI EEPROM geometry (size 0x{size_bytes:x}, page {chunk_size})"
+                        ),
+                    },
+                    false,
+                )
+            } else {
+                let a8_command = algorithm & 0x10 != 0;
+                let geometry = if family == ChipFamily::SpiEeprom25 {
+                    ChipGeometry::SpiEeprom25 {
+                        page_size: chunk_size,
+                        address_bytes,
+                        a8_command,
+                        chip_erase: algorithm & 0x20 != 0,
+                    }
+                } else {
+                    ChipGeometry::SpiEeprom95 {
+                        page_size: chunk_size,
+                        address_bytes,
+                        a8_command,
+                    }
+                };
+                (geometry, true)
+            }
+        }
+        ChipFamily::DataFlash45 => {
+            let page_size = chunk_size;
+            if page_size == 0
+                || page_size > 4096
+                || size_bytes == 0
+                || !size_bytes.is_multiple_of(u64::from(page_size))
+            {
+                (
+                    ChipGeometry::Unsupported {
+                        reason: format!(
+                            "invalid DataFlash geometry (size 0x{size_bytes:x}, page {page_size})"
+                        ),
+                    },
+                    false,
+                )
+            } else {
+                let pages = size_bytes / u64::from(page_size);
+                let computed_bits = if pages <= 1 {
+                    1
+                } else {
+                    (u64::BITS - (pages - 1).leading_zeros()) as u8
+                };
+                let algorithm_bits = algorithm & 0x0F;
+                let page_address_bits = if algorithm_bits >= computed_bits && algorithm_bits <= 16 {
+                    algorithm_bits
+                } else {
+                    computed_bits
+                };
+                (
+                    ChipGeometry::DataFlash45 {
+                        page_size,
+                        page_address_bits,
+                        full_erase: algorithm & 0x10 != 0,
+                    },
+                    pages > 1,
+                )
+            }
+        }
         ChipFamily::SpiNand => {
             let page_size = if chunk_size != 0 { chunk_size } else { 2048 };
             if !page_size.is_power_of_two()
@@ -525,7 +616,6 @@ fn merge_group(group: Vec<ChipSpec>) -> ChipSpec {
         }
     }
 
-    let base_manufacturer = normalize_key_part(&base.manufacturer);
     let base_model = normalize_key_part(strip_voltage_annotation(&base.name));
     let mut aliases = Vec::new();
     for entry in &group {
@@ -534,12 +624,10 @@ fn merge_group(group: Vec<ChipSpec>) -> ChipSpec {
         if normalize_key_part(strip_voltage_annotation(&entry.name)) == base_model {
             continue;
         }
-        let label = if normalize_key_part(&entry.manufacturer) == base_manufacturer {
-            entry.name.trim().to_string()
-        } else {
-            format!("{} {}", entry.manufacturer.trim(), entry.name.trim())
-        };
-        let label = label.trim();
+        // Candidate labels are core model codes; a source's manufacturer
+        // spelling (including concatenated full company names) is not part of
+        // the model name.
+        let label = entry.name.trim();
         if !label.is_empty() && !aliases.iter().any(|existing| existing == label) {
             aliases.push(label.to_string());
         }
@@ -609,6 +697,22 @@ fn set_chip_size(chip: &mut ChipSpec, new_size: u64) -> Result<()> {
                 "corrected NAND size {new_size} is not a multiple of block {block}"
             )));
         }
+    } else if let ChipGeometry::DataFlash45 { page_size, .. } = &chip.geometry {
+        if new_size == 0 || !new_size.is_multiple_of(u64::from(*page_size)) {
+            return Err(Error::Database(format!(
+                "corrected DataFlash size {new_size} is not a multiple of page {page_size}"
+            )));
+        }
+    } else if matches!(
+        chip.geometry,
+        ChipGeometry::SpiEeprom25 { .. }
+            | ChipGeometry::SpiEeprom95 { .. }
+            | ChipGeometry::SwdArm { .. }
+    ) && new_size == 0
+    {
+        return Err(Error::Database(
+            "corrected chip size must be non-zero".into(),
+        ));
     }
     chip.size_bytes = new_size;
     Ok(())
@@ -761,6 +865,7 @@ fn parse_imported_family(raw: &str) -> Result<ChipFamily> {
         "Avr" => ChipFamily::Avr,
         "Mcu" => ChipFamily::Mcu,
         "SpiStack" => ChipFamily::SpiStack,
+        "SwdArm" => ChipFamily::SwdArm,
         other => {
             return Err(Error::Database(format!(
                 "unknown imported chip family {other:?}"
@@ -892,6 +997,78 @@ fn parse_imported_geometry(
                 ecc_bytes,
                 on_die_ecc,
             }
+        }
+        "spieeprom25" => {
+            let page_size = u32::try_from(arg_u64(args, "page")?)
+                .map_err(|_| Error::Database("SPI EEPROM 25xx page size out of range".into()))?;
+            let address_bytes = u8::try_from(arg_u64(args, "addr_bytes")?).map_err(|_| {
+                Error::Database("SPI EEPROM 25xx address width out of range".into())
+            })?;
+            if page_size == 0 || !(1..=3).contains(&address_bytes) || size == 0 {
+                return Err(Error::Database(format!(
+                    "invalid imported SPI EEPROM 25xx geometry (size={size}, page={page_size}, addr_bytes={address_bytes})"
+                )));
+            }
+            ChipGeometry::SpiEeprom25 {
+                page_size,
+                address_bytes,
+                a8_command: arg_u64(args, "a8")? != 0,
+                chip_erase: arg_u64(args, "chip_erase")? != 0,
+            }
+        }
+        "spieeprom95" => {
+            let page_size = u32::try_from(arg_u64(args, "page")?)
+                .map_err(|_| Error::Database("SPI EEPROM 95xx page size out of range".into()))?;
+            let address_bytes = u8::try_from(arg_u64(args, "addr_bytes")?).map_err(|_| {
+                Error::Database("SPI EEPROM 95xx address width out of range".into())
+            })?;
+            if page_size == 0 || !(1..=3).contains(&address_bytes) || size == 0 {
+                return Err(Error::Database(format!(
+                    "invalid imported SPI EEPROM 95xx geometry (size={size}, page={page_size}, addr_bytes={address_bytes})"
+                )));
+            }
+            ChipGeometry::SpiEeprom95 {
+                page_size,
+                address_bytes,
+                a8_command: arg_u64(args, "a8")? != 0,
+            }
+        }
+        "dataflash45" => {
+            let page_size = u32::try_from(arg_u64(args, "page")?)
+                .map_err(|_| Error::Database("DataFlash page size out of range".into()))?;
+            if page_size == 0 || size == 0 || !size.is_multiple_of(u64::from(page_size)) {
+                return Err(Error::Database(format!(
+                    "invalid imported DataFlash geometry (size={size}, page={page_size})"
+                )));
+            }
+            let pages = size / u64::from(page_size);
+            let page_address_bits = match arg_value(args, "page_bits") {
+                Some(raw) => raw
+                    .parse::<u8>()
+                    .map_err(|_| Error::Database(format!("invalid DataFlash page_bits {raw:?}")))?,
+                None => {
+                    if pages <= 1 {
+                        1
+                    } else {
+                        (u64::BITS - (pages - 1).leading_zeros()) as u8
+                    }
+                }
+            };
+            ChipGeometry::DataFlash45 {
+                page_size,
+                page_address_bits,
+                full_erase: arg_u64(args, "full_erase")? != 0,
+            }
+        }
+        "swd" | "swdarm" => {
+            let page_size = u32::try_from(arg_u64(args, "page")?)
+                .map_err(|_| Error::Database("SWD ARM page size out of range".into()))?;
+            if page_size == 0 || size == 0 {
+                return Err(Error::Database(format!(
+                    "invalid imported SWD ARM geometry (size={size}, page={page_size})"
+                )));
+            }
+            ChipGeometry::SwdArm { page_size }
         }
         "unsupported" => ChipGeometry::Unsupported {
             reason: args.to_string(),
@@ -1179,6 +1356,65 @@ mod tests {
             .expect("S25FL256S");
         assert_eq!(fl256.voltage, crate::model::Voltage::V3_3);
         assert_eq!(fl256.jedec_id, Some([0x01, 0x02, 0x19]));
+
+        // Altera EPCS128/EPCQ128/EPCQ128A are 128 Mbit (16 MiB) per their
+        // datasheets; the public minipro table carried 8 MiB.
+        let alts = db.search("EPCS128", Some(ChipFamily::SpiNor));
+        assert_eq!(alts.len(), 1, "EPCS128 should merge into the EF3018 group");
+        assert_eq!(alts[0].size_bytes, 16 * 1024 * 1024);
+        assert_eq!(alts[0].jedec_id, Some([0xEF, 0x30, 0x18]));
+        assert!(alts[0].aliases().contains(&"EPCQ128A"));
+
+        // Eon EN25D16 shares 1C3015 with EN25Q16; ESMT F25L004A shares
+        // 8C2013 with the public F25L04P entry.
+        let en25 = db.search("EN25D16", Some(ChipFamily::SpiNor));
+        assert_eq!(en25.len(), 1);
+        assert_eq!(en25[0].jedec_id, Some([0x1C, 0x30, 0x15]));
+        let f25 = db.search("F25L004A", Some(ChipFamily::SpiNor));
+        assert_eq!(f25.len(), 1);
+        assert_eq!(f25[0].jedec_id, Some([0x8C, 0x20, 0x13]));
+
+        // Alias labels are core model codes only; source manufacturer spelling
+        // must not leak into candidate names (e.g. XTX TECHNOLOGYLIMITED).
+        let xtx = db
+            .chips()
+            .iter()
+            .find(|c| c.name == "XT25W04D")
+            .expect("XT25W04D");
+        assert_eq!(xtx.aliases(), vec!["XT25Q04A"]);
+        let company_terms = [
+            "TECHNOLOGY",
+            "SEMICONDUCTOR",
+            "MICROELECTRONICS",
+            "CORPORATION",
+            "ELECTRONICS",
+            "LIMITED",
+            "INCORPORATED",
+        ];
+        let has_company_text = |value: &str| {
+            let upper = value.to_ascii_uppercase();
+            company_terms.iter().any(|term| upper.contains(term))
+        };
+        for chip in db.chips() {
+            assert!(
+                !has_company_text(&chip.manufacturer),
+                "manufacturer {:?} of {} is a full company name",
+                chip.manufacturer,
+                chip.name
+            );
+            assert!(
+                !has_company_text(&chip.name),
+                "chip name {:?} contains manufacturer text",
+                chip.name
+            );
+            for alias in chip.aliases() {
+                assert!(
+                    !has_company_text(alias),
+                    "alias {alias:?} of {} contains manufacturer text",
+                    chip.name
+                );
+            }
+        }
     }
 
     #[test]
@@ -1192,6 +1428,96 @@ mod tests {
             .find_map(|c| c.jedec_id.map(|id| (c, id)))
             .expect("at least one JEDEC id");
         assert!(db.by_jedec(hit.1).iter().any(|c| c.id == hit.0.id));
+    }
+
+    #[test]
+    fn new_eeprom_dataflash_and_swd_families_are_supported() {
+        let db = ChipDatabase::bundled().unwrap();
+        let find = |name: &str, family: ChipFamily| {
+            db.chips()
+                .iter()
+                .find(|c| c.name == name && c.family == family)
+                .unwrap_or_else(|| panic!("missing {family:?} {name}"))
+        };
+
+        let at25f = find("AT25F512", ChipFamily::SpiEeprom25);
+        assert!(at25f.writable && at25f.is_supported());
+        assert!(matches!(
+            at25f.geometry,
+            ChipGeometry::SpiEeprom25 {
+                page_size: 128,
+                address_bytes: 3,
+                a8_command: false,
+                chip_erase: true
+            }
+        ));
+
+        let eeprom = find("25AA256", ChipFamily::SpiEeprom25);
+        assert!(eeprom.writable);
+        assert!(matches!(
+            eeprom.geometry,
+            ChipGeometry::SpiEeprom25 {
+                page_size: 64,
+                address_bytes: 2,
+                ..
+            }
+        ));
+
+        let m95 = find("M95010", ChipFamily::SpiEeprom95);
+        assert!(m95.writable);
+        assert!(matches!(
+            m95.geometry,
+            ChipGeometry::SpiEeprom95 {
+                page_size: 16,
+                address_bytes: 1,
+                a8_command: false
+            }
+        ));
+        let m95m01 = find("M95M01", ChipFamily::SpiEeprom95);
+        assert!(matches!(
+            m95m01.geometry,
+            ChipGeometry::SpiEeprom95 {
+                page_size: 256,
+                address_bytes: 3,
+                ..
+            }
+        ));
+
+        let df = find("AT45DB161", ChipFamily::DataFlash45);
+        assert!(df.writable);
+        assert_eq!(df.size_bytes, 2162688);
+        assert!(matches!(
+            df.geometry,
+            ChipGeometry::DataFlash45 {
+                page_size: 528,
+                page_address_bits: 12,
+                full_erase: false
+            }
+        ));
+        let df_overlay = find("AT45DB011D", ChipFamily::DataFlash45);
+        assert_eq!(df_overlay.size_bytes, 135168);
+        assert!(matches!(
+            df_overlay.geometry,
+            ChipGeometry::DataFlash45 { page_size: 264, .. }
+        ));
+
+        let swd = find("STM32F103C8", ChipFamily::SwdArm);
+        assert!(swd.writable && swd.is_supported());
+        assert_eq!(swd.size_bytes, 65536);
+        assert!(matches!(
+            swd.geometry,
+            ChipGeometry::SwdArm { page_size: 1024 }
+        ));
+        assert_eq!(
+            parse_imported("公开芯片资料\tSpiEeprom95\tST\tM95020\t256\t3.3\t-\t1\tspieeprom95\tpage=16,addr_bytes=1,a8=0\t公开来源: test https://example.com".as_bytes())
+                .unwrap()[0]
+                .geometry,
+            ChipGeometry::SpiEeprom95 {
+                page_size: 16,
+                address_bytes: 1,
+                a8_command: false
+            }
+        );
     }
 
     #[test]
