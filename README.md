@@ -4,8 +4,11 @@
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
 A Rust-native Windows programmer with a WinUI 3 desktop app and a CLI. It supports
-CH341A programmers (WinUSB, libusb-win32 and WCH driver backends), XTW-5 over
-WinUSB, and a built-in Mock programmer for testing without hardware.
+CH341A programmers (WinUSB, libusb-win32 and WCH driver backends), CH347T/F
+over the WCH driver, XTW-5 over WinUSB, XTW100/XTW100PRO and Minpro-I over
+libusb-win32, EZP2025 over its driverless HID interface, XTW-3 over its USB
+mass-storage mailbox protocol, and a built-in Mock programmer for testing
+without hardware.
 
 [中文说明](README.zh-CN.md)
 
@@ -19,7 +22,10 @@ WinUSB, and a built-in Mock programmer for testing without hardware.
   range, not only whole chips.
 - **Read and write buffers**: keep a read-only readback buffer and an editable
   write buffer side by side. The HEX view supports per-byte differences,
-  arbitrary selection, nibble editing, copy/paste and fill.
+  arbitrary selection, nibble editing, copy/paste and fill. Buffers survive
+  disconnect/reconnect, hotplug and backend changes; changing chips keeps the
+  same-capacity buffers, pads larger capacities with `0xFF`, and asks whether to
+  keep the leading part or clear both buffers when the new chip is smaller.
 - **Differential programming**: enabled by default in the app (CLI: on by
   default, use `--full` to disable). The core reuses a complete readback baseline
   where available, otherwise it reads erase units on demand, then performs
@@ -32,22 +38,131 @@ WinUSB, and a built-in Mock programmer for testing without hardware.
   log reminds the user to confirm blankness first (for example via an explicit
   blank check or erase).
 - **Chip families**: SPI NOR (including SFDP, 3/4-byte addressing and security
-  registers), 24xx I2C EEPROM, 93xx Microwire and SPI NAND (on-die ECC, bad-block
-  handling and spare-area editing). Other database entries are searchable but
-  read-only.
+  registers), 24xx I2C EEPROM, 93xx Microwire, 25xx/95xx SPI EEPROM, 45xx
+  DataFlash, SWD ARM targets (through the XTW-3 high-level memory engine) and
+  SPI NAND (on-die ECC, bad-block handling and spare-area editing). Other
+  database entries are searchable but read-only.
 - **CH341A transport**: transaction-level wire protocol, queued IN transfers and
   three driver backends. The SPI clock is fixed by CH341A hardware.
+- **CH347 transport**: direct WCH `CH341WDM` driver transport for CH347T/CH347F
+  with raw SPI block read/write, I2C streams, eight SPI clock steps from
+  60 MHz down to 468.75 kHz and host-side SPI speed auto-training.
 - **XTW-5 transport**: separate WinUSB protocol backend with SPI speed selection,
-  VCC override, channel selection, optional read/write boost, SPI training,
-  cross-channel copy and optional device-side verify/blank checks. These
-  extended functions depend on compatible XTW-5 device firmware; no XTW-5
-  firmware is distributed by this project.
+  VCC override, channel selection, per-channel `0x38` presence detection,
+  hardware-version reporting from `0x11`, optional read/write boost, host-side
+  SPI training, cross-channel copy and optional device-side verify/blank
+  checks. SPI speed training works with stock XTW-5 firmware; the optional
+  36 MHz read boost uses modified firmware (`.8R`+). No XTW-5 firmware is
+  distributed by this project.
+- **XTW100 / XTW100PRO transport**: libusb-win32 backend for the 2014 XTW100
+  programmer whose STM32F103 firmware runs the 25-series SPI and 24-series I2C
+  protocols itself. Eight SPI clock steps (36 MHz down to 281.25 kHz),
+  host-side SPI speed auto-training, chip detection, page-aligned read/write
+  and whole-chip SPI erase (24-series erase writes 0xFF over any range). The
+  vendor protocol has no voltage or channel control and no firmware update
+  command; no firmware is bundled.
+- **Minpro-I transport**: libusb-win32 backend for the Yaojie Minpro-I
+  (CH552G) programmer whose firmware runs the 25-series SPI and 24-series I2C
+  protocols. Minpro-I shares the `1FC8:300B` VID/PID and libusb-win32 driver
+  with XTW100; OmniProg-rs distinguishes them by their USB endpoint layout
+  (XTW100 `04/05/85`; Minpro-I `02/01/82` for the `WinUSBComm` big-endian
+  command variant or `01/02/81` for the `WinUSB1` little-endian variant)
+  instead of misidentifying Minpro-I as XTW100. Supports chip detection
+  (including the legacy SPI subtype), page-aligned read/write, whole-chip SPI
+  erase, whole-chip per-page and partial-range 24-series erase, the `00/0B`
+  4-byte address mode for chips larger than 16 MiB, and hardware/firmware/
+  serial info from `00/0C` (shown in the connection details and available via
+  CLI `info`). The protocol has no voltage selection; the vendor's GD32-only
+  `00/0D` firmware-upgrade command is intentionally not implemented (CH552G
+  uses hardware DFU with WCHISPTool), and no firmware is bundled.
+- **EZP2025 transport**: driverless HID vendor-defined programmer (VID
+  `C251` / PID `1C01`, manufacturer `YaoJie-USBProg`, product `WinUSBCom`,
+  bound to the in-box `HidUsb` driver). Firmware-side 25/24/93/95-series
+  protocols use 64-byte HID feature-report commands (configure, JEDEC ID,
+  setup, erase/status, family probe, end) and feature reports 2–7 for data
+  chunks up to 528 bytes. Supports SPI NOR, 24xx I2C EEPROM, 93xx Microwire,
+  25xx and 95xx SPI EEPROM mapped from OmniProg chip metadata. SPI flash
+  whole-chip erase uses the vendor `0x8000` command; partial SPI erase is
+  implemented as a read/erase/restore cycle because the firmware exposes no
+  sector erase. The app adds an `EZP2025 (HID)` interface entry with a
+  3.3 V profile and an EZP2025 1.8 V adapter profile that triggers the same
+  physical-adapter warning dialog as CH341A/CH347, includes EZP2025 in startup
+  auto-probe and HID hotplug notifications, and the CLI accepts
+  `--driver ezp2025`. The EZP2025 parameter band exposes the vendor eight-step
+  speed selector (12 MHz down to 95 kHz; its first `Auto train` entry and the
+  green `自动训练` button use the same host-side training as XTW-5/XTW100/CH347,
+  starting at 95 kHz and climbing the vendor indices until the first failing
+  rate), explicit read-ID, Extend settings and batch burn-on-insert controls.
+  Host functionality aligned with the vendor app
+  includes the raw chip-ID command `0x01`, raw fuse/lock byte read/write
+  (`0x03`/`0x04`/`0x06`, up to 43 bytes), 32-bit little-endian serial-number
+  patching with auto increment/decrement after a successful auto cycle,
+  load-file-at-address (BIN/HEX/IHEX/EEP/SREC/S19/S28/S37/MOT, with `.eep`
+  format sniffing and `.cap` 2048-byte header skip), byte / 16-bit
+  little-endian word / random non-0xFF buffer fill modes, Serial and Fuse/Lock
+  steps in the auto sequence, and batch burn-on-insert mode that polls chip
+  presence and runs the auto sequence with the selected chip once per inserted
+  chip until it is removed. The CLI adds `--ezp-speed`, `read-id`,
+  `write --serial-number/--serial-offset`, and `fuse read/write/lock-read/
+  lock-write`; CLI `spi-train` also works with EZP2025. The protocol has no
+  software voltage switch; 1.8 V targets
+  require the EZP2025 1.8 V adapter. No vendor database or firmware is
+  bundled.
+- **XTW-3 transport**: USB mass-storage mailbox protocol for the CH32V-based
+  XTW-3 programmer (it enumerates as a small removable volume, VID `1A86` / PID
+  `5722`, label `YGSDTR`). Chip detection, block read, page-aligned write and
+  erase run in the device firmware; the host speaks framed CRC-16 commands
+  through `Write.Temp` / `Read.Temp`. Supports SPI NOR and 24-series I2C with
+  chip-metadata voltage/configuration codes. Socket modes (Normal CH1, Dual
+  CH1&CH2), command `0x38` channel-presence checks, hardware/firmware/
+  serial details from command `0x11` and all vendor chip types are supported:
+  SPI NOR (type 1), 24xx I2C EEPROM (type 2), 25xx SPI EEPROM (type 3),
+  AT45 DataFlash (type 4), 93xx Microwire (type 5), 95xx SPI EEPROM (type 6)
+  and SWD ARM targets (type 7). Full-chip erase uses the hardware `0x32` phase
+  sequence for types 1/4/7 and a `0x35` all-`0xFF` stream for types 2/3/5/6;
+  page write/erase paths preserve bytes outside the selected range. Offline-
+  project onboard storage helpers (`0x44` configuration upload and
+  channel-1/type-1 `0x34`/`0x35` read/write/verify) are exposed via CLI
+  `xtw3-onboard-*` and `xtw3-config-upload`. Connection, info queries, reading,
+  no-chip detection and read-only onboard-storage access are validated on
+  hardware; write/erase/I2C/Microwire/EEPROM/DataFlash/SWD and onboard write
+  paths await testing with target chips. The vendor host has no SPI clock-switch
+  command (the XTW-3 uses fixed firmware timing); offline project manager UI,
+  OTP/serial-number fields and mass-production looping are not implemented.
+  Firmware-update commands (`0xF0`–`0xF3`) are encapsulated in a dedicated
+  module and are never used by normal programmer operations. The app's XTW-3
+  `固件更新` button follows the XTW-5 flow: it accepts only `.iap` packages,
+  validates the vendor container layout (header signature, directory and
+  `iap.bin` bounds) and extracts the padded `iap.bin` payload, rejecting
+  malformed files before any device I/O. Only confirming the dialog enters
+  BOOT mode (`0xF0`) and flashes the image (padded `0xF1` chunks, `0xF3` MD5
+  verification, `0xF2` reboot); cancelling sends nothing. Custom `.iap`
+  packages with the valid container layout are accepted. This update path was
+  implemented from static protocol analysis and has not been hardware-tested;
+  no XTW-3 firmware is bundled, so only use an `.iap` package matching the
+  XTW-3 hardware and keep a recovery path.
+- **Multi-programmer tabs and auto-assignment**: the top-left tab strip has
+  four fixed-width numbered tabs (1–4); each tab preserves its own live
+  session, interface/profile/device selection, XTW-5/XTW-3 parameters, selected
+  chip, read/write buffers, range, HEX/security view, write options and logs
+  when switching. The selected tab is green with a bold digit, other tabs with
+  a live physical programmer are light blue, and empty slots stay hollow grey.
+  The app runs one automatic multi-device probe on startup and finishes on tab
+  1. Auto-probe scans every supported interface, logs all discovered programmer
+  devices (for example CH347 and XTW-3 at the same time), connects a single
+  device to the current tab, or assigns multiple openable devices sequentially
+  to tabs 1–4 (tab 1 CH347, tab 2 XTW-3, ...) with each assignment listed in the
+  completion log, falling back to Mock only when no physical device can be
+  opened. Identical programmers on the same backend are tracked by stable
+  device ids (HID/WCH interface path, XTW-3 drive or USB bus/address), keep
+  their compatible 1.8 V adapter profile selection, and are closed per-tab
+  when only that specific device is unplugged.
 - **Chip database**: the bundled upstream GPL database plus a public overlay
-  generated from GPL-compatible open-source chip tables. The overlay has 4,148
-  records (including 2,438 SPI NOR records), covering SPI NOR, I2C/Microwire
-  EEPROM, SPI NAND and clearly-labelled unsupported families, with JEDEC-ID
-  grouping and searchable aliases. Every public overlay record carries a pinned
-  source URL in its metadata.
+  generated from GPL-compatible open-source chip tables. The overlay has 4,153
+  records (including 2,438 SPI NOR records), covering SPI NOR, I2C/Microwire/
+  25xx/95xx EEPROM, 45xx DataFlash, SWD ARM targets, SPI NAND and clearly-
+  labelled unsupported families, with JEDEC-ID grouping and searchable aliases.
+  Every public overlay record carries a pinned source URL in its metadata.
 - **Bilingual UI**: switch between Chinese and English at runtime from the title
   bar; existing logs, results and dialogs update immediately.
 - **CLI**: the same core engine, Mock workflows, CRC32, image conversion, and
@@ -64,10 +179,22 @@ The builds are not Authenticode-signed, so Windows SmartScreen may show a
 warning. Device drivers are not bundled:
 
 - **CH341A WinUSB**: bind interface 0 to WinUSB with [Zadig](https://zadig.akeo.ie/).
-- **CH341A libusb**: install the libusb-win32 driver (`libusb0.sys`); the app
-  loads `libusb0.dll` at runtime.
-- **CH341A WCH**: use the installed WCH CH341 driver.
+- **CH341A libusb** / **XTW100** / **Minpro-I**: install the libusb-win32 driver
+  (`libusb0.sys`); the app loads `libusb0.dll` at runtime. Both the XTW100 and
+  Minpro-I vendor packages ship a libusb-win32 installer; they share the same
+  VID/PID and driver, and the app distinguishes them by their actual USB
+  endpoint layout.
+- **CH341A WCH** / **CH347**: use the installed WCH CH341PAR/CH341WDM driver
+  (64-bit `CH341W64.SYS`). Old 32-bit-era CH341 drivers fail to start CH347
+  MI_02; install the current CH341PAR package if the SPI interface is missing.
 - **XTW-5**: uses WinUSB; install/bind it with Zadig if needed.
+- **EZP2025**: no driver installation is needed; Windows binds it to the
+  in-box `HidUsb` driver (shown as a vendor-defined HID device). For 1.8 V
+  chips select the EZP2025 1.8 V adapter profile and install the physical
+  1.8 V adapter.
+- **XTW-3**: no driver installation is needed; Windows exposes it as a
+  removable mass-storage volume. Close the vendor app that uses the same volume
+  before connecting.
 
 Before connecting a chip, verify the programmer's socket VCC and logic level with
 a multimeter. A 5 V programmer can damage 3.3 V or 1.8 V parts.
