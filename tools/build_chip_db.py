@@ -220,6 +220,53 @@ MW_MANUFACTURERS = [
 ]
 
 
+SWD_ARM_PUBLIC = [
+    ("ST", "STM32F030F4", 16384, 1024, "https://www.st.com/resource/en/datasheet/stm32f030f4.pdf"),
+    ("ST", "STM32F103C8", 65536, 1024, "https://www.st.com/resource/en/datasheet/stm32f103c8.pdf"),
+    ("ST", "STM32F103RB", 131072, 1024, "https://www.st.com/resource/en/datasheet/stm32f103rb.pdf"),
+    ("ST", "STM32F103RC", 262144, 2048, "https://www.st.com/resource/en/datasheet/stm32f103rc.pdf"),
+    ("ST", "STM32F103ZE", 524288, 2048, "https://www.st.com/resource/en/datasheet/stm32f103ze.pdf"),
+]
+
+
+def minipro_eeprom25_geometry(name: str, size: int) -> tuple[int, int, int, int]:
+    upper = name.upper()
+    if upper.startswith("AT25F"):
+        return (128 if size == 65536 else 256), 3, 0, 1
+    if size <= 256:
+        page, addr_bytes, a8, chip_erase = 16, 1, 0, 0
+    elif size == 512:
+        page, addr_bytes, a8, chip_erase = 16, 1, 1, 0
+    elif size <= 8192:
+        page, addr_bytes, a8, chip_erase = 32, 2, 0, 0
+    elif size <= 32768:
+        page, addr_bytes, a8, chip_erase = 64, 2, 0, 0
+    elif size == 65536:
+        page, addr_bytes, a8, chip_erase = 128, 2, 0, 1
+    else:
+        page, addr_bytes, a8, chip_erase = 256, 3, 0, 0
+    if upper.startswith(("25AA512", "25LC512")):
+        chip_erase = 1
+    return page, addr_bytes, a8, chip_erase
+
+
+def dataflash45_geometry(name: str, size: int) -> tuple[int, int] | None:
+    m = re.match(r"AT45DB(\d{3})", name.upper())
+    if not m:
+        return None
+    code = int(m.group(1))
+    page, main = (264, 256) if code <= 81 else (528, 512)
+    if size % page == 0 and size // page in (512, 1024, 2048, 4096, 8192, 16384):
+        pages = size // page
+    else:
+        if size % main != 0:
+            return None
+        pages = size // main
+    if pages <= 0:
+        return None
+    return pages * page, page
+
+
 def records_from_minipro(
     sources_dir: Path, manifest: dict
 ) -> tuple[list[Record], Counter]:
@@ -309,11 +356,121 @@ def records_from_minipro(
         )
         counts["mw"] += 1
 
+    # 25-series / 95-series SPI EEPROM (minipro protocol 0x03).
+    eeprom_seen: set[tuple[str, str]] = set()
+    for row in entries:
+        if row["protocol_id"] != 0x03:
+            continue
+        name = clean_minipro_name(row["raw_name"])
+        size = row["code_memory_size"] or 0
+        upper = name.upper()
+        if not name or size <= 0:
+            continue
+        is_95 = bool(re.match(r"^(?:M95|BR95)", upper))
+        is_25 = bool(re.match(r"^(?:25(?:AA|LC|C)|AT25|ST25)", upper))
+        if not is_95 and not is_25:
+            continue
+        # 25 EEPROM uses the dedicated protocol ID with no JEDEC chip_id.
+        if is_25 and (row["chip_id"] or 0) != 0:
+            continue
+        family = "SpiEeprom95" if is_95 else "SpiEeprom25"
+        key = (family, name.casefold())
+        if key in eeprom_seen:
+            continue
+        eeprom_seen.add(key)
+        if is_95:
+            if size <= 256:
+                page, addr_bytes, a8 = 16, 1, 0
+            elif size == 512:
+                page, addr_bytes, a8 = 16, 1, 1
+            elif size <= 8192:
+                page, addr_bytes, a8 = 32, 2, 0
+            elif size <= 32768:
+                page, addr_bytes, a8 = 64, 2, 0
+            elif size <= 65536:
+                page, addr_bytes, a8 = 128, 2, 0
+            else:
+                page, addr_bytes, a8 = 256, 3, 0
+            args = f"page={page},addr_bytes={addr_bytes},a8={a8}"
+            kind = "spieeprom95"
+        else:
+            page, addr_bytes, a8, chip_erase = minipro_eeprom25_geometry(name, size)
+            args = (
+                f"page={page},addr_bytes={addr_bytes},a8={a8},"
+                f"chip_erase={chip_erase}"
+            )
+            kind = "spieeprom25"
+        records.append(
+            Record(
+                family=family,
+                manufacturer=manufacturer_from_name(name, I2C_MANUFACTURERS),
+                name=name,
+                size=size,
+                voltage="3.3",
+                jedec="-",
+                writable=1,
+                kind=kind,
+                args=args,
+                origins=[origin],
+            )
+        )
+        counts[family.lower()] += 1
+
+    # DataFlash 45xx (minipro protocol 0x04).
+    df_seen: set[str] = set()
+    for row in entries:
+        if row["protocol_id"] != 0x04:
+            continue
+        name = clean_minipro_name(row["raw_name"])
+        size = row["code_memory_size"] or 0
+        if not name or size <= 0 or not name.upper().startswith("AT45"):
+            continue
+        if name.casefold() in df_seen:
+            continue
+        df_seen.add(name.casefold())
+        geometry = dataflash45_geometry(name, size)
+        if geometry is None:
+            counts["dataflash45-invalid"] += 1
+            continue
+        total, page = geometry
+        records.append(
+            Record(
+                family="DataFlash45",
+                manufacturer=manufacturer_from_name(name, MW_MANUFACTURERS),
+                name=name,
+                size=total,
+                voltage="3.3",
+                jedec="-",
+                writable=1,
+                kind="dataflash45",
+                args=f"page={page},full_erase=0",
+                origins=[origin],
+            )
+        )
+        counts["dataflash45"] += 1
+
+    # Public SWD ARM targets.  These rows describe the target flash geometry
+    # only; the target-specific SWD programming algorithm stays in firmware.
+    for manuf, name, size, page, url in SWD_ARM_PUBLIC:
+        records.append(
+            Record(
+                family="SwdArm",
+                manufacturer=manuf,
+                name=name,
+                size=size,
+                voltage="3.3",
+                jedec="-",
+                writable=1,
+                kind="swd",
+                args=f"page={page}",
+                origins=[f"公开来源: ST datasheet {url}"],
+            )
+        )
+        counts["swd"] += 1
+
     # Other minipro families are kept as clearly-labelled unsupported entries so
     # the database still covers parts the current protocol engine does not drive.
     unsupported_specs = (
-        (0x03, "SpiEeprom25", lambda name, size, row: (row["chip_id"] or 0) == 0 and re.match(r"^(?:25(?:AA|LC|C)|AT25|ST25)", name.upper()), "SPI EEPROM 25xx command set is not implemented in this version"),
-        (0x04, "DataFlash45", lambda name, size, row: name.upper().startswith("AT45"), "AT45 DataFlash command set is not implemented in this version"),
         (0x71, "Avr", lambda name, size, row: True, "AVR ISP/high-voltage programming is not implemented"),
         (0x73, "Avr", lambda name, size, row: True, "AVR ISP/high-voltage programming is not implemented"),
     )
@@ -327,9 +484,7 @@ def records_from_minipro(
             if not name or name.casefold() in seen or not predicate(name, size, row):
                 continue
             seen.add(name.casefold())
-            manufacturer = manufacturer_from_name(
-                name, I2C_MANUFACTURERS if family == "SpiEeprom25" else MW_MANUFACTURERS if family == "Avr" else []
-            )
+            manufacturer = manufacturer_from_name(name, MW_MANUFACTURERS if family == "Avr" else [])
             if family == "Avr":
                 manufacturer = "ATMEL" if re.match(r"^(?:AT|ATtiny|ATmega|AT90)", name.upper()) else "GENERIC"
             records.append(
@@ -338,7 +493,7 @@ def records_from_minipro(
                     manufacturer=manufacturer,
                     name=name,
                     size=size,
-                    voltage="3.3" if family != "Avr" else "5.0",
+                    voltage="5.0",
                     jedec="-",
                     writable=0,
                     kind="unsupported",
@@ -362,6 +517,7 @@ def flashrom_vendor(vendor: str) -> str:
         "Puya": "PUYA",
         "Boya": "BOYA",
         "Boya Microelectronics": "BOYA",
+        "Boya/BoHong Microelectronics": "BOYA",
         "Fudan Microelectronics": "FUDAN",
         "Fudan": "FUDAN",
         "Eon": "EON",
@@ -375,8 +531,11 @@ def flashrom_vendor(vendor: str) -> str:
         "Fidelix": "FIDELIX",
         "Giantec": "GIGANTEC",
         "ZettaDevice": "ZETTA",
+        "Zetta Device": "ZETTA",
         "XTX": "XTX",
+        "XTX Technology Limited": "XTX",
         "Zbit": "ZBIT",
+        "Zbit Semiconductor, Inc.": "ZBIT",
     }
     return mapping.get(vendor, re.sub(r"[^A-Z0-9]+", "", vendor.upper()) or "GENERIC")
 
@@ -1076,6 +1235,24 @@ def validate_fields(record: Record) -> list[str]:
         m = re.fullmatch(r"page=(\d+),oob=(\d+),ppb=(\d+),ecc=(\d+),on_die=([01])", record.args)
         if not m:
             errors.append(f"bad NAND geometry {record.args!r}")
+    elif record.kind == "spieeprom25":
+        m = re.fullmatch(r"page=(\d+),addr_bytes=([123]),a8=([01]),chip_erase=([01])", record.args)
+        if not m:
+            errors.append(f"bad SPI EEPROM 25xx geometry {record.args!r}")
+    elif record.kind == "spieeprom95":
+        m = re.fullmatch(r"page=(\d+),addr_bytes=([123]),a8=([01])", record.args)
+        if not m:
+            errors.append(f"bad SPI EEPROM 95xx geometry {record.args!r}")
+    elif record.kind == "dataflash45":
+        m = re.fullmatch(r"page=(\d+),full_erase=([01])", record.args)
+        if not m:
+            errors.append(f"bad DataFlash geometry {record.args!r}")
+        elif record.size % int(m.group(1)) != 0:
+            errors.append("DataFlash page does not divide size")
+    elif record.kind == "swd":
+        m = re.fullmatch(r"page=(\d+)", record.args)
+        if not m:
+            errors.append(f"bad SWD ARM geometry {record.args!r}")
     elif record.kind != "unsupported":
         errors.append(f"unknown geometry kind {record.kind!r}")
     for field_name in ("manufacturer", "name"):
