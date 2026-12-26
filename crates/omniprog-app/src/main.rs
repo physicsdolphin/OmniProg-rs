@@ -82,6 +82,9 @@ const BATCH_AUTO_START_DELAY: Duration = Duration::from_millis(200);
 const LOAD_FILE_EXTENSIONS: [&str; 12] = [
     "bin", "rom", "img", "hex", "ihex", "eep", "cap", "srec", "s19", "s28", "s37", "mot",
 ];
+/// Lets a new buffer render settle (and bind the current `ScrollView`)
+/// before applying a deferred HEX jump or scroll restore.
+const HEX_JUMP_DELAY: Duration = Duration::from_millis(20);
 const HEX_ROW_BYTES: usize = 16;
 const HEX_WINDOW_ROWS: usize = 512; // rows kept realized at once around the viewport
 const HEX_PREFETCH_ROWS: usize = 128;
@@ -691,6 +694,7 @@ enum Message {
     ToggleRangeMode,
     SetFullRange,
     JumpHexView,
+    ApplyDeferredHexJump,
     Read,
     BlankCheck,
     OpenPatternCheck,
@@ -1146,6 +1150,13 @@ struct OmniProgApp {
     hex_scroll_bridge: Rc<RefCell<HexScrollBridge>>,
     hex_scroll_timer: Option<ComponentTimer>,
     _hex_scroll_obs: ElementObservation,
+    /// Offset from a confirmed "open at offset" request, consumed when the
+    /// worker publishes the updated buffer.
+    pending_load_jump: Option<u64>,
+    /// Offset to jump to after the buffer update has rendered so the scroll
+    /// request targets the currently bound `ScrollView`.
+    pending_hex_jump: Option<u64>,
+    hex_jump_timer: Option<ComponentTimer>,
     hex_focus: ElementRef<Border>,
     hex_selection: Option<HexSelection>,
     hex_pending_nibble: Option<(usize, u8)>,
@@ -1994,6 +2005,27 @@ impl OmniProgApp {
         } else {
             1
         }
+    }
+
+    /// Stable key for the keyed `ScrollView` wrapper. Buffer revisions update
+    /// the virtual source in place without replacing the `ScrollView`; only a
+    /// view identity change (layout, tab, side, chip or channel) should reset
+    /// the native scroll position.
+    fn hex_scroll_view_key(&self, tab_tag: &str, total_rows: usize) -> String {
+        let layout = self.hex_layout_mode();
+        let side = match (layout, self.buffer_view) {
+            (0, BufferView::Read) => "r",
+            (0, BufferView::Write) => "w",
+            _ => "d",
+        };
+        let chip = self
+            .selected_chip
+            .as_ref()
+            .map_or_else(|| "-".to_string(), |chip| chip.id.to_string());
+        format!(
+            "hex-v2-l{layout}-{side}-{tab_tag}-c{}-chip{chip}-rows{total_rows}",
+            self.ui_channel
+        )
     }
 
     fn has_spare_view(&self) -> bool {
@@ -3341,6 +3373,7 @@ impl OmniProgApp {
     fn load_at_offset_dialog_closed(&mut self, result: ContentDialogResult) {
         if result != ContentDialogResult::Primary {
             self.load_at_offset_dialog = None;
+            self.pending_load_jump = None;
             self.push_log("已取消加载文件".into());
             return;
         }
@@ -3359,7 +3392,9 @@ impl OmniProgApp {
                     self.clear_hex_selection();
                     self.clamp_hex_window();
                 }
-                self.jump_hex_to_offset(offset);
+                self.pending_load_jump = Some(offset);
+                self.pending_hex_jump = None;
+                self.hex_jump_timer = None;
                 self.service.send(Command::LoadFileAtOffset {
                     path: state.path,
                     offset,
@@ -3592,6 +3627,9 @@ impl OmniProgApp {
             bridge.pending = false;
         }
         self.hex_scroll_timer = None;
+        self.pending_load_jump = None;
+        self.pending_hex_jump = None;
+        self.hex_jump_timer = None;
         self.hex_dragging = false;
         self.hex_drag = None;
         self.hex_drag_timer = None;
@@ -4417,6 +4455,9 @@ impl OmniProgApp {
                 }
             }
             Event::Error { title, message } => {
+                self.pending_load_jump = None;
+                self.pending_hex_jump = None;
+                self.hex_jump_timer = None;
                 if self.auto_probe_active {
                     // Per-device failure: Worker already logged it; keep the
                     // sequential assignment running and wait for Disconnected.
@@ -4686,6 +4727,9 @@ impl OmniProgApp {
                     self.clamp_hex_selection();
                 }
                 self.clamp_hex_window();
+                if let Some(offset) = self.pending_load_jump.take() {
+                    self.pending_hex_jump = Some(offset);
+                }
             }
             Event::SecurityRegister {
                 index,
@@ -5087,6 +5131,9 @@ impl Component for OmniProgApp {
             hex_scroll_bridge,
             hex_scroll_timer: None,
             _hex_scroll_obs: hex_scroll_obs,
+            pending_load_jump: None,
+            pending_hex_jump: None,
+            hex_jump_timer: None,
             hex_focus,
             hex_selection: None,
             hex_pending_nibble: None,
@@ -5213,6 +5260,12 @@ impl Component for OmniProgApp {
                     // update; focus it once that render has been applied.
                     self.chip_list_focus_timer =
                         Some(context.set_timeout(CHIP_LIST_FOCUS_DELAY, Message::FocusChipRow));
+                }
+                if self.pending_hex_jump.is_some() && self.hex_jump_timer.is_none() {
+                    // The updated buffer render binds the current ScrollView
+                    // before the deferred jump is dispatched.
+                    self.hex_jump_timer =
+                        Some(context.set_timeout(HEX_JUMP_DELAY, Message::ApplyDeferredHexJump));
                 }
             }
             Message::TabSelected(index) => {
@@ -5831,6 +5884,12 @@ impl Component for OmniProgApp {
                 }
             }
             Message::JumpHexView => self.jump_hex_view(),
+            Message::ApplyDeferredHexJump => {
+                self.hex_jump_timer = None;
+                if let Some(offset) = self.pending_hex_jump.take() {
+                    self.jump_hex_to_offset(offset);
+                }
+            }
             Message::Read => {
                 if self.busy || !self.connected || self.selected_chip.is_none() {
                     return;
@@ -10295,6 +10354,7 @@ impl OmniProgApp {
         context: &mut ViewContext<Self>,
         data: Arc<Vec<u8>>,
         data_rev: u64,
+        view_key: String,
         start_row: usize,
         total_rows: usize,
     ) -> Border {
@@ -10399,7 +10459,7 @@ impl OmniProgApp {
                     .margin(scroll_content_margin())
                     .children((repeater,)),
             );
-        let key = format!("hex-{data_rev:X}");
+        let key = format!("{view_key}-single");
         let body: View = Grid::new().keyed_children([keyed(key, scroll)]).into();
         self.hex_focus_wrapper(context, body)
     }
@@ -10410,9 +10470,13 @@ impl OmniProgApp {
         read_data: Arc<Vec<u8>>,
         write_data: Arc<Vec<u8>>,
         data_rev: u64,
-        start_row: usize,
-        total_rows: usize,
+        view_key: String,
     ) -> Border {
+        let total_rows = read_data
+            .len()
+            .max(write_data.len())
+            .div_ceil(HEX_ROW_BYTES);
+        let start_row = self.hex_window_start_row.min(total_rows.saturating_sub(1));
         let dark = self.dark;
         let show_ascii = self.dual_buffer_ascii();
         let sender = context.sender();
@@ -10654,7 +10718,7 @@ impl OmniProgApp {
                     .children((repeater,)),
             );
         let key = format!(
-            "hex-dual-{}-{data_rev:X}",
+            "{view_key}-dual-{}",
             if show_ascii { "wide" } else { "compact" }
         );
         let body: View = Grid::new().keyed_children([keyed(key, scroll)]).into();
@@ -10712,7 +10776,8 @@ impl OmniProgApp {
                     .wrapping_add(tab_data.elapsed_ms)
                     .wrapping_add(0xA500)
                     .wrapping_add((index as u64).wrapping_mul(0x101));
-                self.hex_body_view(context, data, data_rev, start_row, total_rows)
+                let view_key = self.hex_scroll_view_key(&format!("sec{index}"), total_rows);
+                self.hex_body_view(context, data, data_rev, view_key, start_row, total_rows)
                     .grid_row(2)
                     .into()
             };
@@ -10974,11 +11039,11 @@ impl OmniProgApp {
                     .revision
                     .wrapping_mul(31)
                     .wrapping_add(if spare_view { 0x9E37 } else { 0 });
-                self.hex_body_view_dual(
-                    context, read_data, write_data, data_rev, start_row, total_rows,
-                )
-                .grid_row(2)
-                .into()
+                let view_key =
+                    self.hex_scroll_view_key(if spare_view { "spare" } else { "main" }, total_rows);
+                self.hex_body_view_dual(context, read_data, write_data, data_rev, view_key)
+                    .grid_row(2)
+                    .into()
             };
             return hex_frame(header, info, body, dark, tabs);
         }
@@ -11030,7 +11095,9 @@ impl OmniProgApp {
                 .revision
                 .wrapping_mul(31)
                 .wrapping_add(if spare_view { 0x9E37 } else { 0 });
-            self.hex_body_view(context, data, data_rev, start_row, total_rows)
+            let view_key =
+                self.hex_scroll_view_key(if spare_view { "spare" } else { "main" }, total_rows);
+            self.hex_body_view(context, data, data_rev, view_key, start_row, total_rows)
                 .grid_row(2)
                 .into()
         };
