@@ -396,6 +396,18 @@ impl RetainedGraph {
                     .flyout
                     .on_click,
             ),
+            EventId::FlyoutClosed => {
+                // An attachment-owned callback, like the menu click above; the flyout's
+                // content object has no event contract of its own.
+                let current = attachments
+                    .and_then(|attachments| attachments.flyout.as_ref())?
+                    .on_closed
+                    .as_ref()?;
+                let EventCall::Unit(callback) = &call else {
+                    panic!("invalid payload for event {event:?}");
+                };
+                return (callback == current).then_some(call);
+            }
             _ => None,
         };
         if let Some(current) = current {

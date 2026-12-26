@@ -2945,6 +2945,13 @@ impl GeneratedHandle {
             (ObjectType::TextBox, PropertyId::FontSize) => {
                 (native::Control::FontSizeProperty, Conversion::Value)
             }
+            (ObjectType::TextBox, PropertyId::FontFamily) => {
+                (native::Control::FontFamilyProperty, Conversion::FontFamily)
+            }
+            (ObjectType::TextBox, PropertyId::VerticalContentAlignment) => (
+                native::Control::VerticalContentAlignmentProperty,
+                Conversion::Value,
+            ),
             (ObjectType::TextBox, PropertyId::CornerRadius) => {
                 (native::Control::CornerRadiusProperty, Conversion::Value)
             }

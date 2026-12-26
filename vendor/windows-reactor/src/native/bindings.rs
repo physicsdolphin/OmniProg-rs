@@ -2896,6 +2896,20 @@ impl Control {
                 .and_then(|| windows_core::imp::from_abi(result__))
         })
     }
+    // `FontFamilyProperty` is likewise a raw `usize` slot in the generated
+    // `IControlStatics_Vtbl`; call it through the same transmuted signature.
+    pub(crate) fn FontFamilyProperty() -> windows_core::Result<DependencyProperty> {
+        Self::IControlStatics(|this| unsafe {
+            let mut result__ = core::mem::zeroed();
+            let getter: unsafe extern "system" fn(
+                *mut core::ffi::c_void,
+                *mut *mut core::ffi::c_void,
+            ) -> windows_core::HRESULT =
+                core::mem::transmute(windows_core::Interface::vtable(this).FontFamilyProperty);
+            getter(windows_core::Interface::as_raw(this), &mut result__)
+                .and_then(|| windows_core::imp::from_abi(result__))
+        })
+    }
     pub(crate) fn HorizontalContentAlignmentProperty() -> windows_core::Result<DependencyProperty> {
         Self::IControlStatics(|this| unsafe {
             let mut result__ = core::mem::zeroed();
@@ -4748,6 +4762,27 @@ impl windows_core::RuntimeType for FlyoutPlacementMode {
     );
     const NAME: windows_core::imp::ConstBuffer = windows_core::imp::ConstBuffer::from_slice(
         b"Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode",
+    );
+}
+// [local modification] FlyoutBase.ShowMode values, verified against the runtime metadata.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FlyoutShowMode(pub i32);
+impl FlyoutShowMode {
+    pub const Auto: Self = Self(0);
+    pub const Standard: Self = Self(1);
+    pub const Transient: Self = Self(2);
+    pub const TransientWithDismissOnPointerMoveAway: Self = Self(3);
+}
+impl windows_core::imp::TypeKind for FlyoutShowMode {
+    type TypeKind = windows_core::imp::CopyType;
+}
+impl windows_core::RuntimeType for FlyoutShowMode {
+    const SIGNATURE: windows_core::imp::ConstBuffer = windows_core::imp::ConstBuffer::from_slice(
+        b"enum(Microsoft.UI.Xaml.Controls.Primitives.FlyoutShowMode;i4)",
+    );
+    const NAME: windows_core::imp::ConstBuffer = windows_core::imp::ConstBuffer::from_slice(
+        b"Microsoft.UI.Xaml.Controls.Primitives.FlyoutShowMode",
     );
 }
 #[repr(transparent)]
@@ -10071,6 +10106,27 @@ impl IFlyoutBase {
             .ok()
         }
     }
+    // [local modification] FlyoutBase.ShowMode: Transient opens without taking keyboard focus.
+    pub(crate) fn SetShowMode(&self, value: FlyoutShowMode) -> windows_core::Result<()> {
+        unsafe {
+            (windows_core::Interface::vtable(self).SetShowMode)(
+                windows_core::Interface::as_raw(self),
+                value,
+            )
+            .ok()
+        }
+    }
+    // [local modification] FlyoutBase.IsOpen read-back.
+    pub(crate) fn IsOpen(&self) -> windows_core::Result<bool> {
+        unsafe {
+            let mut result__ = core::mem::zeroed();
+            (windows_core::Interface::vtable(self).IsOpen)(
+                windows_core::Interface::as_raw(self),
+                &mut result__,
+            )
+            .map(|| result__)
+        }
+    }
     pub(crate) fn SetXamlRoot<P0>(&self, value: P0) -> windows_core::Result<()>
     where
         P0: windows_core::Param<XamlRoot>,
@@ -10149,7 +10205,10 @@ pub struct IFlyoutBase_Vtbl {
     AllowFocusWhenDisabled: usize,
     SetAllowFocusWhenDisabled: usize,
     ShowMode: usize,
-    SetShowMode: usize,
+    pub SetShowMode: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        FlyoutShowMode,
+    ) -> windows_core::HRESULT,
     InputDevicePrefersPrimaryCommands: usize,
     AreOpenCloseAnimationsEnabled: usize,
     SetAreOpenCloseAnimationsEnabled: usize,
@@ -10161,7 +10220,10 @@ pub struct IFlyoutBase_Vtbl {
     SetElementSoundMode: usize,
     OverlayInputPassThroughElement: usize,
     SetOverlayInputPassThroughElement: usize,
-    IsOpen: usize,
+    pub IsOpen: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *mut bool,
+    ) -> windows_core::HRESULT,
     XamlRoot: usize,
     pub SetXamlRoot: unsafe extern "system" fn(
         *mut core::ffi::c_void,

@@ -91,6 +91,13 @@ pub enum Mutation {
         target: ObjectId,
         content: Option<ObjectId>,
         placement: FlyoutPlacement,
+        constrain_to_root_bounds: bool,
+        transient: bool,
+        on_closed: Option<Callback<()>>,
+    },
+    SetFlyoutOpen {
+        target: ObjectId,
+        open: bool,
     },
     SetMenu {
         target: ObjectId,
@@ -389,6 +396,10 @@ struct RetainedTooltip {
 struct RetainedFlyout {
     object: ObjectId,
     placement: FlyoutPlacement,
+    constrain_to_root_bounds: bool,
+    transient: bool,
+    open: bool,
+    on_closed: Option<Callback<()>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -742,6 +742,15 @@ impl Tooltip {
 pub struct Flyout {
     content: Box<View>,
     placement: FlyoutPlacement,
+    /// `false` lets the flyout open outside the bounds of the window hosting its
+    /// target. A below placement then only moves up when the monitor's work area
+    /// has no room, instead of whenever the window bottom is too close.
+    constrain_to_root_bounds: bool,
+    /// Opens without moving keyboard focus into the flyout, so typing in the
+    /// control that shows it continues uninterrupted (WinUI's Transient mode).
+    transient: bool,
+    open: bool,
+    on_closed: Option<Callback<()>>,
 }
 
 impl Flyout {
@@ -753,11 +762,42 @@ impl Flyout {
         Self {
             content: Box::new(content.into()),
             placement: FlyoutPlacement::Top,
+            constrain_to_root_bounds: true,
+            transient: false,
+            open: false,
+            on_closed: None,
         }
     }
 
     pub fn placement(mut self, placement: FlyoutPlacement) -> Self {
         self.placement = placement;
+        self
+    }
+
+    /// `false` lets the flyout extend past the window that hosts its target.
+    pub fn constrain_to_root_bounds(mut self, value: bool) -> Self {
+        self.constrain_to_root_bounds = value;
+        self
+    }
+
+    /// `true` opens the flyout without moving keyboard focus into it.
+    pub fn transient(mut self, value: bool) -> Self {
+        self.transient = value;
+        self
+    }
+
+    /// Shows or hides the flyout programmatically. The target's own click and
+    /// light dismiss close it as usual; `on_closed` reports that so the declared
+    /// state can follow.
+    pub fn is_open(mut self, open: bool) -> Self {
+        self.open = open;
+        self
+    }
+
+    /// Runs whenever the flyout closes, whether by programmatic hide, the target's
+    /// own toggle, picking an item inside it, Esc, or light dismiss.
+    pub fn on_closed(mut self, callback: impl IntoUnitCallback) -> Self {
+        self.on_closed = Some(callback.into_unit_callback());
         self
     }
 }
@@ -817,11 +857,13 @@ impl MenuItem {
 pub struct Menu {
     pub(crate) items: Rc<Vec<MenuItem>>,
     pub(crate) on_click: Callback<Key>,
+    /// [local modification] Tighter item rows (22-DIP minimum height, no vertical padding).
+    pub(crate) compact: bool,
 }
 
 impl Menu {
     pub(crate) fn same_content(&self, other: &Self) -> bool {
-        self.items == other.items
+        self.items == other.items && self.compact == other.compact
     }
 
     pub fn new(
@@ -831,7 +873,15 @@ impl Menu {
         Self {
             items: Rc::new(items.into_iter().collect()),
             on_click: on_click.into_payload_callback(),
+            compact: false,
         }
+    }
+
+    /// Renders item rows with the same compact density as the chip candidate list
+    /// (22-DIP rows, 10-DIP horizontal padding, no vertical padding).
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
+        self
     }
 }
 
@@ -1786,6 +1836,10 @@ impl DeclaredTooltip {
 pub(crate) struct DeclaredFlyout {
     pub content: Box<DeclaredNode>,
     pub placement: FlyoutPlacement,
+    pub constrain_to_root_bounds: bool,
+    pub transient: bool,
+    pub open: bool,
+    pub on_closed: Option<Callback<()>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2348,6 +2402,10 @@ pub trait FlyoutExt: Into<View> + Sized {
         let flyout = DeclaredFlyout {
             content: Box::new(flyout.content.0),
             placement: flyout.placement,
+            constrain_to_root_bounds: flyout.constrain_to_root_bounds,
+            transient: flyout.transient,
+            open: flyout.open,
+            on_closed: flyout.on_closed,
         };
         visual
             .0

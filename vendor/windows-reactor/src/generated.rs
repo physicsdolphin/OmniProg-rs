@@ -317,6 +317,7 @@ pub enum EventId {
     DragLeave,
     DragOver,
     Drop,
+    FlyoutClosed,
     GotFocus,
     ImageFailed,
     ImageOpened,
@@ -1304,6 +1305,17 @@ pub fn property_contract(kind: ObjectType, id: PropertyId) -> Option<PropertyCon
         (ObjectType::TextBox, PropertyId::FontSize) => Some(PropertyContract {
             id,
             value: ValueType::F64,
+        }),
+        (ObjectType::TextBox, PropertyId::FontFamily) => Some(PropertyContract {
+            id,
+            value: ValueType::String,
+        }),
+        (ObjectType::TextBox, PropertyId::VerticalContentAlignment) => Some(PropertyContract {
+            id,
+            value: ValueType::Enum {
+                kind: "VerticalAlignment",
+                variants: &["Top", "Center", "Bottom", "Stretch"],
+            },
         }),
         (ObjectType::Button, PropertyId::Padding) => Some(PropertyContract {
             id,
@@ -2654,6 +2666,8 @@ pub(crate) fn property_order(kind: ObjectType, id: PropertyId) -> usize {
         (ObjectType::TextBox, PropertyId::CornerRadius) => 40,
         (ObjectType::TextBox, PropertyId::IsEnabled) => 41,
         (ObjectType::TextBox, PropertyId::FontSize) => 42,
+        (ObjectType::TextBox, PropertyId::FontFamily) => 43,
+        (ObjectType::TextBox, PropertyId::VerticalContentAlignment) => 44,
         (ObjectType::Button, PropertyId::Padding) => 30,
         (ObjectType::Button, PropertyId::Background) => 31,
         (ObjectType::Button, PropertyId::HorizontalContentAlignment) => 32,

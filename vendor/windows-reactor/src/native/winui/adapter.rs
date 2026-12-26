@@ -146,7 +146,20 @@ impl WinUiAdapter {
                     target,
                     content,
                     placement,
-                } => self.set_flyout(*target, *content, *placement)?,
+                    constrain_to_root_bounds,
+                    transient,
+                    on_closed,
+                } => self.set_flyout(
+                    *target,
+                    *content,
+                    *placement,
+                    *constrain_to_root_bounds,
+                    *transient,
+                    on_closed.clone(),
+                )?,
+                Mutation::SetFlyoutOpen { target, open } => {
+                    self.set_flyout_open(*target, *open)?;
+                }
                 Mutation::SetMenu {
                     target,
                     menu,

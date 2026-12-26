@@ -177,10 +177,19 @@ impl Planner<'_> {
     }
 
     fn detach_flyout(&mut self, target: ObjectId, flyout: &RetainedFlyout) {
+        if flyout.open {
+            self.mutations.push(Mutation::SetFlyoutOpen {
+                target,
+                open: false,
+            });
+        }
         self.mutations.push(Mutation::SetFlyout {
             target,
             content: None,
             placement: flyout.placement,
+            constrain_to_root_bounds: flyout.constrain_to_root_bounds,
+            transient: flyout.transient,
+            on_closed: None,
         });
     }
 
@@ -208,12 +217,26 @@ impl Planner<'_> {
         let flyout = RetainedFlyout {
             object,
             placement: desired.placement,
+            constrain_to_root_bounds: desired.constrain_to_root_bounds,
+            transient: desired.transient,
+            open: desired.open,
+            on_closed: desired.on_closed.clone(),
         };
         if replaced || previous.as_ref() != Some(&flyout) {
             self.mutations.push(Mutation::SetFlyout {
                 target,
                 content: Some(object),
                 placement: desired.placement,
+                constrain_to_root_bounds: desired.constrain_to_root_bounds,
+                transient: desired.transient,
+                on_closed: desired.on_closed.clone(),
+            });
+        }
+        let was_open = previous.is_some_and(|previous| previous.open);
+        if replaced && desired.open || was_open != desired.open {
+            self.mutations.push(Mutation::SetFlyoutOpen {
+                target,
+                open: desired.open,
             });
         }
         self.retained_attachments(target).flyout = Some(flyout);

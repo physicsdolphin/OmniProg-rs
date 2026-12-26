@@ -15,6 +15,53 @@ pub(super) struct NativeCommandBarFlyout {
     images: Vec<ImageUse>,
 }
 
+/// A declared flyout attached to a button: the native object, what it shows, and the
+/// subscription carrying `Closed` to the current `on_closed` callback.
+pub(super) struct NativeFlyout {
+    pub(super) value: native::Flyout,
+    content: ObjectId,
+    placement: FlyoutPlacement,
+    constrain_to_root_bounds: bool,
+    transient: bool,
+    closed: Rc<RefCell<NativeCallbackEvent<Callback<()>>>>,
+    _closed: windows_core::EventRevoker,
+}
+
+fn flyout_placement(placement: FlyoutPlacement) -> native::FlyoutPlacementMode {
+    match placement {
+        FlyoutPlacement::Top => native::FlyoutPlacementMode::Top,
+        FlyoutPlacement::Bottom => native::FlyoutPlacementMode::Bottom,
+        FlyoutPlacement::Left => native::FlyoutPlacementMode::Left,
+        FlyoutPlacement::Right => native::FlyoutPlacementMode::Right,
+        FlyoutPlacement::Full => native::FlyoutPlacementMode::Full,
+        FlyoutPlacement::TopEdgeAlignedLeft => native::FlyoutPlacementMode::TopEdgeAlignedLeft,
+        FlyoutPlacement::TopEdgeAlignedRight => native::FlyoutPlacementMode::TopEdgeAlignedRight,
+        FlyoutPlacement::BottomEdgeAlignedLeft => {
+            native::FlyoutPlacementMode::BottomEdgeAlignedLeft
+        }
+        FlyoutPlacement::BottomEdgeAlignedRight => {
+            native::FlyoutPlacementMode::BottomEdgeAlignedRight
+        }
+        FlyoutPlacement::LeftEdgeAlignedTop => native::FlyoutPlacementMode::LeftEdgeAlignedTop,
+        FlyoutPlacement::LeftEdgeAlignedBottom => {
+            native::FlyoutPlacementMode::LeftEdgeAlignedBottom
+        }
+        FlyoutPlacement::RightEdgeAlignedTop => native::FlyoutPlacementMode::RightEdgeAlignedTop,
+        FlyoutPlacement::RightEdgeAlignedBottom => {
+            native::FlyoutPlacementMode::RightEdgeAlignedBottom
+        }
+        FlyoutPlacement::Auto => native::FlyoutPlacementMode::Auto,
+    }
+}
+
+fn flyout_show_mode(transient: bool) -> native::FlyoutShowMode {
+    if transient {
+        native::FlyoutShowMode::Transient
+    } else {
+        native::FlyoutShowMode::Standard
+    }
+}
+
 impl WinUiAdapter {
     pub(super) fn set_tooltip(
         &mut self,
@@ -69,11 +116,15 @@ impl WinUiAdapter {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn set_flyout(
         &mut self,
         target: ObjectId,
         content: Option<ObjectId>,
         placement: FlyoutPlacement,
+        constrain_to_root_bounds: bool,
+        transient: bool,
+        on_closed: Option<Callback<()>>,
     ) -> Result<(), WinUiError> {
         if self.flyout_owners.contains_key(&target) {
             return Err(WinUiError::StillOwned(target));
@@ -99,13 +150,14 @@ impl WinUiAdapter {
             .get(&target)
             .ok_or(WinUiError::InvalidObject(target))?;
         if let Some(content) = content {
-            let flyout = if let Some((flyout, previous, _)) = self.flyouts.get(&target) {
-                if *previous != content {
-                    flyout.SetContent(None::<&native::UIElement>)?;
-                }
-                flyout.clone()
-            } else {
+            let closed_queue = Rc::clone(&self.event_queue);
+            if !self.flyouts.contains_key(&target) {
                 let flyout = native::Flyout::new()?;
+                // Both settings are read when the flyout opens, so apply them before the
+                // first ShowAt: a popup becomes windowed only while it has never opened.
+                let base: native::IFlyoutBase = flyout.cast()?;
+                base.SetShouldConstrainToRootBounds(constrain_to_root_bounds)?;
+                base.SetShowMode(flyout_show_mode(transient))?;
                 match handle {
                     Handle::Generated(GeneratedHandle::Button(control)) => {
                         control.value.SetFlyout(&flyout)?;
@@ -121,53 +173,56 @@ impl WinUiAdapter {
                     }
                     _ => return Err(WinUiError::InvalidObject(target)),
                 }
-                flyout
-            };
-            flyout.SetContent(content_element.as_ref().unwrap())?;
-            flyout
-                .cast::<native::IFlyoutBase>()?
-                .SetPlacement(match placement {
-                    FlyoutPlacement::Top => native::FlyoutPlacementMode::Top,
-                    FlyoutPlacement::Bottom => native::FlyoutPlacementMode::Bottom,
-                    FlyoutPlacement::Left => native::FlyoutPlacementMode::Left,
-                    FlyoutPlacement::Right => native::FlyoutPlacementMode::Right,
-                    FlyoutPlacement::Full => native::FlyoutPlacementMode::Full,
-                    FlyoutPlacement::TopEdgeAlignedLeft => {
-                        native::FlyoutPlacementMode::TopEdgeAlignedLeft
+                let closed = Rc::new(RefCell::new(NativeCallbackEvent::<Callback<()>>::default()));
+                let closed_for_event = Rc::clone(&closed);
+                let _closed = base.Closed(local::handler(move |_, _| {
+                    if let Some(handler) = closed_for_event.borrow().handler(()) {
+                        closed_queue.queue(
+                            None,
+                            Some(QueuedEvent {
+                                object: target,
+                                event: EventId::FlyoutClosed,
+                                handler,
+                            }),
+                        );
                     }
-                    FlyoutPlacement::TopEdgeAlignedRight => {
-                        native::FlyoutPlacementMode::TopEdgeAlignedRight
-                    }
-                    FlyoutPlacement::BottomEdgeAlignedLeft => {
-                        native::FlyoutPlacementMode::BottomEdgeAlignedLeft
-                    }
-                    FlyoutPlacement::BottomEdgeAlignedRight => {
-                        native::FlyoutPlacementMode::BottomEdgeAlignedRight
-                    }
-                    FlyoutPlacement::LeftEdgeAlignedTop => {
-                        native::FlyoutPlacementMode::LeftEdgeAlignedTop
-                    }
-                    FlyoutPlacement::LeftEdgeAlignedBottom => {
-                        native::FlyoutPlacementMode::LeftEdgeAlignedBottom
-                    }
-                    FlyoutPlacement::RightEdgeAlignedTop => {
-                        native::FlyoutPlacementMode::RightEdgeAlignedTop
-                    }
-                    FlyoutPlacement::RightEdgeAlignedBottom => {
-                        native::FlyoutPlacementMode::RightEdgeAlignedBottom
-                    }
-                    FlyoutPlacement::Auto => native::FlyoutPlacementMode::Auto,
-                })?;
-            if let Some((_, previous, _)) =
-                self.flyouts.insert(target, (flyout, content, placement))
-            {
-                self.flyout_owners.remove(&previous);
+                }))?;
+                self.flyouts.insert(
+                    target,
+                    NativeFlyout {
+                        value: flyout,
+                        content,
+                        placement,
+                        constrain_to_root_bounds,
+                        transient,
+                        closed,
+                        _closed,
+                    },
+                );
             }
+            let record = self
+                .flyouts
+                .get_mut(&target)
+                .ok_or(WinUiError::InvalidObject(target))?;
+            if record.content != content {
+                record.value.SetContent(None::<&native::UIElement>)?;
+                self.flyout_owners.remove(&record.content);
+            }
+            record.value.SetContent(content_element.as_ref().unwrap())?;
+            let base = record.value.cast::<native::IFlyoutBase>()?;
+            base.SetPlacement(flyout_placement(placement))?;
+            base.SetShouldConstrainToRootBounds(constrain_to_root_bounds)?;
+            base.SetShowMode(flyout_show_mode(transient))?;
+            record.closed.borrow_mut().set(on_closed);
+            record.content = content;
+            record.placement = placement;
+            record.constrain_to_root_bounds = constrain_to_root_bounds;
+            record.transient = transient;
             self.flyout_owners.insert(content, target);
         } else {
-            if let Some((flyout, previous, _)) = self.flyouts.remove(&target) {
-                flyout.SetContent(None::<&native::UIElement>)?;
-                self.flyout_owners.remove(&previous);
+            if let Some(record) = self.flyouts.remove(&target) {
+                record.value.SetContent(None::<&native::UIElement>)?;
+                self.flyout_owners.remove(&record.content);
             }
             match handle {
                 Handle::Generated(GeneratedHandle::Button(control)) => {
@@ -184,6 +239,31 @@ impl WinUiAdapter {
                 }
                 _ => return Err(WinUiError::InvalidObject(target)),
             }
+        }
+        Ok(())
+    }
+
+    /// Shows or hides a declared flyout on behalf of the application.
+    pub(super) fn set_flyout_open(
+        &mut self,
+        target: ObjectId,
+        open: bool,
+    ) -> Result<(), WinUiError> {
+        let record = self
+            .flyouts
+            .get(&target)
+            .ok_or(WinUiError::MissingObject(target))?;
+        let base = record.value.cast::<native::IFlyoutBase>()?;
+        if open {
+            // The target's own click may already have opened it.
+            if !base.IsOpen()? {
+                let element = self
+                    .ui_element(target)?
+                    .cast::<native::FrameworkElement>()?;
+                base.ShowAt(&element)?;
+            }
+        } else {
+            base.Hide()?;
         }
         Ok(())
     }
@@ -255,6 +335,7 @@ impl WinUiAdapter {
                 &self.event_queue,
                 target,
                 revision,
+                menu.compact,
             )?;
             None
         } else {
@@ -266,6 +347,7 @@ impl WinUiAdapter {
                 &self.event_queue,
                 target,
                 revision,
+                menu.compact,
             )?;
             let element = self.ui_element(target)?;
             if matches!(kind, ObjectType::Button | ObjectType::DropDownButton) {
@@ -400,6 +482,7 @@ impl WinUiAdapter {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_menu_items(
     items: &[MenuItem],
     output: &IVector<native::MenuFlyoutItemBase>,
@@ -407,6 +490,7 @@ fn build_menu_items(
     event_queue: &Rc<NativeEventQueue>,
     target: ObjectId,
     revision: u64,
+    compact: bool,
 ) -> Result<(), WinUiError> {
     for entry in items {
         let item: native::MenuFlyoutItemBase = match entry {
@@ -418,6 +502,22 @@ fn build_menu_items(
                 let item = native::MenuFlyoutItem::new()?;
                 item.SetText(label)?;
                 item.cast::<native::IControl>()?.SetIsEnabled(*enabled)?;
+                if compact {
+                    let element = item.cast::<native::IDependencyObject>()?;
+                    let height: IInspectable =
+                        windows_reference::IReference::from(22.0_f64).into();
+                    element.SetValue(&native::FrameworkElement::MinHeightProperty()?, &height)?;
+                    let padding: IInspectable = windows_reference::IReference::from(
+                        native::Thickness {
+                            left: 10.0,
+                            top: 0.0,
+                            right: 10.0,
+                            bottom: 0.0,
+                        },
+                    )
+                    .into();
+                    element.SetValue(&native::Control::PaddingProperty()?, &padding)?;
+                }
                 let clicked_key = key.clone();
                 let clicked_queue = Rc::clone(event_queue);
                 revokers.push(item.Click(local::handler(move |_, _| {
@@ -446,6 +546,7 @@ fn build_menu_items(
                     event_queue,
                     target,
                     revision,
+                    compact,
                 )?;
                 item.cast()?
             }

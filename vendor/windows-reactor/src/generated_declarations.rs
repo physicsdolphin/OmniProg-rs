@@ -2245,6 +2245,23 @@ impl TextBox {
             .property(PropertyId::FontSize, PropertyValue::F64(font_size));
         self
     }
+    pub fn font_family(mut self, font_family: impl AsRef<str>) -> Self {
+        self.0 = self.0.property(
+            PropertyId::FontFamily,
+            PropertyValue::String(Rc::from(font_family.as_ref())),
+        );
+        self
+    }
+    pub fn vertical_content_alignment(
+        mut self,
+        vertical_content_alignment: VerticalAlignment,
+    ) -> Self {
+        self.0 = self.0.property(
+            PropertyId::VerticalContentAlignment,
+            vertical_content_alignment.property_value(),
+        );
+        self
+    }
     enabled_methods!();
     reference_methods!(TextBox);
     visual_methods!();
