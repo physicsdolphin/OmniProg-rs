@@ -199,13 +199,14 @@ fn spi_nor_erase_preserve_outside_and_blank_check() {
 
     let target = ByteRange::new(0x234, 0x100);
     let mut expected = base.clone();
-    // Literal erase erases the affected hardware erase unit without a
-    // pre-read/restore pass, so bytes outside the target in that unit are
-    // erased as well.
-    expected.fill(ByteRange::new(0, 0x1000), 0xFF).unwrap();
+    // Default preserve_outside performs an RMW: the affected erase unit is
+    // erased and bytes outside the requested range are restored, so only the
+    // target bytes become 0xFF.
+    expected.fill(target, 0xFF).unwrap();
     let outcome = session.erase(&chip, target, OperationOptions::default(), &mut noop);
     assert!(outcome.result.is_ok(), "{:?}", outcome.result);
     assert!(outcome.report.backup.is_none());
+    assert!(outcome.report.bytes_written > 0);
     assert!(
         !outcome.report.verified,
         "erase must not read back by default"
@@ -213,6 +214,26 @@ fn spi_nor_erase_preserve_outside_and_blank_check() {
     let mut actual = DualBuffer::new(layout).unwrap();
     read_all(&mut session, &chip, &mut actual);
     assert_read_equal(&actual, &expected);
+
+    // Turning preserve_outside off restores the literal whole-erase-unit
+    // behavior.
+    let unaligned = ByteRange::new(0x3123, 0x20);
+    let mut whole = expected.clone();
+    whole.fill(ByteRange::new(0x3000, 0x1000), 0xFF).unwrap();
+    let outcome = session.erase(
+        &chip,
+        unaligned,
+        OperationOptions {
+            preserve_outside: false,
+            ..Default::default()
+        },
+        &mut noop,
+    );
+    assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+    assert_eq!(outcome.report.bytes_erased, 0x1000);
+    let mut actual = DualBuffer::new(layout).unwrap();
+    read_all(&mut session, &chip, &mut actual);
+    assert_read_equal(&actual, &whole);
 
     // Erasing an aligned 4 KiB unit should make it blank.
     let unit = ByteRange::new(0x2000, 4096);
@@ -232,6 +253,45 @@ fn spi_nor_erase_preserve_outside_and_blank_check() {
     let blank = session.blank_check(&chip, unit, &mut noop);
     assert!(blank.result.is_ok(), "{:?}", blank.result);
     assert!(blank.report.verified);
+}
+
+#[test]
+fn spi_nor_pattern_fill_preserves_outside_and_repeats_pattern() {
+    let chip = spi_nor_chip(64 * 1024, 4096, false);
+    let mut mock = MockProgrammer::for_chip(&chip).unwrap();
+    mock.fill_pattern();
+    let mut session = ProgrammerSession::new(Box::new(mock));
+    let layout = ImageLayout::for_chip(&chip).unwrap();
+    let mut before = DualBuffer::new(layout).unwrap();
+    read_all(&mut session, &chip, &mut before);
+    let base = snapshot_read(&before);
+
+    let target = ByteRange::new(0x234, 0x200);
+    let pattern = [0xAAu8, 0x55, 0x00, 0xFF];
+    let outcome = session.pattern_fill(
+        &chip,
+        target,
+        &pattern,
+        OperationOptions::default(),
+        &mut noop,
+    );
+    let report = outcome.into_result().expect("pattern fill");
+    assert!(report.verified);
+
+    let mut actual = DualBuffer::new(ImageLayout::for_chip(&chip).unwrap()).unwrap();
+    read_all(&mut session, &chip, &mut actual);
+    for index in 0..chip.size_bytes {
+        let expected = if index >= target.offset && index < target.offset + target.len {
+            pattern[((index - target.offset) as usize) % pattern.len()]
+        } else {
+            base.get(index, 1).unwrap()[0]
+        };
+        assert_eq!(
+            actual.read_buffer().get(index, 1).unwrap()[0],
+            expected,
+            "byte at 0x{index:X}"
+        );
+    }
 }
 
 #[test]
@@ -2305,6 +2365,10 @@ impl Programmer for HighLevelMock {
         true
     }
 
+    fn supports_partial_erase(&self, chip: &ChipSpec) -> bool {
+        self.partial_erase && matches!(chip.geometry, omniprog_core::ChipGeometry::SpiNor { .. })
+    }
+
     fn supports_spi_channel_selection(&self) -> bool {
         self.channel_enabled
     }
@@ -2643,6 +2707,35 @@ fn high_level_differential_write_does_baseline_rmw_erases_and_restores() {
             .enumerate()
             .all(|(index, byte)| index as u64 == 0x1005 || *byte == 0x11)
     );
+}
+
+#[test]
+fn high_level_erase_preserve_outside_restores_other_bytes() {
+    let chip = spi_nor_chip(64 * 1024, 4096, false);
+    let layout = ImageLayout::for_chip(&chip).unwrap();
+    let mut mock =
+        HighLevelMock::new(&chip, ChipFamily::SpiNor, vec![0xEF, 0x40, 0x15]).with_partial_erase();
+    mock.memory = vec![0x11; chip.size_bytes as usize];
+    let mut session = ProgrammerSession::new(Box::new(mock));
+    let target = ByteRange::new(0x234, 0x100);
+    let outcome = session.erase(&chip, target, OperationOptions::default(), &mut noop);
+    let report = outcome.into_result().expect("high-level RMW erase");
+    assert!(report.bytes_read >= 0x1000);
+    assert!(report.bytes_written > 0);
+    let mut actual = DualBuffer::new(layout).unwrap();
+    read_all(&mut session, &chip, &mut actual);
+    for index in 0..chip.size_bytes {
+        let expected = if index >= target.offset && index < target.offset + target.len {
+            0xFF
+        } else {
+            0x11
+        };
+        assert_eq!(
+            actual.read_buffer().get(index, 1).unwrap()[0],
+            expected,
+            "byte at 0x{index:X}"
+        );
+    }
 }
 
 #[test]
@@ -3245,4 +3338,341 @@ fn fast_verify_uses_mcu_crc_without_usb_fallback() {
     );
     assert!(matches!(outcome.result, Err(Error::Unsupported(_))));
     assert_eq!(outcome.report.bytes_written, 0);
+}
+
+#[test]
+fn raw_skip_blank_erase_erases_only_nonblank_units() {
+    let chip = spi_nor_chip(64 * 1024, 4096, false);
+    let mut mock = MockProgrammer::for_chip(&chip).unwrap();
+    let mut memory = vec![0xFFu8; chip.size_bytes as usize];
+    memory[0x4000..0x4004].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+    memory[0x8000..0x8004].copy_from_slice(&[0x55, 0x66, 0x77, 0x88]);
+    mock.as_spi_nor_mut().unwrap().memory = memory;
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut session = ProgrammerSession::new(Box::new(RecordingProgrammer {
+        inner: mock,
+        spi_log: Arc::clone(&log),
+    }));
+    let outcome = session.erase(
+        &chip,
+        ByteRange::full(chip.size_bytes),
+        OperationOptions {
+            verify: false,
+            preserve_outside: true,
+            skip_blank: true,
+            ..Default::default()
+        },
+        &mut noop,
+    );
+    let report = outcome.into_result().unwrap();
+    assert_eq!(report.bytes_read, chip.size_bytes);
+    assert_eq!(report.bytes_erased, 8192);
+    assert_eq!(report.bytes_written, 0);
+    assert_eq!(report.skipped_blank_erase_units, 14);
+    assert_eq!(report.skipped_blank_erase_bytes, 14 * 4096);
+    assert_eq!(
+        raw_erase_commands(&log.lock().unwrap()),
+        vec![(0x20, Some(0x4000)), (0x20, Some(0x8000))]
+    );
+    assert!(report.notes.iter().any(|note| {
+        note.starts_with("跳空擦除：")
+            && note.contains("跳过 14 个空白擦除单元")
+            && note.contains("擦除 2 个非空擦除单元")
+    }));
+    assert!(
+        session
+            .blank_check(&chip, ByteRange::full(chip.size_bytes), &mut noop)
+            .result
+            .is_ok()
+    );
+}
+
+#[test]
+fn skip_blank_erase_on_blank_chip_is_a_noop_after_reading() {
+    let chip = spi_nor_chip(16 * 1024, 4096, false);
+    let mut mock = MockProgrammer::for_chip(&chip).unwrap();
+    mock.as_spi_nor_mut().unwrap().memory = vec![0xFF; chip.size_bytes as usize];
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut session = ProgrammerSession::new(Box::new(RecordingProgrammer {
+        inner: mock,
+        spi_log: Arc::clone(&log),
+    }));
+    let outcome = session.erase(
+        &chip,
+        ByteRange::full(chip.size_bytes),
+        OperationOptions {
+            verify: false,
+            preserve_outside: true,
+            skip_blank: true,
+            ..Default::default()
+        },
+        &mut noop,
+    );
+    let report = outcome.into_result().unwrap();
+    assert_eq!(report.bytes_read, chip.size_bytes);
+    assert_eq!(report.bytes_erased, 0);
+    assert_eq!(report.bytes_written, 0);
+    assert_eq!(report.skipped_blank_erase_units, 4);
+    assert_eq!(report.skipped_blank_erase_bytes, chip.size_bytes);
+    assert!(raw_erase_commands(&log.lock().unwrap()).is_empty());
+    assert!(report.notes.iter().any(|note| {
+        note.starts_with("跳空擦除：")
+            && note.contains("目标范围已经全为 0xFF")
+            && note.contains("跳过 4 个空白擦除单元")
+    }));
+}
+
+#[test]
+fn raw_skip_blank_erase_partial_range_preserves_outside_bytes() {
+    let chip = spi_nor_chip(16 * 1024, 4096, false);
+    let target = ByteRange::new(0x100, 0x1000); // 0x100..0x1100 spans units 0 and 1
+    // Unit 0 contains data at 0x0 and is blank in the target slice; unit 1
+    // has one non-blank byte inside the target and data outside it.
+    // preserve_outside must keep unit 0 intact and restore unit 1 outside bytes.
+    let mut memory = vec![0xFFu8; chip.size_bytes as usize];
+    memory[0] = 0xAA;
+    memory[0x1050] = 0x00;
+    memory[0x1500] = 0x55;
+    let mut mock = MockProgrammer::for_chip(&chip).unwrap();
+    mock.as_spi_nor_mut().unwrap().memory = memory;
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut session = ProgrammerSession::new(Box::new(RecordingProgrammer {
+        inner: mock,
+        spi_log: Arc::clone(&log),
+    }));
+    let outcome = session.erase(
+        &chip,
+        target,
+        OperationOptions {
+            verify: false,
+            preserve_outside: true,
+            skip_blank: true,
+            ..Default::default()
+        },
+        &mut noop,
+    );
+    let report = outcome.into_result().unwrap();
+    assert_eq!(report.bytes_erased, 4096);
+    assert_eq!(report.bytes_written, 256);
+    assert_eq!(report.skipped_blank_erase_units, 1);
+    assert_eq!(report.skipped_blank_erase_bytes, 4096);
+    assert_eq!(
+        raw_erase_commands(&log.lock().unwrap()),
+        vec![(0x20, Some(0x1000))]
+    );
+    let mut buffers = DualBuffer::new(ImageLayout::for_chip(&chip).unwrap()).unwrap();
+    read_all(&mut session, &chip, &mut buffers);
+    let actual = buffers.read_buffer().main();
+    assert_eq!(actual[0], 0xAA, "outside data in skipped unit survives");
+    assert_eq!(
+        actual[0x1500], 0x55,
+        "outside data in erased unit is restored"
+    );
+    assert_eq!(actual[0x1050], 0xFF);
+    assert!(actual[0x100..0x1100].iter().all(|byte| *byte == 0xFF));
+}
+
+#[test]
+fn skip_blank_erase_is_rejected_for_non_spi_nor() {
+    let chip = i2c_chip(4096, 16);
+    let mock = MockProgrammer::for_chip(&chip).unwrap();
+    let mut session = ProgrammerSession::new(Box::new(mock));
+    let outcome = session.erase(
+        &chip,
+        ByteRange::new(0, 64),
+        OperationOptions {
+            verify: false,
+            skip_blank: true,
+            ..Default::default()
+        },
+        &mut noop,
+    );
+    assert!(matches!(outcome.result, Err(Error::Unsupported(_))));
+    assert_eq!(outcome.report.bytes_read, 0);
+    assert_eq!(outcome.report.bytes_erased, 0);
+}
+
+#[test]
+fn high_level_skip_blank_erase_skips_blank_units_and_reads_first() {
+    let chip = spi_nor_chip(64 * 1024, 4096, false);
+    let mut mock =
+        HighLevelMock::new(&chip, ChipFamily::SpiNor, vec![0xEF, 0x40, 0x15]).with_partial_erase();
+    mock.memory = vec![0xFF; chip.size_bytes as usize];
+    mock.memory[0x5000..0x5004].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+    let reads = Arc::clone(&mock.read_calls);
+    let mut session = ProgrammerSession::new(Box::new(mock));
+    let outcome = session.erase(
+        &chip,
+        ByteRange::full(chip.size_bytes),
+        OperationOptions {
+            verify: false,
+            preserve_outside: true,
+            skip_blank: true,
+            ..Default::default()
+        },
+        &mut noop,
+    );
+    let report = outcome.into_result().unwrap();
+    assert!(
+        reads.load(Ordering::SeqCst) >= 1,
+        "must read before erasing"
+    );
+    assert_eq!(report.bytes_read, chip.size_bytes);
+    assert_eq!(report.bytes_erased, 4096);
+    assert_eq!(report.bytes_written, 0);
+    assert_eq!(report.skipped_blank_erase_units, 15);
+    assert_eq!(report.skipped_blank_erase_bytes, 15 * 4096);
+    assert!(report.notes.iter().any(|note| {
+        note.starts_with("跳空擦除：")
+            && note.contains("跳过 15 个空白擦除单元")
+            && note.contains("擦除 1 个非空擦除单元")
+    }));
+    let mut buffers = DualBuffer::new(ImageLayout::for_chip(&chip).unwrap()).unwrap();
+    read_all(&mut session, &chip, &mut buffers);
+    assert!(
+        buffers
+            .read_buffer()
+            .main()
+            .iter()
+            .all(|byte| *byte == 0xFF)
+    );
+}
+
+#[test]
+fn high_level_skip_blank_erase_partial_range_preserves_outside_bytes() {
+    let chip = spi_nor_chip(16 * 1024, 4096, false);
+    let mut mock =
+        HighLevelMock::new(&chip, ChipFamily::SpiNor, vec![0xEF, 0x40, 0x15]).with_partial_erase();
+    mock.memory = vec![0xFF; chip.size_bytes as usize];
+    mock.memory[0] = 0xAA;
+    mock.memory[0x1050] = 0x00;
+    mock.memory[0x1500] = 0x55;
+    let reads = Arc::clone(&mock.read_calls);
+    let mut session = ProgrammerSession::new(Box::new(mock));
+    let outcome = session.erase(
+        &chip,
+        ByteRange::new(0x100, 0x1000),
+        OperationOptions {
+            verify: false,
+            preserve_outside: true,
+            skip_blank: true,
+            ..Default::default()
+        },
+        &mut noop,
+    );
+    let report = outcome.into_result().unwrap();
+    assert!(reads.load(Ordering::SeqCst) >= 1);
+    assert_eq!(report.bytes_erased, 4096);
+    assert_eq!(report.bytes_written, 256);
+    assert_eq!(report.skipped_blank_erase_units, 1);
+    assert_eq!(report.skipped_blank_erase_bytes, 4096);
+    let mut buffers = DualBuffer::new(ImageLayout::for_chip(&chip).unwrap()).unwrap();
+    read_all(&mut session, &chip, &mut buffers);
+    let actual = buffers.read_buffer().main();
+    assert_eq!(actual[0], 0xAA);
+    assert_eq!(actual[0x1500], 0x55);
+    assert_eq!(actual[0x1050], 0xFF);
+    assert!(actual[0x100..0x1100].iter().all(|byte| *byte == 0xFF));
+}
+
+#[test]
+fn high_level_skip_blank_erase_without_partial_erase_falls_back_safely() {
+    let chip = spi_nor_chip(64 * 1024, 4096, false);
+    let mut mock = HighLevelMock::new(&chip, ChipFamily::SpiNor, vec![0xEF, 0x40, 0x15]);
+    mock.memory = vec![0xFF; chip.size_bytes as usize];
+    mock.memory[0x1000] = 0x00;
+    let mut session = ProgrammerSession::new(Box::new(mock));
+    let outcome = session.erase(
+        &chip,
+        ByteRange::full(chip.size_bytes),
+        OperationOptions {
+            verify: false,
+            preserve_outside: true,
+            skip_blank: true,
+            ..Default::default()
+        },
+        &mut noop,
+    );
+    let report = outcome.into_result().unwrap();
+    assert_eq!(report.bytes_read, chip.size_bytes);
+    assert_eq!(report.bytes_erased, chip.size_bytes);
+    assert_eq!(report.skipped_blank_erase_units, 0);
+    assert!(report.notes.iter().any(|note| {
+        note.starts_with("跳空擦除：")
+            && note.contains("检测到 1 个非空擦除单元")
+            && note.contains("不支持按擦除单元局部擦除")
+    }));
+}
+
+struct WritePhaseRecorder {
+    inner: MockProgrammer,
+    phases: Arc<Mutex<Vec<bool>>>,
+}
+
+impl Programmer for WritePhaseRecorder {
+    fn info(&self) -> &ProgrammerInfo {
+        self.inner.info()
+    }
+
+    fn spi_transfer(&mut self, write: &[u8], read_len: usize) -> omniprog_core::Result<Vec<u8>> {
+        self.inner.spi_transfer(write, read_len)
+    }
+
+    fn now(&mut self) -> std::time::Duration {
+        self.inner.now()
+    }
+
+    fn delay(&mut self, duration: std::time::Duration) {
+        self.inner.delay(duration);
+    }
+
+    fn stats(&self) -> BusStats {
+        self.inner.stats()
+    }
+
+    fn reset_stats(&mut self) {
+        self.inner.reset_stats();
+    }
+
+    fn set_write_phase(&mut self, active: bool) -> omniprog_core::Result<()> {
+        self.phases.lock().unwrap().push(active);
+        Ok(())
+    }
+}
+
+#[test]
+fn spi_nor_program_and_erase_toggle_write_phase() {
+    let chip = spi_nor_chip(64 * 1024, 4096, false);
+    let phases = Arc::new(Mutex::new(Vec::new()));
+    let mock = MockProgrammer::for_chip(&chip).unwrap();
+    let recorder = WritePhaseRecorder {
+        inner: mock,
+        phases: Arc::clone(&phases),
+    };
+    let mut session = ProgrammerSession::new(Box::new(recorder));
+    let layout = ImageLayout::for_chip(&chip).unwrap();
+    let mut buffers = DualBuffer::new(layout).unwrap();
+
+    let target = ByteRange::new(0x1000, 0x1000);
+    buffers
+        .write_buffer_mut()
+        .write_range(target.offset, &vec![0x00u8; target.len as usize])
+        .unwrap();
+    let outcome = session.write(
+        &chip,
+        target,
+        &buffers,
+        OperationOptions {
+            verify: false,
+            ..Default::default()
+        },
+        &mut noop,
+    );
+    assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+    assert_eq!(*phases.lock().unwrap(), vec![true, false]);
+
+    phases.lock().unwrap().clear();
+    let outcome = session.erase(&chip, target, OperationOptions::default(), &mut noop);
+    assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+    assert_eq!(*phases.lock().unwrap(), vec![true, false]);
 }

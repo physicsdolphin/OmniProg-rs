@@ -211,6 +211,16 @@ pub trait Programmer {
         false
     }
 
+    /// True when `erase_memory` can erase a sub-range at hardware erase-unit
+    /// granularity (for example XTW-5 sector erase). Core then performs the
+    /// preserve-outside read/erase/restore pass itself. Transports that only
+    /// expose whole-chip erase implement partial erase internally (typically
+    /// by writing 0xFF with page RMW or whole-chip read/erase/restore) and
+    /// leave this false.
+    fn supports_partial_erase(&self, _chip: &ChipSpec) -> bool {
+        false
+    }
+
     /// True when the programmer exposes raw SPI transfers large enough for
     /// SPI NAND page reads/programs (page + spare), not just small SPI
     /// transactions. XTW-5 provides this from `.8N` firmware (command 0x41 +

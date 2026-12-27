@@ -95,13 +95,19 @@ pub struct OperationOptions {
     pub preserve_outside: bool,
     /// Full write or differential write against the read buffer.
     pub write_mode: WriteMode,
-    /// Skip blank (all-0xFF) pages/areas judged from the write buffer.
+    /// Skip blank (all-0xFF) pages/areas.
     ///
-    /// Non-blank pages are programmed directly without erase, read-modify-write
-    /// or an automatic blank check; skipped blank areas are assumed to already
-    /// be erased on the chip. This direct path takes precedence when combined
-    /// with `WriteMode::Differential` (a log note reminds the user that no
-    /// blank check ran); the user decides whether to confirm blankness first.
+    /// For write: non-blank pages are programmed directly without erase,
+    /// read-modify-write or an automatic blank check; skipped blank areas are
+    /// assumed to already be erased on the chip. This direct path takes
+    /// precedence when combined with `WriteMode::Differential` (a log note
+    /// reminds the user that no blank check ran); the user decides whether to
+    /// confirm blankness first.
+    ///
+    /// For erase (SPI NOR): read the affected erase units first and erase only
+    /// units containing non-0xFF target data. Blank units are skipped; partial
+    /// ranges still restore bytes outside the target when `preserve_outside`
+    /// is set.
     pub skip_blank: bool,
 }
 
@@ -239,6 +245,10 @@ pub struct OperationReport {
     pub skipped_blank_pages: u64,
     /// Page bytes skipped by a direct skip-blank write.
     pub skipped_blank_bytes: u64,
+    /// Already-blank erase units skipped by skip-blank erase.
+    pub skipped_blank_erase_units: u64,
+    /// Bytes in already-blank erase units skipped by skip-blank erase.
+    pub skipped_blank_erase_bytes: u64,
     pub backup: Option<Backup>,
     pub bad_blocks: Vec<u64>,
     pub ecc_corrected_pages: u64,
@@ -267,6 +277,8 @@ impl OperationReport {
             skipped_units: 0,
             skipped_blank_pages: 0,
             skipped_blank_bytes: 0,
+            skipped_blank_erase_units: 0,
+            skipped_blank_erase_bytes: 0,
             backup: None,
             bad_blocks: Vec::new(),
             ecc_corrected_pages: 0,
@@ -345,6 +357,16 @@ fn ensure_skip_blank_supported(chip: &ChipSpec, options: &OperationOptions) -> R
     if options.skip_blank && !matches!(chip.geometry, ChipGeometry::SpiNor { .. }) {
         return Err(Error::Unsupported(format!(
             "{}: 跳空写入目前仅支持 SPI NOR 芯片",
+            chip.name
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_skip_blank_erase_supported(chip: &ChipSpec, options: &OperationOptions) -> Result<()> {
+    if options.skip_blank && !matches!(chip.geometry, ChipGeometry::SpiNor { .. }) {
+        return Err(Error::Unsupported(format!(
+            "{}: 跳空擦除目前仅支持 SPI NOR 芯片",
             chip.name
         )));
     }
@@ -1272,6 +1294,7 @@ impl ProgrammerSession {
             progress,
             |prog, cancel, report, modified, p| {
                 range.validate(chip.size_bytes, "erase")?;
+                ensure_skip_blank_erase_supported(chip, &options)?;
                 let mut sink = ModifySink {
                     cancel,
                     report,
@@ -1291,6 +1314,62 @@ impl ProgrammerSession {
                 )
             },
         )
+    }
+
+    /// Fill a chip range with a repeating custom pattern using differential
+    /// RMW: only affected erase units are erased when a 0->1 bit transition is
+    /// required, bytes outside the target are restored, and only changed pages
+    /// are programmed. The workbench write/read buffers are not modified.
+    pub fn pattern_fill(
+        &mut self,
+        chip: &ChipSpec,
+        range: ByteRange,
+        pattern: &[u8],
+        options: OperationOptions,
+        progress: &mut dyn FnMut(Progress),
+    ) -> OperationOutcome {
+        let prepared = (|| -> Result<(DualBuffer, OperationOptions)> {
+            range.validate(chip.size_bytes, "pattern fill")?;
+            if pattern.is_empty() {
+                return Err(Error::InvalidArgument(
+                    "pattern fill requires at least one pattern byte".into(),
+                ));
+            }
+            let layout = crate::image::ImageLayout::for_chip(chip)?;
+            let mut buffers = DualBuffer::new(layout)?;
+            let len = usize::try_from(range.len)
+                .map_err(|_| Error::InvalidArgument("pattern fill range too large".into()))?;
+            let mut data = vec![0u8; len];
+            for (index, byte) in data.iter_mut().enumerate() {
+                *byte = pattern[index % pattern.len()];
+            }
+            buffers
+                .write_buffer_mut()
+                .write_range(range.offset, &data)?;
+            let mut fill_options = options;
+            fill_options.write_mode = WriteMode::Differential;
+            fill_options.skip_blank = false;
+            Ok((buffers, fill_options))
+        })();
+        match prepared {
+            Ok((mut buffers, options)) => {
+                let mut outcome =
+                    self.write_differential_realtime(chip, range, &mut buffers, options, progress);
+                if outcome.result.is_ok() {
+                    outcome.report.notes.push(format!(
+                        "自定义 Pattern 填充：范围 0x{:X}..0x{:X}，{} 字节循环图案",
+                        range.offset,
+                        range.end().unwrap_or(range.offset),
+                        pattern.len()
+                    ));
+                }
+                outcome
+            }
+            Err(err) => OperationOutcome {
+                report: OperationReport::new(OperationKind::Write, range),
+                result: Err(err),
+            },
+        }
     }
 
     pub fn verify(
@@ -2629,6 +2708,124 @@ fn merge_and_clip(mut intervals: Vec<(u64, u64)>, range: ByteRange) -> Vec<ByteR
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct BlankEraseStats {
+    blank_units: u64,
+    blank_bytes: u64,
+    nonblank_units: u64,
+    nonblank_bytes: u64,
+}
+
+/// Read all affected NOR erase units in one contiguous pass and split the
+/// result back into per-unit buffers. This uses the normal read path (raw SPI
+/// or the high-level engine) so skip-blank erase really performs a fresh
+/// chip read before deciding which units to erase.
+fn read_nor_erase_units(
+    prog: &mut dyn Programmer,
+    chip: &ChipSpec,
+    affected: &[crate::model::EraseUnit],
+    cancel: &CancelToken,
+    progress: &mut dyn FnMut(Progress),
+    report: &mut OperationReport,
+) -> Result<Vec<(crate::model::EraseUnit, Vec<u8>)>> {
+    if affected.is_empty() {
+        return Ok(Vec::new());
+    }
+    let span_start = affected[0].offset;
+    let mut expected = span_start;
+    for unit in affected {
+        if unit.offset != expected {
+            return Err(Error::Internal(format!(
+                "NOR erase units are not contiguous at 0x{:x}",
+                unit.offset
+            )));
+        }
+        expected = unit
+            .offset
+            .checked_add(unit.len)
+            .ok_or_else(|| Error::Internal("NOR erase unit range overflow".into()))?;
+    }
+    let span = ByteRange::new(span_start, expected - span_start);
+    let out = read_output(prog, chip, span, cancel, Phase::Reading, progress)?;
+    report.bytes_read += out.main.len() as u64;
+    let mut units = Vec::with_capacity(affected.len());
+    let mut pos = 0usize;
+    for unit in affected {
+        let len = usize::try_from(unit.len)
+            .map_err(|_| Error::InvalidArgument("erase unit length overflow".into()))?;
+        let end = pos
+            .checked_add(len)
+            .ok_or_else(|| Error::InvalidArgument("erase unit slice overflow".into()))?;
+        let data = out.main.get(pos..end).ok_or_else(|| {
+            Error::Internal(format!(
+                "short read for erase unit at 0x{:x}: got {} bytes, need {}",
+                unit.offset,
+                out.main.len(),
+                end
+            ))
+        })?;
+        units.push((*unit, data.to_vec()));
+        pos = end;
+    }
+    Ok(units)
+}
+
+fn blank_erase_stats(
+    range: ByteRange,
+    preserve_outside: bool,
+    units: &[(crate::model::EraseUnit, Vec<u8>)],
+) -> BlankEraseStats {
+    let mut stats = BlankEraseStats::default();
+    for (unit, data) in units {
+        let blank = if preserve_outside {
+            match range.intersection(ByteRange::new(unit.offset, unit.len)) {
+                Some(inter) => {
+                    let start = (inter.offset - unit.offset) as usize;
+                    let end = start.saturating_add(inter.len as usize);
+                    data.get(start..end)
+                        .is_some_and(|slice| slice.iter().all(|byte| *byte == 0xFF))
+                }
+                None => true,
+            }
+        } else {
+            data.iter().all(|byte| *byte == 0xFF)
+        };
+        if blank {
+            stats.blank_units += 1;
+            stats.blank_bytes += unit.len;
+        } else {
+            stats.nonblank_units += 1;
+            stats.nonblank_bytes += unit.len;
+        }
+    }
+    stats
+}
+
+fn record_skip_blank_erase_plan(
+    report: &mut OperationReport,
+    stats: BlankEraseStats,
+    erased_units: u64,
+    erased_bytes: u64,
+) {
+    report.skipped_blank_erase_units += stats.blank_units;
+    report.skipped_blank_erase_bytes += stats.blank_bytes;
+    if erased_units == 0 {
+        report.notes.push(format!(
+            "跳空擦除：目标范围已经全为 0xFF，跳过 {} 个空白擦除单元（{}），未执行擦除",
+            stats.blank_units,
+            crate::fmt_size(stats.blank_bytes)
+        ));
+    } else {
+        report.notes.push(format!(
+            "跳空擦除：读取后跳过 {} 个空白擦除单元（{}），擦除 {} 个非空擦除单元（{}）",
+            stats.blank_units,
+            crate::fmt_size(stats.blank_bytes),
+            erased_units,
+            crate::fmt_size(erased_bytes)
+        ));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn modify_chip(
     prog: &mut dyn Programmer,
@@ -2704,6 +2901,122 @@ fn modify_memory_programmer(
     let progress: &mut dyn FnMut(Progress) = &mut *sink.progress;
     match mode {
         ModifyMode::Erase => {
+            let is_nor = matches!(chip.geometry, ChipGeometry::SpiNor { .. });
+            let full_units_selected = matches!(&chip.geometry, ChipGeometry::SpiNor { erase_map, .. } if erase_map.units_intersecting(range).iter().all(|unit| range.offset <= unit.offset && range.end().is_some_and(|end| end >= unit.offset + unit.len)));
+            let partial_erase = is_nor && prog.supports_partial_erase(chip);
+            let read_before_erase = is_nor
+                && (options.skip_blank
+                    || (options.preserve_outside && partial_erase && !full_units_selected));
+            if read_before_erase {
+                let ChipGeometry::SpiNor { erase_map, .. } = &chip.geometry else {
+                    unreachable!()
+                };
+                let affected = erase_map.units_intersecting(range);
+                let current_units =
+                    read_nor_erase_units(prog, chip, &affected, cancel, progress, report)?;
+                if options.skip_blank && !partial_erase {
+                    let stats = blank_erase_stats(range, options.preserve_outside, &current_units);
+                    if stats.nonblank_units == 0 {
+                        report.skipped_units += stats.blank_units;
+                        record_skip_blank_erase_plan(report, stats, 0, 0);
+                        return Ok(());
+                    }
+                    report.notes.push(format!(
+                        "跳空擦除：读取后检测到 {} 个非空擦除单元（{}），当前编程器不支持按擦除单元局部擦除，将执行原范围擦除",
+                        stats.nonblank_units,
+                        crate::fmt_size(stats.nonblank_bytes)
+                    ));
+                } else {
+                    let preserve_outside = options.preserve_outside;
+                    let plan = crate::plan::plan_nor_erase(
+                        chip,
+                        range,
+                        preserve_outside,
+                        &current_units,
+                        false,
+                    )?;
+                    report.skipped_units += plan.unchanged_units as u64;
+                    if options.skip_blank {
+                        let stats = blank_erase_stats(range, preserve_outside, &current_units);
+                        let erased_bytes =
+                            plan.erase_units.iter().map(|unit| unit.len).sum::<u64>();
+                        record_skip_blank_erase_plan(
+                            report,
+                            stats,
+                            plan.erase_units.len() as u64,
+                            erased_bytes,
+                        );
+                    } else if plan.is_noop() {
+                        report
+                            .notes
+                            .push("目标范围已经为全 0xFF，没有执行擦除或回写".into());
+                    }
+                    if plan.is_noop() {
+                        return Ok(());
+                    }
+                    *modified = true;
+                    if !plan.erase_units.is_empty() {
+                        let mut groups: Vec<ByteRange> = Vec::new();
+                        for unit in &plan.erase_units {
+                            if let Some(last) = groups.last_mut()
+                                && last.offset + last.len == unit.offset
+                            {
+                                last.len += unit.len;
+                            } else {
+                                groups.push(ByteRange::new(unit.offset, unit.len));
+                            }
+                        }
+                        for group in &groups {
+                            cancel.checkpoint()?;
+                            let mut ep = |p: Progress| {
+                                progress(Progress {
+                                    phase: Phase::Erasing,
+                                    ..progress_in_range(*group, p)
+                                })
+                            };
+                            prog.erase_memory(chip, *group, cancel, &mut ep)?;
+                        }
+                        report.bytes_erased +=
+                            plan.erase_units.iter().map(|unit| unit.len).sum::<u64>();
+                    }
+                    if !plan.program_pages.is_empty() {
+                        let mut index = 0usize;
+                        while index < plan.program_pages.len() {
+                            let start = plan.program_pages[index].offset;
+                            let mut expected = start;
+                            let mut bytes = Vec::new();
+                            while index < plan.program_pages.len() {
+                                let page = &plan.program_pages[index];
+                                if page.offset != expected {
+                                    break;
+                                }
+                                bytes.extend_from_slice(&page.data);
+                                expected += page.data.len() as u64;
+                                index += 1;
+                            }
+                            if bytes.is_empty() {
+                                index += 1;
+                                continue;
+                            }
+                            let program_range = ByteRange::new(start, bytes.len() as u64);
+                            let mut wp = |p: Progress| {
+                                progress(Progress {
+                                    phase: Phase::Programming,
+                                    ..progress_in_range(program_range, p)
+                                })
+                            };
+                            cancel.checkpoint()?;
+                            prog.write_memory(chip, program_range, &bytes, cancel, &mut wp)?;
+                        }
+                        report.bytes_written += plan
+                            .program_pages
+                            .iter()
+                            .map(|page| page.data.len() as u64)
+                            .sum::<u64>();
+                    }
+                    return Ok(());
+                }
+            }
             *modified = true;
             let mut ep = |p: Progress| {
                 progress(Progress {
@@ -3177,8 +3490,69 @@ fn modify_nor(
     }
 
     if mode == ModifyMode::Erase {
-        // Erase is literal: erase the affected units, no pre-read/backup and
-        // no implicit post-erase blank-check unless verify was requested.
+        // Erase is literal: no implicit post-erase blank-check. When
+        // preserve_outside is enabled and the target is not a whole erase
+        // unit, read the affected units, erase them, and restore every byte
+        // outside the target (RMW). Skip-blank erase always reads first and
+        // erases only units whose target data is not already all 0xFF.
+        let full_units_selected = affected.iter().all(|unit| {
+            range.offset <= unit.offset
+                && range.end().is_some_and(|end| end >= unit.offset + unit.len)
+        });
+        let read_before_erase =
+            options.skip_blank || (options.preserve_outside && !full_units_selected);
+        if read_before_erase {
+            let current_units =
+                read_nor_erase_units(prog, chip, &affected, cancel, progress, report)?;
+            let preserve_outside = options.preserve_outside;
+            let plan =
+                crate::plan::plan_nor_erase(chip, range, preserve_outside, &current_units, false)?;
+            report.skipped_units += plan.unchanged_units as u64;
+            if options.skip_blank {
+                let stats = blank_erase_stats(range, preserve_outside, &current_units);
+                let erased_bytes = plan.erase_units.iter().map(|unit| unit.len).sum::<u64>();
+                record_skip_blank_erase_plan(
+                    report,
+                    stats,
+                    plan.erase_units.len() as u64,
+                    erased_bytes,
+                );
+            }
+            if plan.is_noop() {
+                if !options.skip_blank {
+                    report
+                        .notes
+                        .push("目标范围已经为全 0xFF，没有执行擦除或回写".into());
+                }
+                return Ok(());
+            }
+            *modified = true;
+            if !plan.erase_units.is_empty() {
+                let total: u64 = plan.erase_units.iter().map(|u| u.len).sum();
+                let mut ep = |p: Progress| {
+                    progress(Progress {
+                        phase: Phase::Erasing,
+                        ..progress_in_range(range, p)
+                    })
+                };
+                let mut nor = SpiNor::new(prog, chip)?;
+                nor.erase_units(&plan.erase_units, cancel, &mut ep)?;
+                report.bytes_erased += total;
+            }
+            if !plan.program_pages.is_empty() {
+                let total: u64 = plan.program_pages.iter().map(|p| p.data.len() as u64).sum();
+                let mut pp = |p: Progress| {
+                    progress(Progress {
+                        phase: Phase::Programming,
+                        ..progress_in_range(range, p)
+                    })
+                };
+                let mut nor = SpiNor::new(prog, chip)?;
+                nor.program_pages(&plan.program_pages, cancel, &mut pp)?;
+                report.bytes_written += total;
+            }
+            return Ok(());
+        }
         *modified = true;
         let total: u64 = affected.iter().map(|u| u.len).sum();
         let mut ep = |p: Progress| {

@@ -292,6 +292,12 @@ pub enum Command {
         range: ByteRange,
         pattern: MemoryPattern,
     },
+    PatternFill {
+        range: ByteRange,
+        pattern: Vec<u8>,
+        verify: bool,
+        fast_verify: bool,
+    },
     ConfirmRequest {
         action: ConfirmAction,
         range: ByteRange,
@@ -311,6 +317,7 @@ pub enum Command {
         range: ByteRange,
         verify: bool,
         preserve_outside: bool,
+        skip_blank: bool,
     },
     ReadSfdp,
     ScanBadBlocks,
@@ -1458,6 +1465,12 @@ impl Worker {
             Command::VerifyChipId => self.cmd_verify_chip_id(),
             Command::BlankCheck { range } => self.cmd_blank_check(range),
             Command::PatternCheck { range, pattern } => self.cmd_pattern_check(range, pattern),
+            Command::PatternFill {
+                range,
+                pattern,
+                verify,
+                fast_verify,
+            } => self.cmd_pattern_fill(range, pattern, verify, fast_verify),
             Command::ConfirmRequest {
                 action,
                 range,
@@ -1484,7 +1497,8 @@ impl Worker {
                 range,
                 verify,
                 preserve_outside,
-            } => self.cmd_erase(range, verify, preserve_outside),
+                skip_blank,
+            } => self.cmd_erase(range, verify, preserve_outside, skip_blank),
             Command::ReadSfdp => self.cmd_read_sfdp(),
             Command::ScanBadBlocks => self.cmd_scan_bad_blocks(),
             Command::Benchmark => self.cmd_benchmark(),
@@ -4041,6 +4055,7 @@ impl Worker {
                 || note.starts_with("快速查空")
                 || note.starts_with("快速图案")
                 || note.starts_with("跳空")
+                || note.starts_with("自定义 Pattern")
             {
                 self.log(note.clone());
             }
@@ -4757,12 +4772,77 @@ impl Worker {
         }
     }
 
-    fn cmd_erase(&mut self, range: ByteRange, verify: bool, preserve_outside: bool) {
+    fn cmd_pattern_fill(
+        &mut self,
+        range: ByteRange,
+        pattern: Vec<u8>,
+        verify: bool,
+        fast_verify: bool,
+    ) {
+        let Some(chip) = self.chip.clone() else {
+            self.error("Pattern 填充失败", "尚未选择芯片");
+            return;
+        };
+        if !self.begin_operation("Pattern 填充写入") {
+            return;
+        }
+        let options = OperationOptions {
+            verify,
+            fast_verify: fast_verify && verify,
+            preserve_outside: true,
+            write_mode: WriteMode::Differential,
+            skip_blank: false,
+        };
+        let mut progress = progress_callback(Arc::clone(&self.sink), &chip);
+        let outcome = {
+            let session = self.session.as_mut().unwrap();
+            session.pattern_fill(&chip, range, &pattern, options, &mut progress)
+        };
+        let ok = outcome.result.is_ok();
+        let mutated = outcome.report.bytes_written > 0
+            || outcome.report.bytes_erased > 0
+            || outcome.report.partial;
+        if mutated && let Some(buffers) = self.buffers.as_mut() {
+            buffers.invalidate_read(range);
+        }
+        let verify_pass = if verify && outcome.report.verified && ok {
+            Some(true)
+        } else if verify && !ok && outcome.report.verify_crc32.is_some() {
+            Some(false)
+        } else {
+            None
+        };
+        let notice = WriteNotice {
+            ok,
+            chip_name: chip.name.clone(),
+            chip_size: chip.size_bytes,
+            image_name: format!("Pattern 填充 ({})", pattern_display(&pattern)),
+            crc32: outcome.report.verify_crc32,
+            verify_pass,
+            elapsed_ms: outcome.report.elapsed_ms,
+        };
+        self.emit(Event::WriteCompleted(notice));
+        self.finish_operation("写入完成（Pattern 填充）", "Pattern 填充失败", outcome);
+        if mutated {
+            self.emit_buffer();
+        }
+        if ok {
+            self.log("Pattern 填充完成；读/写缓冲保持不变；读出缓冲该范围已失效，可点击读取刷新");
+        }
+    }
+
+    fn cmd_erase(
+        &mut self,
+        range: ByteRange,
+        verify: bool,
+        preserve_outside: bool,
+        skip_blank: bool,
+    ) {
         let Some(chip) = self.chip.clone() else {
             self.error("擦除失败", "尚未选择芯片");
             return;
         };
-        if !self.begin_operation("擦除") {
+        if !self.begin_operation(if skip_blank { "跳空擦除" } else { "擦除" }) {
             return;
         }
         let options = OperationOptions {
@@ -4770,7 +4850,7 @@ impl Worker {
             fast_verify: false,
             preserve_outside,
             write_mode: WriteMode::Full,
-            skip_blank: false,
+            skip_blank,
         };
         let mut progress = progress_callback(Arc::clone(&self.sink), &chip);
         let outcome = {
@@ -4784,12 +4864,32 @@ impl Worker {
         if mutated && let Some(buffers) = self.buffers.as_mut() {
             buffers.invalidate_read(range);
         }
-        self.finish_operation("擦除完成", "擦除失败", outcome);
+        let ok_title = if skip_blank {
+            "擦除完成（跳空擦除）"
+        } else {
+            "擦除完成"
+        };
+        let fail_title = if skip_blank {
+            "擦除失败（跳空擦除）"
+        } else {
+            "擦除失败"
+        };
+        self.finish_operation(ok_title, fail_title, outcome);
         if mutated {
             self.emit_buffer();
         }
         if ok {
-            self.log("设备内容已擦除；写入缓冲保持不变；读出缓冲该范围已失效，可点击读取刷新");
+            if skip_blank {
+                if mutated {
+                    self.log(
+                        "跳空擦除完成；芯片已修改，写入缓冲保持不变；读出缓冲该范围已失效，可点击读取刷新",
+                    );
+                } else {
+                    self.log("跳空擦除完成；目标范围均为空白，未修改芯片");
+                }
+            } else {
+                self.log("设备内容已擦除；写入缓冲保持不变；读出缓冲该范围已失效，可点击读取刷新");
+            }
         }
     }
 
@@ -4806,6 +4906,22 @@ impl Worker {
     ) -> std::result::Result<Vec<String>, Error> {
         let preview = PlanPreview::for_range(chip, mode, range, preserve_outside, verify)?;
         let mut lines = format_preview(&preview);
+        if mode == PlanMode::Erase && skip_blank {
+            if !matches!(chip.geometry, ChipGeometry::SpiNor { .. }) {
+                return Err(Error::Unsupported(format!(
+                    "{}: 跳空擦除目前仅支持 SPI NOR 芯片",
+                    chip.name
+                )));
+            }
+            lines.push(
+                "擦除模式: 跳空擦除（先读取受影响的擦除单元，仅擦除其中含非 0xFF 数据的单元；空白擦除单元跳过）"
+                    .into(),
+            );
+            lines.push(
+                "提示: 执行时会先读取芯片内容用于判断，不会修改写入缓冲；非空擦除单元仍按硬件擦除单元擦除。"
+                    .into(),
+            );
+        }
         if mode == PlanMode::Write && skip_blank {
             if differential {
                 lines.push(
@@ -5268,6 +5384,20 @@ fn write_image_source_label(source: &str) -> String {
     }
 }
 
+fn pattern_display(pattern: &[u8]) -> String {
+    let shown = pattern
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if pattern.len() > 16 {
+        format!("{shown} …")
+    } else {
+        shown
+    }
+}
+
 fn kind_label(kind: OperationKind) -> &'static str {
     match kind {
         OperationKind::Read => "读取",
@@ -5338,6 +5468,13 @@ fn format_report(report: &OperationReport) -> Vec<String> {
             "跳空跳过: {} 页（{}）",
             report.skipped_blank_pages,
             fmt_size(report.skipped_blank_bytes)
+        ));
+    }
+    if report.skipped_blank_erase_units > 0 {
+        lines.push(format!(
+            "跳空擦除跳过: {} 个擦除单元（{}）",
+            report.skipped_blank_erase_units,
+            fmt_size(report.skipped_blank_erase_bytes)
         ));
     }
     if let Some(mode) = report.differential_mode {

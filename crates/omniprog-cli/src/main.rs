@@ -237,6 +237,10 @@ enum Command {
         /// Restore data outside the range within affected erase units.
         #[arg(long)]
         preserve_outside: bool,
+        /// Read affected erase units first and erase only units containing
+        /// non-0xFF data (跳空擦除); already-blank units are skipped.
+        #[arg(long)]
+        skip_blank: bool,
         #[arg(long)]
         backup_dir: Option<PathBuf>,
     },
@@ -1303,6 +1307,7 @@ fn run(cli: &Cli) -> Result<()> {
             offset,
             length,
             preserve_outside,
+            skip_blank,
             backup_dir,
         } => {
             let chip = select_chip(cli, &db)?;
@@ -1312,7 +1317,7 @@ fn run(cli: &Cli) -> Result<()> {
                 fast_verify: false,
                 preserve_outside,
                 write_mode: WriteMode::Full,
-                skip_blank: false,
+                skip_blank,
             };
             let mut session = open_session(cli, &chip)?;
             let mut progress = progress_printer();

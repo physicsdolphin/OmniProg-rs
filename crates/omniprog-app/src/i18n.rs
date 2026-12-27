@@ -387,6 +387,10 @@ const ENTRIES: &[(&str, &str)] = &[
         "1-2 hex digits, e.g. FF / AA",
     ),
     (
+        "1-64 字节循环写入，例如 FF、AA55 或 AA 55 55 AA（0x 前缀可选）",
+        "1-64 bytes repeated in a loop, e.g. FF, AA55, or AA 55 55 AA (0x prefix optional)",
+    ),
+    (
         "1-8 位十六进制，例如 12345678（内存字节 78 56 34 12）",
         "1-8 hex digits, e.g. 12345678 (bytes 78 56 34 12)",
     ),
@@ -472,6 +476,31 @@ const ENTRIES: &[(&str, &str)] = &[
     (
         "OmniProg-rs · 通用编程器",
         "OmniProg-rs · Universal Programmer",
+    ),
+    ("Pattern (HEX)", "Pattern (HEX)"),
+    ("Pattern 不能为空", "Pattern cannot be empty"),
+    ("Pattern 填充", "Pattern Fill"),
+    ("Pattern 填充 ({})", "Pattern fill ({})"),
+    ("Pattern 填充失败", "Pattern fill failed"),
+    (
+        "Pattern 填充完成；读/写缓冲保持不变；读出缓冲该范围已失效，可点击读取刷新",
+        "Pattern fill completed; read/write buffers are unchanged; the read-buffer range is now stale—click Read to refresh",
+    ),
+    (
+        "Pattern 填充范围不能为空",
+        "Pattern fill range cannot be empty",
+    ),
+    (
+        "Pattern 字节必须为 1-2 位十六进制: {token}",
+        "Pattern bytes must be 1-2 hex digits each: {token}",
+    ),
+    (
+        "Pattern 输入无效：请输入 1-64 字节十六进制，例如 FF、AA55 或 AA 55 55 AA。",
+        "Invalid pattern: enter 1-64 bytes in hex, e.g. FF, AA55, or AA 55 55 AA.",
+    ),
+    (
+        "Pattern 长度必须为 1-64 字节",
+        "Pattern length must be 1-64 bytes",
     ),
     ("RMW段", "RMW segment"),
     (
@@ -1104,6 +1133,7 @@ const ENTRIES: &[(&str, &str)] = &[
     ("写入安全寄存器 {}", "Write Security Register {}"),
     ("写入安全寄存器失败", "Write security register failed"),
     ("写入完成", "Write complete"),
+    ("写入完成（Pattern 填充）", "Write complete (Pattern fill)"),
     ("写入序列号", "Write Serial"),
     ("写入序列号到缓冲", "Write Serial to Buffer"),
     ("写入序列号失败", "Write serial failed"),
@@ -1318,6 +1348,10 @@ const ENTRIES: &[(&str, &str)] = &[
     ("填充模式", "Fill Mode"),
     ("填充范围", "Fill Range"),
     ("填充范围不能为空", "Fill range cannot be empty"),
+    (
+        "填充范围默认取当前缓冲区选区；也可在此修改。Pattern 从起点开始循环写入，范围外数据自动保留。",
+        "The fill range defaults to the current buffer selection; edit it here. The pattern repeats from the start and bytes outside the range are preserved automatically.",
+    ),
     ("填充长度不能为 0", "Fill length cannot be 0"),
     ("处理中", "Processing"),
     ("复制", "Copy"),
@@ -1467,6 +1501,10 @@ const ENTRIES: &[(&str, &str)] = &[
         "Double the SPI1 read-data clock (36 MHz data phase at 18 MHz, near the sampling limit)",
     ),
     (
+        "将写入 0x{:X}..0x{:X}（{} 字节）：循环填充 {}（{} 字节图案），差分 RMW 保留范围外数据。",
+        "Will write 0x{:X}..0x{:X} ({} bytes): repeating pattern {} ({} byte pattern); differential RMW preserves data outside the range.",
+    ),
+    (
         "将把 0x{:X}..0x{:X}（{} 字节）填充为 0x{value:02X}",
         "Fill 0x{:X}..0x{:X} ({} bytes) with 0x{value:02X}",
     ),
@@ -1515,6 +1553,10 @@ const ENTRIES: &[(&str, &str)] = &[
         "Left-click load file into write buffer; right-click open at offset",
     ),
     (
+        "左键执行擦除；右键打开跳空擦除 / Pattern 填充",
+        "Left-click to erase; right-click opens Skip Blank Erase / Pattern Fill",
+    ),
+    (
         "左键执行校验；右键打开图案检查",
         "Left-click to verify; right-click opens Pattern Check",
     ),
@@ -1547,6 +1589,7 @@ const ENTRIES: &[(&str, &str)] = &[
         "Loaded {} into write buffer: {}, {} bytes, {} segment(s), write CRC32=0x{:08X}",
     ),
     ("已取消", "cancelled"),
+    ("已取消 Pattern 填充", "Pattern fill cancelled"),
     ("已取消 XTW-3 固件更新", "XTW-3 firmware update cancelled"),
     ("已取消 XTW-5 固件更新", "XTW-5 firmware update cancelled"),
     ("已取消保存文件", "Save cancelled"),
@@ -1884,6 +1927,7 @@ const ENTRIES: &[(&str, &str)] = &[
     ("执行擦除", "Run Erase"),
     ("执行跳空+差分写入", "Run Skip Blank + Differential"),
     ("执行跳空写入", "Run Skip Blank Write"),
+    ("执行跳空擦除", "Run Skip Blank Erase"),
     ("扩展设置", "Extensions"),
     ("扫描坏块", "Scan Bad Blocks"),
     (
@@ -1974,6 +2018,10 @@ const ENTRIES: &[(&str, &str)] = &[
         "Note: active XTW-5 channel is {}; SPI2 is limited to 18 MHz and boost is only available on channel 0 (SPI1); boost options disabled",
     ),
     (
+        "提示: 执行时会先读取芯片内容用于判断，不会修改写入缓冲；非空擦除单元仍按硬件擦除单元擦除。",
+        "Note: the chip is read first to decide which units are blank; the write buffer is not modified, and non-blank units are still erased at hardware erase-unit granularity.",
+    ),
+    (
         "提示: 未加载/编辑的写入缓冲字节自动采用读出基线，保留已加载/编辑的目标数据。",
         "Note: untouched write-buffer bytes use the read baseline; loaded/edited target data is preserved.",
     ),
@@ -2008,15 +2056,21 @@ const ENTRIES: &[(&str, &str)] = &[
     ("擦除中", "Erasing"),
     ("擦除前芯片仍处于忙状态", "Chip is still busy before erase"),
     ("擦除失败", "Erase failed"),
+    ("擦除失败（跳空擦除）", "Erase failed (Skip Blank Erase)"),
     ("擦除安全寄存器", "Erase Security Register"),
     ("擦除安全寄存器 {}", "Erase Security Register {}"),
     ("擦除安全寄存器失败", "Erase security register failed"),
     ("擦除完成", "Erase complete"),
+    ("擦除完成（跳空擦除）", "Erase complete (Skip Blank Erase)"),
     ("擦除指令", "Erase commands"),
     ("擦除指令: {ops}", "Erase ops: {ops}"),
     ("擦除指令: {}", "Erase ops: {}"),
     ("擦除映射", "Erase map"),
     ("擦除映射: {bands}", "Erase map: {bands}"),
+    (
+        "擦除模式: 跳空擦除（先读取受影响的擦除单元，仅擦除其中含非 0xFF 数据的单元；空白擦除单元跳过）",
+        "Erase mode: Skip Blank Erase (read affected erase units first and erase only units containing non-0xFF data; blank units are skipped)",
+    ),
     ("擦除语义", "Erase semantics"),
     ("擦除语义: {}", "Erase semantics: {}"),
     ("支持", "Supported"),
@@ -2046,6 +2100,10 @@ const ENTRIES: &[(&str, &str)] = &[
     ("无匹配，保持未选择", "No match; keeping unselected"),
     ("无效", "invalid"),
     ("无效数值: {text}", "Invalid number: {text}"),
+    (
+        "无效的 Pattern 字节: {token}",
+        "Invalid pattern byte: {token}",
+    ),
     ("无法", "cannot"),
     (
         "无法占用接口 0：{e}。请关闭其他占用 XTW-5 的程序后重试。",
@@ -2055,11 +2113,13 @@ const ENTRIES: &[(&str, &str)] = &[
         "无法占用接口 0：{e}。请关闭其他占用设备的程序，并确认接口已绑定 WinUSB。",
         "Failed to claim interface 0: {e}. Close other programs using the device and confirm interface 0 is bound to WinUSB.",
     ),
+    ("无法填充：{err}", "Cannot fill: {err}"),
     ("无法打开系统剪贴板", "Failed to open system clipboard"),
     (
         "无法枚举 WCH CH341 设备接口（Win32 错误 {}）。请安装 WCH CH341 驱动（CH341PAR/WDM，64 位系统为 CH341W64.SYS）。",
         "Failed to enumerate WCH CH341 device interface (Win32 error {}). Install the WCH CH341 driver (CH341PAR/WDM; CH341W64.SYS on 64-bit Windows).",
     ),
+    ("无法检查：{err}", "Cannot check: {err}"),
     (
         "无法获取 XTW-5 SPI 通道检测状态",
         "Cannot get XTW-5 SPI channel detection state",
@@ -2181,6 +2241,10 @@ const ENTRIES: &[(&str, &str)] = &[
     (
         "检查范围: 0x{:X} - 0x{:X}（{} 字节）。默认取当前选区；没有选区时取自范围输入。",
         "Range: 0x{:X} - 0x{:X} ({} bytes). Defaults to the current selection, or the range inputs if none.",
+    ),
+    (
+        "检查范围默认取当前缓冲区选区；也可在此修改（支持 0x 十六进制、十进制及 KiB / MiB 单位）。",
+        "The check range defaults to the current buffer selection; edit it here (supports hex 0x, decimal, and KiB / MiB units).",
     ),
     ("检测 NAND", "Detect NAND"),
     ("检测 NOR", "Detect NOR"),
@@ -2320,6 +2384,7 @@ const ENTRIES: &[(&str, &str)] = &[
     ("确认擦除", "Confirm Erase"),
     ("确认跳空+差分写入", "Confirm Skip Blank + Differential"),
     ("确认跳空写入", "Confirm Skip Blank Write"),
+    ("确认跳空擦除", "Confirm Skip Blank Erase"),
     ("空白缓冲区 (0xFF)", "Empty buffer (0xFF)"),
     (
         "第 {} 次 36 MHz 读取失败: {err}",
@@ -2480,6 +2545,10 @@ const ENTRIES: &[(&str, &str)] = &[
     ),
     ("自动（跟随芯片）", "Auto (follow chip)"),
     ("自动：{}", "Auto: {}"),
+    (
+        "自定义 Pattern 填充：范围 0x{:X}..0x{:X}，{} 字节循环图案",
+        "Custom pattern fill: range 0x{:X}..0x{:X}, {} byte repeating pattern",
+    ),
     (
         "芯片位于 XTW-5 通道 1（SPI2）",
         "Chip is on XTW-5 channel 1 (SPI2)",
@@ -2726,6 +2795,19 @@ const ENTRIES: &[(&str, &str)] = &[
     (
         "跳空写入：跳过 {} 个全 FF 页（{}），直接编程 {} 页（{}）",
         "Skip-blank write: skipped {} all-FF page(s) ({}), programmed {} page(s) directly ({})",
+    ),
+    ("跳空擦除", "Skip Blank Erase"),
+    (
+        "跳空擦除完成；目标范围均为空白，未修改芯片",
+        "Skip-blank erase complete; target range is all blank, chip not modified",
+    ),
+    (
+        "跳空擦除完成；芯片已修改，写入缓冲保持不变；读出缓冲该范围已失效，可点击读取刷新",
+        "Skip-blank erase complete; chip modified, write buffer unchanged, read-buffer range invalidated (click Read to refresh)",
+    ),
+    (
+        "跳空擦除跳过: {} 个擦除单元（{}）",
+        "Skip-blank erase skipped: {} erase unit(s) ({})",
     ),
     (
         "跳空数据: 写入缓冲全 0xFF 字节 {}，非 0xFF 字节 {}",
@@ -3149,6 +3231,22 @@ const TEMPLATES: &[(&str, &str)] = &[
     (
         "跳空写入：目标范围内容全为 0xFF，跳过 {} 个空白页（{}），未编程",
         "Skip-blank write: target range is all 0xFF; skipped {} blank page(s) ({}), nothing programmed",
+    ),
+    (
+        "跳空擦除：目标范围已经全为 0xFF，跳过 {} 个空白擦除单元（{}），未执行擦除",
+        "Skip-blank erase: target range is all 0xFF; skipped {} blank erase unit(s) ({}), nothing erased",
+    ),
+    (
+        "跳空擦除：读取后跳过 {} 个空白擦除单元（{}），擦除 {} 个非空擦除单元（{}）",
+        "Skip-blank erase: skipped {} blank erase unit(s) ({}) after reading; erased {} non-blank erase unit(s) ({})",
+    ),
+    (
+        "跳空擦除跳过: {} 个擦除单元（{}）",
+        "Skip-blank erase skipped: {} erase unit(s) ({})",
+    ),
+    (
+        "跳空擦除：读取后检测到 {} 个非空擦除单元（{}），当前编程器不支持按擦除单元局部擦除，将执行原范围擦除",
+        "Skip-blank erase: detected {} non-blank erase unit(s) ({}) after reading; this programmer does not support per-unit erase, so the original range erase will run",
     ),
     (
         "已选择 XTW-5 SPI VCC 覆盖: {}，连接后应用",
@@ -3877,6 +3975,10 @@ const TEMPLATES: &[(&str, &str)] = &[
         "{}: Skip Blank currently supports SPI NOR chips only",
     ),
     (
+        "{}: 跳空擦除目前仅支持 SPI NOR 芯片",
+        "{}: Skip Blank Erase currently supports SPI NOR chips only",
+    ),
+    (
         "{}: XTW-5 无法确定 PageSize",
         "{}: XTW-5 cannot determine PageSize",
     ),
@@ -4197,6 +4299,63 @@ const TEMPLATES: &[(&str, &str)] = &[
     (
         "芯片: {} · {}\n镜像: {}\nCRC32={}\n{}\n总耗时: {}",
         "Chip: {} · {}\nImage: {}\nCRC32={}\n{}\nTotal time: {}",
+    ),
+    ("Pattern (HEX)", "Pattern (HEX)"),
+    ("Pattern 填充", "Pattern Fill"),
+    ("Pattern 填充 ({})", "Pattern fill ({})"),
+    ("Pattern 填充失败", "Pattern fill failed"),
+    (
+        "Pattern 填充完成；读/写缓冲保持不变；读出缓冲该范围已失效，可点击读取刷新",
+        "Pattern fill completed; read/write buffers are unchanged; the read-buffer range is now stale—click Read to refresh",
+    ),
+    (
+        "Pattern 填充范围不能为空",
+        "Pattern fill range cannot be empty",
+    ),
+    (
+        "Pattern 输入无效：请输入 1-64 字节十六进制，例如 FF、AA55 或 AA 55 55 AA。",
+        "Invalid pattern: enter 1-64 bytes in hex, e.g. FF, AA55, or AA 55 55 AA.",
+    ),
+    (
+        "Pattern 字节必须为 1-2 位十六进制: {token}",
+        "Pattern bytes must be 1-2 hex digits each: {token}",
+    ),
+    ("Pattern 不能为空", "Pattern cannot be empty"),
+    (
+        "Pattern 长度必须为 1-64 字节",
+        "Pattern length must be 1-64 bytes",
+    ),
+    (
+        "1-64 字节循环写入，例如 FF、AA55 或 AA 55 55 AA（0x 前缀可选）",
+        "1-64 bytes repeated in a loop, e.g. FF, AA55, or AA 55 55 AA (0x prefix optional)",
+    ),
+    ("写入完成（Pattern 填充）", "Write complete (Pattern fill)"),
+    ("已取消 Pattern 填充", "Pattern fill cancelled"),
+    (
+        "左键执行擦除；右键打开跳空擦除 / Pattern 填充",
+        "Left-click to erase; right-click opens Skip Blank Erase / Pattern Fill",
+    ),
+    (
+        "填充范围默认取当前缓冲区选区；也可在此修改。Pattern 从起点开始循环写入，范围外数据自动保留。",
+        "The fill range defaults to the current buffer selection; edit it here. The pattern repeats from the start and bytes outside the range are preserved automatically.",
+    ),
+    (
+        "检查范围默认取当前缓冲区选区；也可在此修改（支持 0x 十六进制、十进制及 KiB / MiB 单位）。",
+        "The check range defaults to the current buffer selection; edit it here (supports hex 0x, decimal, and KiB / MiB units).",
+    ),
+    (
+        "无效的 Pattern 字节: {token}",
+        "Invalid pattern byte: {token}",
+    ),
+    ("无法填充：{err}", "Cannot fill: {err}"),
+    ("无法检查：{err}", "Cannot check: {err}"),
+    (
+        "自定义 Pattern 填充：范围 0x{:X}..0x{:X}，{} 字节循环图案",
+        "Custom pattern fill: range 0x{:X}..0x{:X}, {} byte repeating pattern",
+    ),
+    (
+        "将写入 0x{:X}..0x{:X}（{} 字节）：循环填充 {}（{} 字节图案），差分 RMW 保留范围外数据。",
+        "Will write 0x{:X}..0x{:X} ({} bytes): repeating pattern {} ({} byte pattern); differential RMW preserves data outside the range.",
     ),
 ];
 
@@ -5435,6 +5594,63 @@ const PHRASES: &[(&str, &str)] = &[
     ("是", "Yes"),
     ("段", "runs"),
     ("页", "page"),
+    ("Pattern (HEX)", "Pattern (HEX)"),
+    ("Pattern 填充", "Pattern Fill"),
+    ("Pattern 填充 ({})", "Pattern fill ({})"),
+    ("Pattern 填充失败", "Pattern fill failed"),
+    (
+        "Pattern 填充完成；读/写缓冲保持不变；读出缓冲该范围已失效，可点击读取刷新",
+        "Pattern fill completed; read/write buffers are unchanged; the read-buffer range is now stale—click Read to refresh",
+    ),
+    (
+        "Pattern 填充范围不能为空",
+        "Pattern fill range cannot be empty",
+    ),
+    (
+        "Pattern 输入无效：请输入 1-64 字节十六进制，例如 FF、AA55 或 AA 55 55 AA。",
+        "Invalid pattern: enter 1-64 bytes in hex, e.g. FF, AA55, or AA 55 55 AA.",
+    ),
+    (
+        "Pattern 字节必须为 1-2 位十六进制: {token}",
+        "Pattern bytes must be 1-2 hex digits each: {token}",
+    ),
+    ("Pattern 不能为空", "Pattern cannot be empty"),
+    (
+        "Pattern 长度必须为 1-64 字节",
+        "Pattern length must be 1-64 bytes",
+    ),
+    (
+        "1-64 字节循环写入，例如 FF、AA55 或 AA 55 55 AA（0x 前缀可选）",
+        "1-64 bytes repeated in a loop, e.g. FF, AA55, or AA 55 55 AA (0x prefix optional)",
+    ),
+    ("写入完成（Pattern 填充）", "Write complete (Pattern fill)"),
+    ("已取消 Pattern 填充", "Pattern fill cancelled"),
+    (
+        "左键执行擦除；右键打开跳空擦除 / Pattern 填充",
+        "Left-click to erase; right-click opens Skip Blank Erase / Pattern Fill",
+    ),
+    (
+        "填充范围默认取当前缓冲区选区；也可在此修改。Pattern 从起点开始循环写入，范围外数据自动保留。",
+        "The fill range defaults to the current buffer selection; edit it here. The pattern repeats from the start and bytes outside the range are preserved automatically.",
+    ),
+    (
+        "检查范围默认取当前缓冲区选区；也可在此修改（支持 0x 十六进制、十进制及 KiB / MiB 单位）。",
+        "The check range defaults to the current buffer selection; edit it here (supports hex 0x, decimal, and KiB / MiB units).",
+    ),
+    (
+        "无效的 Pattern 字节: {token}",
+        "Invalid pattern byte: {token}",
+    ),
+    ("无法填充：{err}", "Cannot fill: {err}"),
+    ("无法检查：{err}", "Cannot check: {err}"),
+    (
+        "自定义 Pattern 填充：范围 0x{:X}..0x{:X}，{} 字节循环图案",
+        "Custom pattern fill: range 0x{:X}..0x{:X}, {} byte repeating pattern",
+    ),
+    (
+        "将写入 0x{:X}..0x{:X}（{} 字节）：循环填充 {}（{} 字节图案），差分 RMW 保留范围外数据。",
+        "Will write 0x{:X}..0x{:X} ({} bytes): repeating pattern {} ({} byte pattern); differential RMW preserves data outside the range.",
+    ),
 ];
 
 #[cfg(test)]

@@ -2565,6 +2565,80 @@ impl Xtw5Programmer {
         }
     }
 
+    /// Partial SPI NOR erase fallback for firmware without 0x3C sector
+    /// erase: read the whole chip, set the requested range to 0xFF, perform a
+    /// whole-chip erase, then program back every non-0xFF page run. This is
+    /// the "write 0xFF with RMW" path; page boundaries preserve bytes outside
+    /// the requested range.
+    fn erase_spi_nor_partial_fallback(
+        &mut self,
+        chip: &ChipSpec,
+        params: Xtw5ChipParams,
+        range: ByteRange,
+        cancel: &CancelToken,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<()> {
+        let full = ByteRange::new(0, chip.size_bytes);
+        let mut image = self.read_range(chip, full, cancel, &mut |_| {})?;
+        let start = usize::try_from(range.offset)
+            .map_err(|_| Error::InvalidArgument("XTW-5 erase range offset overflow".into()))?;
+        let end = usize::try_from(range.offset + range.len)
+            .map_err(|_| Error::InvalidArgument("XTW-5 erase range end overflow".into()))?;
+        if end > image.len() {
+            return Err(Error::InvalidArgument(
+                "XTW-5 erase range exceeds chip size".into(),
+            ));
+        }
+        image[start..end].fill(0xFF);
+
+        self.configure(chip)?;
+        self.control(1)?;
+        let result = self.poll_erase(
+            params.family,
+            cancel,
+            &mut |_| {},
+            chip,
+            params.erase_time_ms,
+        );
+        self.finish_flow(result)?;
+
+        let page = usize::from(params.page_size);
+        if page == 0 {
+            return Err(Error::Protocol(format!(
+                "{}: XTW-5 page size is zero",
+                chip.name
+            )));
+        }
+        let mut index = 0usize;
+        while index < image.len() {
+            let page_end = (index + page).min(image.len());
+            if image[index..page_end].iter().all(|byte| *byte == 0xFF) {
+                index = page_end;
+                continue;
+            }
+            let run_start = index;
+            while index < image.len() {
+                let next = (index + page).min(image.len());
+                if image[index..next].iter().all(|byte| *byte == 0xFF) {
+                    break;
+                }
+                index = next;
+            }
+            cancel.checkpoint()?;
+            let run_range = ByteRange::new(run_start as u64, (index - run_start) as u64);
+            self.write_range(
+                chip,
+                run_range,
+                &image[run_start..index],
+                cancel,
+                Phase::Erasing,
+                &mut |_| {},
+            )?;
+        }
+        progress(Progress::new(Phase::Erasing, range.len, range.len));
+        Ok(())
+    }
+
     fn erase_spi_nor_units(
         &mut self,
         chip: &ChipSpec,
@@ -3435,6 +3509,10 @@ impl Programmer for Xtw5Programmer {
         true
     }
 
+    fn supports_partial_erase(&self, chip: &ChipSpec) -> bool {
+        self.sector_erase_supported && matches!(chip.geometry, ChipGeometry::SpiNor { .. })
+    }
+
     fn supports_spi_speed(&self) -> bool {
         true
     }
@@ -3667,6 +3745,9 @@ impl Programmer for Xtw5Programmer {
                 let result =
                     self.poll_erase(params.family, cancel, progress, chip, params.erase_time_ms);
                 return self.finish_flow(result);
+            }
+            if !self.sector_erase_supported {
+                return self.erase_spi_nor_partial_fallback(chip, params, range, cancel, progress);
             }
             return self.erase_spi_nor_units(chip, range, cancel, progress);
         }

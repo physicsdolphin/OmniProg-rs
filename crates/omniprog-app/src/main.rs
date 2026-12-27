@@ -453,9 +453,23 @@ struct LoadAtOffsetDialogState {
 
 #[derive(Clone, Debug)]
 struct PatternCheckDialogState {
-    range: ByteRange,
+    mode: RangeInputMode,
+    offset_text: String,
+    length_text: String,
+    start_text: String,
+    end_text: String,
     dword: bool,
     value_text: String,
+}
+
+#[derive(Clone, Debug)]
+struct PatternFillDialogState {
+    mode: RangeInputMode,
+    offset_text: String,
+    length_text: String,
+    start_text: String,
+    end_text: String,
+    pattern_text: String,
 }
 
 #[derive(Clone, Debug)]
@@ -698,9 +712,15 @@ enum Message {
     Read,
     BlankCheck,
     OpenPatternCheck,
+    PatternRangeFieldChanged(FillField, String),
+    TogglePatternRangeMode,
     PatternDwordChanged(Option<bool>),
     PatternValueChanged(String),
     PatternDialogClosed(ContentDialogResult),
+    OpenPatternFill,
+    PatternFillFieldChanged(FillField, String),
+    TogglePatternFillMode,
+    PatternFillDialogClosed(ContentDialogResult),
     Ch341a1v8WarningClosed(ContentDialogResult),
     Verify,
     PickLoadFile,
@@ -722,6 +742,7 @@ enum Message {
     SelectBufferView(BufferView),
     RequestWrite,
     RequestErase,
+    RequestEraseSkipBlank,
     ConfirmClosed(ContentDialogResult),
     VerifyChanged(Option<bool>),
     DifferentialChanged(Option<bool>),
@@ -1209,6 +1230,7 @@ struct OmniProgApp {
     save_range_dialog: Option<SaveRangeDialogState>,
     load_at_offset_dialog: Option<LoadAtOffsetDialogState>,
     pattern_check_dialog: Option<PatternCheckDialogState>,
+    pattern_fill_dialog: Option<PatternFillDialogState>,
     buffer_shrink: Option<BufferShrinkState>,
     ch341a_1v8_warning: Option<usize>,
     /// Production copy direction: 0 = SPI1(ch0) -> SPI2(ch1), 1 = reverse.
@@ -1545,6 +1567,7 @@ impl OmniProgApp {
                     range,
                     verify: false,
                     preserve_outside: true,
+                    skip_blank: false,
                 });
             }
             AutoStep::BlankCheck => {
@@ -2179,6 +2202,24 @@ impl OmniProgApp {
         }
     }
 
+    /// Valid byte range currently selected in the main hex buffer view.
+    fn selected_buffer_selection_range(&self) -> Option<ByteRange> {
+        if self.hex_tab != HexTab::Main {
+            return None;
+        }
+        let buffer_len = self.buffer.as_ref()?.chip_size;
+        let range = self.hex_selection?.range();
+        (range.len > 0 && range.end().is_some_and(|end| end <= buffer_len)).then_some(range)
+    }
+
+    fn range_limit_len(&self) -> u64 {
+        self.buffer
+            .as_ref()
+            .map(|snapshot| snapshot.chip_size)
+            .or_else(|| self.selected_chip.as_ref().map(|chip| chip.size))
+            .unwrap_or(0)
+    }
+
     fn select_buffer_view(&mut self, view: BufferView) {
         self.buffer_view = view;
         if matches!(self.hex_tab, HexTab::Security(_)) {
@@ -2421,6 +2462,47 @@ impl OmniProgApp {
         self.start_busy(&format!("写入安全寄存器 {}", reg.number));
         self.service
             .send(Command::WriteSecurityRegister { index, data });
+    }
+
+    fn request_erase(&mut self, skip_blank: bool) {
+        if self.busy
+            || !self.connected
+            || !self
+                .selected_chip
+                .as_ref()
+                .is_some_and(|chip| chip.writable)
+        {
+            return;
+        }
+        let range = match self.selected_buffer_selection_range() {
+            Some(range) => Ok(range),
+            None => self.parsed_range(),
+        };
+        match range {
+            Ok(range) => {
+                // Erase is literal: no default readback verification.
+                let verify = false;
+                // Preserve bytes outside an unaligned range via RMW.
+                let preserve_outside = true;
+                self.pending_confirm = Some(PendingConfirm {
+                    action: ConfirmAction::Erase,
+                    range,
+                    verify,
+                    preserve_outside,
+                    differential: false,
+                    skip_blank,
+                });
+                self.service.send(Command::ConfirmRequest {
+                    action: ConfirmAction::Erase,
+                    range,
+                    preserve_outside,
+                    verify,
+                    differential: false,
+                    skip_blank,
+                });
+            }
+            Err(err) => self.local_error("范围无效", &err),
+        }
     }
 
     fn request_erase_security_register(&mut self) {
@@ -3226,29 +3308,122 @@ impl OmniProgApp {
         if self.busy || !self.connected || self.selected_chip.is_none() {
             return;
         }
-        match self.parsed_range() {
-            Ok(range) => {
-                if range.len == 0 {
-                    self.local_error("图案检查失败", "图案检查范围不能为空");
+        let limit = self.range_limit_len();
+        let range = if let Some(range) = self.selected_buffer_selection_range() {
+            range
+        } else {
+            match self.parsed_range() {
+                Ok(range) => {
+                    if range.len == 0 {
+                        self.local_error("图案检查失败", "图案检查范围不能为空");
+                        return;
+                    }
+                    if let Err(err) = range.validate(limit, "图案检查范围") {
+                        self.local_error("图案检查失败", &err.to_string());
+                        return;
+                    }
+                    range
+                }
+                Err(err) => {
+                    self.local_error("图案检查失败", &err);
                     return;
                 }
-                self.pattern_check_dialog = Some(PatternCheckDialogState {
-                    range,
-                    dword: false,
-                    value_text: "FF".into(),
-                });
             }
-            Err(err) => self.local_error("图案检查失败", &err),
+        };
+        let end = range
+            .end()
+            .unwrap_or(range.offset.saturating_add(range.len));
+        self.pattern_check_dialog = Some(PatternCheckDialogState {
+            mode: self.range_mode,
+            offset_text: format!("0x{:X}", range.offset),
+            length_text: format!("0x{:X}", range.len),
+            start_text: format!("0x{:X}", range.offset),
+            end_text: format!("0x{:X}", end),
+            dword: false,
+            value_text: "FF".into(),
+        });
+    }
+
+    fn sync_pattern_check_range(&mut self, edited: RangeInputMode) {
+        let Some(state) = self.pattern_check_dialog.as_mut() else {
+            return;
+        };
+        match edited {
+            RangeInputMode::OffsetLength => {
+                if let (Ok(offset), Ok(length)) =
+                    (parse_num(&state.offset_text), parse_num(&state.length_text))
+                    && let Some(end) = offset.checked_add(length)
+                {
+                    state.start_text = format!("0x{offset:X}");
+                    state.end_text = format!("0x{end:X}");
+                }
+            }
+            RangeInputMode::StartEnd => {
+                if let (Ok(start), Ok(end)) =
+                    (parse_num(&state.start_text), parse_num(&state.end_text))
+                    && end >= start
+                {
+                    state.offset_text = format!("0x{start:X}");
+                    state.length_text = format!("0x{:X}", end - start);
+                }
+            }
         }
+    }
+
+    fn pattern_check_field_changed(&mut self, field: FillField, text: String) {
+        let Some(state) = self.pattern_check_dialog.as_mut() else {
+            return;
+        };
+        match field {
+            FillField::Offset => {
+                state.offset_text = text;
+                self.sync_pattern_check_range(RangeInputMode::OffsetLength);
+            }
+            FillField::Length => {
+                state.length_text = text;
+                self.sync_pattern_check_range(RangeInputMode::OffsetLength);
+            }
+            FillField::Start => {
+                state.start_text = text;
+                self.sync_pattern_check_range(RangeInputMode::StartEnd);
+            }
+            FillField::End => {
+                state.end_text = text;
+                self.sync_pattern_check_range(RangeInputMode::StartEnd);
+            }
+            FillField::Value => {}
+        }
+    }
+
+    fn toggle_pattern_check_mode(&mut self) {
+        let Some(current) = self.pattern_check_dialog.as_ref().map(|state| state.mode) else {
+            return;
+        };
+        self.sync_pattern_check_range(current);
+        if let Some(state) = self.pattern_check_dialog.as_mut() {
+            state.mode = match current {
+                RangeInputMode::OffsetLength => RangeInputMode::StartEnd,
+                RangeInputMode::StartEnd => RangeInputMode::OffsetLength,
+            };
+        }
+    }
+
+    fn pattern_check_range_checked(&self) -> Result<ByteRange, String> {
+        let state = self
+            .pattern_check_dialog
+            .as_ref()
+            .ok_or_else(|| "图案检查范围无效".to_string())?;
+        validate_pattern_check_range(state, self.range_limit_len())
     }
 
     fn pattern_check_target(&self) -> Option<(ByteRange, MemoryPattern)> {
         let state = self.pattern_check_dialog.as_ref()?;
-        if state.dword && state.range.len % 4 != 0 {
+        let range = validate_pattern_check_range(state, self.range_limit_len()).ok()?;
+        if state.dword && range.len % 4 != 0 {
             return None;
         }
         let pattern = parse_pattern_value(state.dword, &state.value_text).ok()?;
-        Some((state.range, pattern))
+        Some((range, pattern))
     }
 
     fn pattern_dialog_closed(&mut self, result: ContentDialogResult) {
@@ -3265,6 +3440,148 @@ impl OmniProgApp {
         self.pattern_check_dialog = None;
         self.start_busy("图案检查");
         self.service.send(Command::PatternCheck { range, pattern });
+    }
+
+    fn open_pattern_fill_dialog(&mut self) {
+        if self.busy || !self.connected {
+            return;
+        }
+        let Some(chip) = self.selected_chip.as_ref() else {
+            return;
+        };
+        if !chip.writable {
+            self.local_error("Pattern 填充失败", "当前芯片不可写");
+            return;
+        }
+        let limit = self.range_limit_len();
+        let range = if let Some(range) = self.selected_buffer_selection_range() {
+            range
+        } else {
+            match self.parsed_range() {
+                Ok(range) => {
+                    if range.len == 0 {
+                        self.local_error("Pattern 填充失败", "Pattern 填充范围不能为空");
+                        return;
+                    }
+                    if let Err(err) = range.validate(limit, "Pattern 填充范围") {
+                        self.local_error("Pattern 填充失败", &err.to_string());
+                        return;
+                    }
+                    range
+                }
+                Err(err) => {
+                    self.local_error("Pattern 填充失败", &err);
+                    return;
+                }
+            }
+        };
+        let end = range
+            .end()
+            .unwrap_or(range.offset.saturating_add(range.len));
+        self.pattern_fill_dialog = Some(PatternFillDialogState {
+            mode: self.range_mode,
+            offset_text: format!("0x{:X}", range.offset),
+            length_text: format!("0x{:X}", range.len),
+            start_text: format!("0x{:X}", range.offset),
+            end_text: format!("0x{:X}", end),
+            pattern_text: "FF".into(),
+        });
+    }
+
+    fn sync_pattern_fill_range(&mut self, edited: RangeInputMode) {
+        let Some(state) = self.pattern_fill_dialog.as_mut() else {
+            return;
+        };
+        match edited {
+            RangeInputMode::OffsetLength => {
+                if let (Ok(offset), Ok(length)) =
+                    (parse_num(&state.offset_text), parse_num(&state.length_text))
+                    && let Some(end) = offset.checked_add(length)
+                {
+                    state.start_text = format!("0x{offset:X}");
+                    state.end_text = format!("0x{end:X}");
+                }
+            }
+            RangeInputMode::StartEnd => {
+                if let (Ok(start), Ok(end)) =
+                    (parse_num(&state.start_text), parse_num(&state.end_text))
+                    && end >= start
+                {
+                    state.offset_text = format!("0x{start:X}");
+                    state.length_text = format!("0x{:X}", end - start);
+                }
+            }
+        }
+    }
+
+    fn pattern_fill_field_changed(&mut self, field: FillField, text: String) {
+        let Some(state) = self.pattern_fill_dialog.as_mut() else {
+            return;
+        };
+        match field {
+            FillField::Offset => {
+                state.offset_text = text;
+                self.sync_pattern_fill_range(RangeInputMode::OffsetLength);
+            }
+            FillField::Length => {
+                state.length_text = text;
+                self.sync_pattern_fill_range(RangeInputMode::OffsetLength);
+            }
+            FillField::Start => {
+                state.start_text = text;
+                self.sync_pattern_fill_range(RangeInputMode::StartEnd);
+            }
+            FillField::End => {
+                state.end_text = text;
+                self.sync_pattern_fill_range(RangeInputMode::StartEnd);
+            }
+            FillField::Value => state.pattern_text = text,
+        }
+    }
+
+    fn toggle_pattern_fill_mode(&mut self) {
+        let Some(current) = self.pattern_fill_dialog.as_ref().map(|state| state.mode) else {
+            return;
+        };
+        self.sync_pattern_fill_range(current);
+        if let Some(state) = self.pattern_fill_dialog.as_mut() {
+            state.mode = match current {
+                RangeInputMode::OffsetLength => RangeInputMode::StartEnd,
+                RangeInputMode::StartEnd => RangeInputMode::OffsetLength,
+            };
+        }
+    }
+
+    fn pattern_fill_dialog_target(&self) -> Option<(ByteRange, Vec<u8>)> {
+        let state = self.pattern_fill_dialog.as_ref()?;
+        validate_pattern_fill_state(state, self.range_limit_len()).ok()
+    }
+
+    fn pattern_fill_dialog_closed(&mut self, result: ContentDialogResult) {
+        if result != ContentDialogResult::Primary {
+            self.pattern_fill_dialog = None;
+            self.push_log("已取消 Pattern 填充".into());
+            return;
+        }
+        let Some(state) = self.pattern_fill_dialog.take() else {
+            return;
+        };
+        let (range, pattern) = match validate_pattern_fill_state(&state, self.range_limit_len()) {
+            Ok(target) => target,
+            Err(err) => {
+                self.local_error("Pattern 填充失败", &err);
+                return;
+            }
+        };
+        let verify = self.verify_enabled;
+        let fast_verify = verify && self.can_fast_verify();
+        self.start_busy("Pattern 填充写入");
+        self.service.send(Command::PatternFill {
+            range,
+            pattern,
+            verify,
+            fast_verify,
+        });
     }
 
     fn fill_dialog_closed(&mut self, result: ContentDialogResult) {
@@ -3672,6 +3989,7 @@ impl OmniProgApp {
             self.save_range_dialog = None;
             self.load_at_offset_dialog = None;
             self.pattern_check_dialog = None;
+            self.pattern_fill_dialog = None;
             self.buffer_shrink = None;
             self.ch341a_1v8_warning = None;
             self.ext_dialog_open = false;
@@ -3936,6 +4254,7 @@ impl OmniProgApp {
             && self.confirm.is_none()
             && self.fill_dialog.is_none()
             && self.pattern_check_dialog.is_none()
+            && self.pattern_fill_dialog.is_none()
             && self.buffer_shrink.is_none()
             && self.ch341a_1v8_warning.is_none()
             && self.xtw_firmware_confirm.is_none()
@@ -4607,6 +4926,8 @@ impl OmniProgApp {
                 self.fill_dialog = None;
                 self.save_range_dialog = None;
                 self.load_at_offset_dialog = None;
+                self.pattern_check_dialog = None;
+                self.pattern_fill_dialog = None;
             }
             Event::BufferShrinkPrompt {
                 channel,
@@ -5181,6 +5502,7 @@ impl Component for OmniProgApp {
             save_range_dialog: None,
             load_at_offset_dialog: None,
             pattern_check_dialog: None,
+            pattern_fill_dialog: None,
             buffer_shrink: None,
             ch341a_1v8_warning: None,
             xtw_copy_direction: 0,
@@ -5907,7 +6229,11 @@ impl Component for OmniProgApp {
                 if self.busy || !self.connected || self.selected_chip.is_none() {
                     return;
                 }
-                match self.parsed_range() {
+                let range = match self.selected_buffer_selection_range() {
+                    Some(range) => Ok(range),
+                    None => self.parsed_range(),
+                };
+                match range {
                     Ok(range) => {
                         self.start_busy("查空");
                         self.service.send(Command::BlankCheck { range });
@@ -5916,6 +6242,10 @@ impl Component for OmniProgApp {
                 }
             }
             Message::OpenPatternCheck => self.open_pattern_check_dialog(),
+            Message::PatternRangeFieldChanged(field, text) => {
+                self.pattern_check_field_changed(field, text)
+            }
+            Message::TogglePatternRangeMode => self.toggle_pattern_check_mode(),
             Message::PatternDwordChanged(value) => {
                 if let Some(state) = self.pattern_check_dialog.as_mut() {
                     state.dword = value.unwrap_or(false);
@@ -5927,6 +6257,12 @@ impl Component for OmniProgApp {
                 }
             }
             Message::PatternDialogClosed(result) => self.pattern_dialog_closed(result),
+            Message::OpenPatternFill => self.open_pattern_fill_dialog(),
+            Message::PatternFillFieldChanged(field, text) => {
+                self.pattern_fill_field_changed(field, text)
+            }
+            Message::TogglePatternFillMode => self.toggle_pattern_fill_mode(),
+            Message::PatternFillDialogClosed(result) => self.pattern_fill_dialog_closed(result),
             Message::Verify => {
                 if self.busy
                     || !self.connected
@@ -6168,35 +6504,8 @@ impl Component for OmniProgApp {
                     Err(err) => self.local_error("范围无效", &err),
                 }
             }
-            Message::RequestErase => {
-                if self.busy || !self.connected || self.selected_chip.is_none() {
-                    return;
-                }
-                match self.parsed_range() {
-                    Ok(range) => {
-                        // Erase is literal: no default readback verification.
-                        let verify = false;
-                        let preserve_outside = false;
-                        self.pending_confirm = Some(PendingConfirm {
-                            action: ConfirmAction::Erase,
-                            range,
-                            verify,
-                            preserve_outside,
-                            differential: false,
-                            skip_blank: false,
-                        });
-                        self.service.send(Command::ConfirmRequest {
-                            action: ConfirmAction::Erase,
-                            range,
-                            preserve_outside,
-                            verify,
-                            differential: false,
-                            skip_blank: false,
-                        });
-                    }
-                    Err(err) => self.local_error("范围无效", &err),
-                }
-            }
+            Message::RequestErase => self.request_erase(false),
+            Message::RequestEraseSkipBlank => self.request_erase(true),
             Message::ConfirmClosed(result) => {
                 let Some(confirm) = self.confirm.take() else {
                     return;
@@ -6219,11 +6528,16 @@ impl Component for OmniProgApp {
                             });
                         }
                         ConfirmAction::Erase => {
-                            self.start_busy("擦除");
+                            self.start_busy(if confirm.skip_blank {
+                                "跳空擦除"
+                            } else {
+                                "擦除"
+                            });
                             self.service.send(Command::Erase {
                                 range: confirm.range,
                                 verify: confirm.verify,
                                 preserve_outside: confirm.preserve_outside,
+                                skip_blank: confirm.skip_blank,
                             });
                         }
                     }
@@ -7381,15 +7695,32 @@ impl Component for OmniProgApp {
                 context.message(Message::RequestWrite),
             )
             .into(),
-            tinted_tool_button(
-                Symbol::Delete,
-                "擦除",
-                ButtonTone::Red,
-                dark,
-                can_modify,
-                context.message(Message::RequestErase),
-            )
-            .into(),
+            {
+                let erase_menu = Menu::new(
+                    [
+                        MenuItem::item("skip_blank_erase", i18n::tr("跳空擦除")),
+                        MenuItem::item("pattern_fill", i18n::tr("Pattern 填充")),
+                    ],
+                    context.callback(|key: Key| match key.as_str() {
+                        Some("skip_blank_erase") => Message::RequestEraseSkipBlank,
+                        Some("pattern_fill") => Message::OpenPatternFill,
+                        _ => Message::DismissInfo,
+                    }),
+                );
+                Border::new()
+                    .content(
+                        tinted_tool_button(
+                            Symbol::Delete,
+                            "擦除",
+                            ButtonTone::Red,
+                            dark,
+                            can_modify,
+                            context.message(Message::RequestErase),
+                        )
+                        .tooltip(i18n::tr("左键执行擦除；右键打开跳空擦除 / Pattern 填充")),
+                    )
+                    .menu(erase_menu)
+            },
             colored_tool_button(
                 Symbol::Stop,
                 "停止",
@@ -8763,14 +9094,16 @@ impl Component for OmniProgApp {
                 (ConfirmAction::Write, true, false) => "确认差分写入",
                 (ConfirmAction::Write, false, true) => "确认跳空写入",
                 (ConfirmAction::Write, false, false) => "确认写入",
-                (ConfirmAction::Erase, _, _) => "确认擦除",
+                (ConfirmAction::Erase, _, true) => "确认跳空擦除",
+                (ConfirmAction::Erase, _, false) => "确认擦除",
             };
             let primary = match (confirm.action, confirm.differential, confirm.skip_blank) {
                 (ConfirmAction::Write, true, true) => "执行跳空+差分写入",
                 (ConfirmAction::Write, true, false) => "执行差分写入",
                 (ConfirmAction::Write, false, true) => "执行跳空写入",
                 (ConfirmAction::Write, false, false) => "执行写入",
-                (ConfirmAction::Erase, _, _) => "执行擦除",
+                (ConfirmAction::Erase, _, true) => "执行跳空擦除",
+                (ConfirmAction::Erase, _, false) => "执行擦除",
             };
             let dialog = ContentDialog::new()
                 .is_open(true)
@@ -8797,18 +9130,83 @@ impl Component for OmniProgApp {
                 .on_closed(context.callback(Message::ConfirmClosed));
             root.content_dialog(dialog)
         } else if let Some(pattern) = &self.pattern_check_dialog {
+            let range_result = self.pattern_check_range_checked();
             let target = self.pattern_check_target();
             let valid = target.is_some();
             let mut children: Vec<View> = Vec::new();
             children.push(
-                small_text(format!(
-                    "检查范围: 0x{:X} - 0x{:X}（{} 字节）。默认取当前选区；没有选区时取自范围输入。",
-                    pattern.range.offset,
-                    pattern.range.end().unwrap_or(pattern.range.offset),
-                    pattern.range.len
-                ))
-                .foreground(muted_color(dark))
-                .into(),
+                small_text("检查范围默认取当前缓冲区选区；也可在此修改（支持 0x 十六进制、十进制及 KiB / MiB 单位）。")
+                    .foreground(muted_color(dark))
+                    .into(),
+            );
+            let (
+                mode_label,
+                first_label,
+                second_label,
+                first_text,
+                second_text,
+                first_field,
+                second_field,
+            ) = match pattern.mode {
+                RangeInputMode::OffsetLength => (
+                    "偏移 / 长度 ⇄",
+                    "偏移",
+                    "长度",
+                    pattern.offset_text.clone(),
+                    pattern.length_text.clone(),
+                    FillField::Offset,
+                    FillField::Length,
+                ),
+                RangeInputMode::StartEnd => (
+                    "起点 / 终点 ⇄",
+                    "起始",
+                    "终点",
+                    pattern.start_text.clone(),
+                    pattern.end_text.clone(),
+                    FillField::Start,
+                    FillField::End,
+                ),
+            };
+            children.push(
+                Button::new()
+                    .style(ButtonStyle::Subtle)
+                    .automation_name("切换图案检查范围模式")
+                    .content(TextBlock::new().text(i18n::tr(mode_label)).font_size(11.0))
+                    .height(28.0)
+                    .padding(Thickness::xy(8.0, 3.0))
+                    .on_click(context.message(Message::TogglePatternRangeMode))
+                    .into(),
+            );
+            children.push(
+                Grid::new()
+                    .columns([
+                        GridLength::Pixel(52.0),
+                        GridLength::Pixel(150.0),
+                        GridLength::Pixel(52.0),
+                        GridLength::Pixel(150.0),
+                    ])
+                    .column_spacing(6.0)
+                    .children((
+                        compact_label(first_label).grid_column(0),
+                        TextBox::new()
+                            .text(first_text)
+                            .width(150.0)
+                            .automation_name(format!("图案检查{first_label}"))
+                            .on_text_changed(context.callback(move |v: Rc<str>| {
+                                Message::PatternRangeFieldChanged(first_field, v.to_string())
+                            }))
+                            .grid_column(1),
+                        compact_label(second_label).grid_column(2),
+                        TextBox::new()
+                            .text(second_text)
+                            .width(150.0)
+                            .automation_name(format!("图案检查{second_label}"))
+                            .on_text_changed(context.callback(move |v: Rc<str>| {
+                                Message::PatternRangeFieldChanged(second_field, v.to_string())
+                            }))
+                            .grid_column(3),
+                    ))
+                    .into(),
             );
             children.push(
                 CheckBox::new()
@@ -8851,31 +9249,34 @@ impl Component for OmniProgApp {
                     ))
                     .into(),
             );
-            let summary = match target {
-                Some((_, MemoryPattern::Byte(value))) => format!(
+            let summary = match (&target, &range_result) {
+                (Some((range, MemoryPattern::Byte(value))), _) => format!(
                     "将检查 0x{:X}..0x{:X}（{} 字节）内每个字节是否都为 0x{value:02X}。",
-                    pattern.range.offset,
-                    pattern.range.end().unwrap_or(pattern.range.offset),
-                    pattern.range.len
+                    range.offset,
+                    range.end().unwrap_or(range.offset),
+                    range.len
                 ),
-                Some((_, MemoryPattern::Dword(value))) => {
+                (Some((range, MemoryPattern::Dword(value))), _) => {
                     let bytes = value.to_le_bytes();
                     format!(
                         "将检查 0x{:X}..0x{:X}（{} 字节）内每 4 字节是否都为小端 DWORD 0x{value:08X}（内存字节 {:02X} {:02X} {:02X} {:02X}）。",
-                        pattern.range.offset,
-                        pattern.range.end().unwrap_or(pattern.range.offset),
-                        pattern.range.len,
+                        range.offset,
+                        range.end().unwrap_or(range.offset),
+                        range.len,
                         bytes[0],
                         bytes[1],
                         bytes[2],
                         bytes[3]
                     )
                 }
-                None if pattern.dword && pattern.range.len % 4 != 0 => {
+                (None, Err(err)) => format!("无法检查：{err}"),
+                (None, Ok(range)) if pattern.dword && range.len % 4 != 0 => {
                     "DWORD 检查要求范围长度为 4 的倍数。".into()
                 }
-                None => "图案值无效：字节模式输入 1-2 位十六进制，DWORD 模式输入 1-8 位十六进制。"
-                    .into(),
+                (None, _) => {
+                    "图案值无效：字节模式输入 1-2 位十六进制，DWORD 模式输入 1-8 位十六进制。"
+                        .into()
+                }
             };
             children.push(
                 TextBlock::new()
@@ -8901,9 +9302,163 @@ impl Component for OmniProgApp {
                     StackPanel::new()
                         .spacing(8.0)
                         .children(children)
-                        .width(430.0),
+                        .width(470.0),
                 )
                 .on_closed(context.callback(Message::PatternDialogClosed));
+            root.content_dialog(dialog)
+        } else if let Some(pattern_fill) = &self.pattern_fill_dialog {
+            let range_result = validate_pattern_fill_range(pattern_fill, self.range_limit_len());
+            let target = self.pattern_fill_dialog_target();
+            let valid = target.is_some();
+            let mut children: Vec<View> = Vec::new();
+            children.push(
+                small_text("填充范围默认取当前缓冲区选区；也可在此修改。Pattern 从起点开始循环写入，范围外数据自动保留。")
+                    .foreground(muted_color(dark))
+                    .into(),
+            );
+            let (
+                mode_label,
+                first_label,
+                second_label,
+                first_text,
+                second_text,
+                first_field,
+                second_field,
+            ) = match pattern_fill.mode {
+                RangeInputMode::OffsetLength => (
+                    "偏移 / 长度 ⇄",
+                    "偏移",
+                    "长度",
+                    pattern_fill.offset_text.clone(),
+                    pattern_fill.length_text.clone(),
+                    FillField::Offset,
+                    FillField::Length,
+                ),
+                RangeInputMode::StartEnd => (
+                    "起点 / 终点 ⇄",
+                    "起始",
+                    "终点",
+                    pattern_fill.start_text.clone(),
+                    pattern_fill.end_text.clone(),
+                    FillField::Start,
+                    FillField::End,
+                ),
+            };
+            children.push(
+                Button::new()
+                    .style(ButtonStyle::Subtle)
+                    .automation_name("切换 Pattern 填充范围模式")
+                    .content(TextBlock::new().text(i18n::tr(mode_label)).font_size(11.0))
+                    .height(28.0)
+                    .padding(Thickness::xy(8.0, 3.0))
+                    .on_click(context.message(Message::TogglePatternFillMode))
+                    .into(),
+            );
+            children.push(
+                Grid::new()
+                    .columns([
+                        GridLength::Pixel(52.0),
+                        GridLength::Pixel(150.0),
+                        GridLength::Pixel(52.0),
+                        GridLength::Pixel(150.0),
+                    ])
+                    .column_spacing(6.0)
+                    .children((
+                        compact_label(first_label).grid_column(0),
+                        TextBox::new()
+                            .text(first_text)
+                            .width(150.0)
+                            .automation_name(format!("Pattern 填充{first_label}"))
+                            .on_text_changed(context.callback(move |v: Rc<str>| {
+                                Message::PatternFillFieldChanged(first_field, v.to_string())
+                            }))
+                            .grid_column(1),
+                        compact_label(second_label).grid_column(2),
+                        TextBox::new()
+                            .text(second_text)
+                            .width(150.0)
+                            .automation_name(format!("Pattern 填充{second_label}"))
+                            .on_text_changed(context.callback(move |v: Rc<str>| {
+                                Message::PatternFillFieldChanged(second_field, v.to_string())
+                            }))
+                            .grid_column(3),
+                    ))
+                    .into(),
+            );
+            children.push(
+                Grid::new()
+                    .columns([
+                        GridLength::Pixel(104.0),
+                        GridLength::Pixel(150.0),
+                        GridLength::STAR,
+                    ])
+                    .column_spacing(6.0)
+                    .children((
+                        compact_label("Pattern (HEX)").grid_column(0),
+                        TextBox::new()
+                            .text(pattern_fill.pattern_text.clone())
+                            .width(150.0)
+                            .automation_name("Pattern 填充值")
+                            .on_text_changed(context.callback(|v: Rc<str>| {
+                                Message::PatternFillFieldChanged(FillField::Value, v.to_string())
+                            }))
+                            .grid_column(1),
+                        TextBlock::new()
+                            .text(i18n::tr(
+                                "1-64 字节循环写入，例如 FF、AA55 或 AA 55 55 AA（0x 前缀可选）",
+                            ))
+                            .font_size(10.5)
+                            .foreground(muted_color(dark))
+                            .text_wrapping(TextWrapping::Wrap)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .grid_column(2),
+                    ))
+                    .into(),
+            );
+            let summary = match &target {
+                Some((range, pattern)) => format!(
+                    "将写入 0x{:X}..0x{:X}（{} 字节）：循环填充 {}（{} 字节图案），差分 RMW 保留范围外数据。",
+                    range.offset,
+                    range.end().unwrap_or(range.offset),
+                    range.len,
+                    pattern_preview(pattern),
+                    pattern.len()
+                ),
+                None => match &range_result {
+                    Err(err) => format!("无法填充：{err}"),
+                    Ok(_) => {
+                        "Pattern 输入无效：请输入 1-64 字节十六进制，例如 FF、AA55 或 AA 55 55 AA。"
+                            .into()
+                    }
+                },
+            };
+            children.push(
+                TextBlock::new()
+                    .text(i18n::string(&summary))
+                    .font_size(11.0)
+                    .foreground(if valid {
+                        muted_color(dark)
+                    } else {
+                        log_color(LogKind::Error, dark).unwrap_or_else(|| muted_color(dark))
+                    })
+                    .text_wrapping(TextWrapping::Wrap)
+                    .into(),
+            );
+            let dialog = ContentDialog::new()
+                .is_open(true)
+                .title(i18n::tr("Pattern 填充"))
+                .primary_button_text(i18n::tr("填充"))
+                .close_button_text(i18n::tr("取消"))
+                .default_button(ContentDialogButton::None)
+                .resource_overrides(dialog_tones.clone())
+                .is_primary_button_enabled(valid)
+                .content(
+                    StackPanel::new()
+                        .spacing(8.0)
+                        .children(children)
+                        .width(470.0),
+                )
+                .on_closed(context.callback(Message::PatternFillDialogClosed));
             root.content_dialog(dialog)
         } else if let Some(load) = &self.load_at_offset_dialog {
             let buffer_len = self
@@ -13070,6 +13625,101 @@ fn parse_pattern_value(dword: bool, text: &str) -> Result<MemoryPattern, String>
     }
 }
 
+fn validate_pattern_check_range(
+    state: &PatternCheckDialogState,
+    buffer_len: u64,
+) -> Result<ByteRange, String> {
+    if buffer_len == 0 {
+        return Err("缓冲区不可用".into());
+    }
+    let (first, second) = match state.mode {
+        RangeInputMode::OffsetLength => (&state.offset_text, &state.length_text),
+        RangeInputMode::StartEnd => (&state.start_text, &state.end_text),
+    };
+    let range = parse_range_inputs(state.mode, first, second)?;
+    range
+        .validate(buffer_len, "图案检查")
+        .map_err(|err| err.to_string())?;
+    Ok(range)
+}
+
+fn validate_pattern_fill_range(
+    state: &PatternFillDialogState,
+    buffer_len: u64,
+) -> Result<ByteRange, String> {
+    if buffer_len == 0 {
+        return Err("缓冲区不可用".into());
+    }
+    let (first, second) = match state.mode {
+        RangeInputMode::OffsetLength => (&state.offset_text, &state.length_text),
+        RangeInputMode::StartEnd => (&state.start_text, &state.end_text),
+    };
+    let range = parse_range_inputs(state.mode, first, second)?;
+    range
+        .validate(buffer_len, "Pattern 填充")
+        .map_err(|err| err.to_string())?;
+    Ok(range)
+}
+
+fn validate_pattern_fill_state(
+    state: &PatternFillDialogState,
+    buffer_len: u64,
+) -> Result<(ByteRange, Vec<u8>), String> {
+    let range = validate_pattern_fill_range(state, buffer_len)?;
+    let pattern = parse_pattern_fill_bytes(&state.pattern_text)?;
+    Ok((range, pattern))
+}
+
+fn parse_pattern_fill_bytes(text: &str) -> Result<Vec<u8>, String> {
+    let mut hex = String::new();
+    for token in
+        text.split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | ';' | '-' | ':' | '_'))
+    {
+        if token.is_empty() {
+            continue;
+        }
+        let token = token
+            .strip_prefix("0x")
+            .or_else(|| token.strip_prefix("0X"))
+            .unwrap_or(token);
+        if token.is_empty() || !token.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            return Err(format!("无效的 Pattern 字节: {token}"));
+        }
+        hex.push_str(token);
+    }
+    if hex.is_empty() {
+        return Err("Pattern 不能为空".into());
+    }
+    if hex.len() % 2 != 0 {
+        return Err("Pattern 字节必须为 1-2 位十六进制".into());
+    }
+    if hex.len() / 2 > 64 {
+        return Err("Pattern 长度必须为 1-64 字节".into());
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().chunks(2) {
+        let pair = std::str::from_utf8(pair).expect("ASCII hex");
+        bytes.push(
+            u8::from_str_radix(pair, 16).map_err(|_| format!("无效的 Pattern 字节: {pair}"))?,
+        );
+    }
+    Ok(bytes)
+}
+
+fn pattern_preview(pattern: &[u8]) -> String {
+    let shown = pattern
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if pattern.len() > 16 {
+        format!("{shown} …")
+    } else {
+        shown
+    }
+}
+
 fn parse_fill_byte(text: &str) -> Result<u8, String> {
     let trimmed = text.trim();
     let value = trimmed
@@ -13543,6 +14193,65 @@ mod tests {
             ),
             0
         );
+    }
+
+    #[test]
+    fn pattern_fill_parser_accepts_byte_sequences_and_rejects_invalid() {
+        assert_eq!(parse_pattern_fill_bytes("FF"), Ok(vec![0xFF]));
+        assert_eq!(parse_pattern_fill_bytes("AA55"), Ok(vec![0xAA, 0x55]));
+        assert_eq!(
+            parse_pattern_fill_bytes("0xAA, 0x55-55:AA_01 02"),
+            Ok(vec![0xAA, 0x55, 0x55, 0xAA, 0x01, 0x02])
+        );
+        assert!(parse_pattern_fill_bytes("").is_err());
+        assert!(parse_pattern_fill_bytes("   ").is_err());
+        assert!(parse_pattern_fill_bytes("GG").is_err());
+        assert!(parse_pattern_fill_bytes("AA 55 A").is_err());
+        assert!(parse_pattern_fill_bytes("A").is_err());
+        assert!(parse_pattern_fill_bytes("AA".repeat(65).as_str()).is_err());
+    }
+
+    #[test]
+    fn pattern_dialog_range_validation_syncs_pairs_and_checks_limits() {
+        let fill = PatternFillDialogState {
+            mode: RangeInputMode::StartEnd,
+            offset_text: "0x10".into(),
+            length_text: "0x20".into(),
+            start_text: "0x10".into(),
+            end_text: "0x30".into(),
+            pattern_text: "AA 55".into(),
+        };
+        assert_eq!(
+            validate_pattern_fill_state(&fill, 0x100),
+            Ok((ByteRange::new(0x10, 0x20), vec![0xAA, 0x55]))
+        );
+        let invalid = PatternFillDialogState {
+            end_text: "0x101".into(),
+            ..fill.clone()
+        };
+        assert!(validate_pattern_fill_state(&invalid, 0x100).is_err());
+        let check = PatternCheckDialogState {
+            mode: RangeInputMode::OffsetLength,
+            offset_text: "0x20".into(),
+            length_text: "0x10".into(),
+            start_text: "0x20".into(),
+            end_text: "0x30".into(),
+            dword: true,
+            value_text: "12345678".into(),
+        };
+        assert_eq!(
+            validate_pattern_check_range(&check, 0x100),
+            Ok(ByteRange::new(0x20, 0x10))
+        );
+        assert_eq!(
+            parse_range_inputs(RangeInputMode::StartEnd, &check.start_text, &check.end_text),
+            Ok(ByteRange::new(0x20, 0x10))
+        );
+        let bad = PatternCheckDialogState {
+            length_text: "0x0".into(),
+            ..check
+        };
+        assert!(validate_pattern_check_range(&bad, 0x100).is_err());
     }
 
     #[test]

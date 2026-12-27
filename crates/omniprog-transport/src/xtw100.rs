@@ -1059,11 +1059,53 @@ impl Programmer for Xtw100Programmer {
             if range.offset == 0 && range.len == chip.size_bytes {
                 return self.erase_spi_chip(chip, &params, cancel, progress);
             }
-            return Err(Error::Unsupported(format!(
-                "XTW100 固件只提供整片擦除命令，无法只擦除 0x{:X}..0x{:X}；需要局部擦除时请先整片擦除再全量写入",
-                range.offset,
-                range.end().unwrap_or_default()
-            )));
+            // The firmware only exposes whole-chip erase. Fall back to
+            // writing 0xFF over the requested range with a whole-chip RMW:
+            // keep the rest of the chip in host memory, erase the chip, then
+            // program back every non-0xFF page run. Page alignment preserves
+            // bytes outside the requested range.
+            let full = ByteRange::new(0, chip.size_bytes);
+            let mut image = self.read_range(chip, full, cancel, Phase::Reading, &mut |_| {})?;
+            let start = usize::try_from(range.offset)
+                .map_err(|_| Error::InvalidArgument("XTW100 erase range offset overflow".into()))?;
+            let end = usize::try_from(range.offset + range.len)
+                .map_err(|_| Error::InvalidArgument("XTW100 erase range end overflow".into()))?;
+            if end > image.len() {
+                return Err(Error::InvalidArgument(
+                    "XTW100 erase range exceeds chip size".into(),
+                ));
+            }
+            image[start..end].fill(0xFF);
+            self.erase_spi_chip(chip, &params, cancel, &mut |_| {})?;
+            let page = usize::from(params.page_size);
+            let mut index = 0usize;
+            while index < image.len() {
+                let page_end = (index + page).min(image.len());
+                if image[index..page_end].iter().all(|byte| *byte == 0xFF) {
+                    index = page_end;
+                    continue;
+                }
+                let run_start = index;
+                while index < image.len() {
+                    let next = (index + page).min(image.len());
+                    if image[index..next].iter().all(|byte| *byte == 0xFF) {
+                        break;
+                    }
+                    index = next;
+                }
+                cancel.checkpoint()?;
+                let run_range = ByteRange::new(run_start as u64, (index - run_start) as u64);
+                self.write_range(
+                    chip,
+                    run_range,
+                    &image[run_start..index],
+                    cancel,
+                    Phase::Erasing,
+                    &mut |_| {},
+                )?;
+            }
+            progress(Progress::new(Phase::Erasing, range.len, range.len));
+            return Ok(());
         }
         // 24-series erase is a page write of 0xFF, which the normal write
         // path already does for any range.
