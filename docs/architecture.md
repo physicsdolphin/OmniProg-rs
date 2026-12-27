@@ -176,7 +176,7 @@ paths.
   for required binaries/licenses and forbidden firmware or private paths.
 - GitHub Actions on this branch runs formatting, clippy, tests, database and
   license checks on native Linux x64/arm64 and macOS x64/arm64 runners
-  (`ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15-intel`, `macos-15`), native
+  (`ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-26-intel`, `macos-26`), native
   Linux/macOS release builds, the Linux Xvfb GUI smoke test, and all four
   architecture packages on `vX.Y.Z-cross` tags.
 

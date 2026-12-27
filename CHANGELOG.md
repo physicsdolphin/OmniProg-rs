@@ -4,6 +4,9 @@
 
 - CI and release workflows now split independent lint, test, per-architecture
   release-build and packaging jobs so Linux/macOS x64/arm64 jobs run in parallel.
+- macOS CI and release packaging now target the standard macOS 26 runners
+  (`macos-26-intel` and `macos-26`); CI cancels superseded/duplicate runs on
+  the same branch and skips docs-only changes.
 - Synced the cross-platform branch core, transport, engine, CLI, testkit and
   chip database with `main` 0.2.0: new database chip families (25xx/95xx SPI
   EEPROM, 45xx DataFlash, SWD ARM; operated by the Windows-only XTW-3

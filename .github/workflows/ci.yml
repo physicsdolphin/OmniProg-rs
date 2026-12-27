@@ -6,15 +6,24 @@ name: CI (Linux/macOS workbench)
 on:
   push:
     branches: [feat/cross-platform-native]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'licenses/**'
   pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'licenses/**'
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# Avoid piling up superseded CI runs (macOS runners are concurrency-limited).
+# Avoid duplicate push/PR runs and superseded runs (macOS runners are
+# concurrency-limited).
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: true
 
 env:
@@ -30,7 +39,7 @@ jobs:
           - label: Linux
             os: ubuntu-24.04
           - label: macOS
-            os: macos-15
+            os: macos-26
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -84,9 +93,9 @@ jobs:
           - label: Linux arm64
             os: ubuntu-24.04-arm
           - label: macOS x64
-            os: macos-15-intel
+            os: macos-26-intel
           - label: macOS arm64
-            os: macos-15
+            os: macos-26
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -122,9 +131,9 @@ jobs:
           - label: Linux arm64
             os: ubuntu-24.04-arm
           - label: macOS x64
-            os: macos-15-intel
+            os: macos-26-intel
           - label: macOS arm64
-            os: macos-15
+            os: macos-26
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
