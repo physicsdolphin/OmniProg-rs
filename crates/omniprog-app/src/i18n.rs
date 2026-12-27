@@ -411,6 +411,11 @@ const ENTRIES: &[(&str, &str)] = &[
     ("CH341A 3.3V 配置", "CH341A 3.3V Profile"),
     ("CH341A 5V 配置", "CH341A 5V Profile"),
     ("CH347 (WCH 驱动)", "CH347 (WCH driver)"),
+    ("CH347 SPI 模式 3 警告", "CH347 SPI Mode 3 Warning"),
+    (
+        "CH347 SPI 速率（最高 30 MHz 起逐档二分，最低 468.75 kHz；读取/写入翻倍可升一档至 60 MHz）",
+        "CH347 SPI speed (up to 30 MHz in 2x steps down to 468.75 kHz; Read/Write Boost can step up to 60 MHz)",
+    ),
     (
         "DWORD 图案值不能超过 8 位十六进制",
         "DWORD pattern must be at most 8 hex digits",
@@ -531,6 +536,10 @@ const ENTRIES: &[(&str, &str)] = &[
     ),
     ("SPI NOR 无响应", "SPI NOR is not responding"),
     (
+        "SPI 模式由 CPOL（时钟空闲电平）和 CPHA（采样边沿）决定：Mode 0 = CPOL 0 / CPHA 0（默认，最通用）；Mode 1 = CPOL 0 / CPHA 1；Mode 2 = CPOL 1 / CPHA 0；Mode 3 = CPOL 1 / CPHA 1（CH347T 上部分写操作可能异常）。SPI NOR 通常兼容 Mode 0 和 Mode 3。",
+        "SPI mode is set by CPOL (clock idle level) and CPHA (sampling edge): Mode 0 = CPOL 0 / CPHA 0 (default, most compatible); Mode 1 = CPOL 0 / CPHA 1; Mode 2 = CPOL 1 / CPHA 0; Mode 3 = CPOL 1 / CPHA 1 (some CH347T writes can fail). SPI NOR normally supports Mode 0 and Mode 3.",
+    ),
+    (
         "SPI 自动训练: 参考段 0x{:X} - 0x{:X}，CRC32=0x{:08X}",
         "SPI Auto Train: reference range 0x{:X} - 0x{:X}, CRC32=0x{:08X}",
     ),
@@ -559,6 +568,10 @@ const ENTRIES: &[(&str, &str)] = &[
         "SPI Auto Train complete: highest stable mode 18 MHz + Read Boost (36 MHz), selected automatically",
     ),
     (
+        "SPI 自动训练完成: 最高稳定配置 30 MHz + 读取翻倍（60 MHz），已自动选择",
+        "SPI Auto Train complete: highest stable mode 30 MHz + Read Boost (60 MHz), selected automatically",
+    ),
+    (
         "SPI 训练 36 MHz（18 MHz + 读取翻倍）: 失败（{error}），使用 18 MHz 基础挡位",
         "SPI training 36 MHz (18 MHz + Read Boost): failed ({error}); using 18 MHz baseline",
     ),
@@ -583,8 +596,8 @@ const ENTRIES: &[(&str, &str)] = &[
         "SPI training 36 MHz (18 MHz + Read Boost): passed ({matched_reads}/{total_reads} matching reads, host compensation effective)",
     ),
     (
-        "SPI 训练 {}: 失败（{error}），停止继续升频",
-        "SPI training {}: failed ({error}); stopping frequency increase",
+        "SPI 训练 60 MHz（30 MHz + 读取翻倍）: 跳过（30 MHz 基础挡位未通过）",
+        "SPI training 60 MHz (30 MHz + Read Boost): skipped (30 MHz baseline failed)",
     ),
     (
         "SPI 训练 {}: 失败（{error}），继续测试下一档",
@@ -607,6 +620,7 @@ const ENTRIES: &[(&str, &str)] = &[
         "SPI2（通道 1） → SPI1（通道 0）",
         "SPI2 (channel 1) → SPI1 (channel 0)",
     ),
+    ("SPI模式", "SPI Mode"),
     ("SPI自动训练", "SPI Auto Train"),
     ("SPI训练失败", "SPI training failed"),
     ("SPI训练完成", "SPI training complete"),
@@ -1231,8 +1245,16 @@ const ENTRIES: &[(&str, &str)] = &[
         "Switching to 18 MHz; Read Boost is enabled → 36 MHz read-data phase.",
     ),
     (
+        "即将切换到 SPI 速率 30 MHz；当前已勾选“读取翻倍” → 读取阶段 60 MHz。",
+        "Switching to SPI speed 30 MHz; Read Boost is already checked -> 60 MHz read phase.",
+    ),
+    (
         "即将开启“读取翻倍”：SPI 速率 18 MHz + 读取翻倍 → 读数据阶段 36 MHz。",
         "Enabling Read Boost: 18 MHz SPI + Read Boost → 36 MHz read-data phase.",
+    ),
+    (
+        "即将开启“读取翻倍”：SPI 速率 30 MHz + 读取翻倍 → 读取阶段 60 MHz。",
+        "Enabling Read Boost: SPI speed 30 MHz + Read Boost -> 60 MHz read phase.",
     ),
     ("厂商", "Vendor"),
     ("厂商 / 型号", "Vendor / Model"),
@@ -1312,6 +1334,14 @@ const ENTRIES: &[(&str, &str)] = &[
         "Pattern check range cannot be empty",
     ),
     ("图案检查通过（全为 {}）", "Pattern check passed (all {})"),
+    (
+        "在写入/擦除阶段将 SPI 时钟升一档（2×，例如 30 MHz → 60 MHz）；读回校验仍使用当前基础速率",
+        "Step the SPI clock up one step (2x, e.g. 30 MHz -> 60 MHz) during program/erase phases; readback verification stays at the base speed",
+    ),
+    (
+        "在数据读取阶段将 SPI 时钟升一档（2×，例如 30 MHz → 60 MHz）；CH347T 在 60 MHz 读取时可能偶发采样误码，建议先运行自动训练验证",
+        "Step the SPI clock up one step (2x, e.g. 30 MHz -> 60 MHz) during data reads; CH347T 60 MHz reads can show sporadic sampling errors, so run Auto Train first",
+    ),
     ("地址", "Address"),
     ("地址 (HEX)", "Address (HEX)"),
     (
@@ -1601,8 +1631,20 @@ const ENTRIES: &[(&str, &str)] = &[
         "已取消切换到 18 MHz（保持原 SPI 速率）",
         "Switch to 18 MHz cancelled (keeping current SPI speed)",
     ),
+    (
+        "已取消切换到 30 MHz（保持原 SPI 速率）",
+        "Cancelled switching to 30 MHz (keeping the previous SPI speed)",
+    ),
     ("已取消图案检查", "Pattern check cancelled"),
     ("已取消填充", "Fill cancelled"),
+    (
+        "已取消开启 CH347 读取翻倍",
+        "Cancelled enabling CH347 Read Boost",
+    ),
+    (
+        "已取消开启 CH347 读取翻倍：当前状态已变化",
+        "Cancelled enabling CH347 Read Boost: current state changed",
+    ),
     (
         "已取消开启 XTW-5 读取翻倍",
         "XTW-5 Read Boost enable cancelled",
@@ -1648,6 +1690,10 @@ const ENTRIES: &[(&str, &str)] = &[
         "已接受 36 MHz 读取风险；主机会在读取时自动校准并补偿 1-bit 对齐",
         "Accepted 36 MHz read risk; the host will calibrate and compensate 1-bit alignment on reads",
     ),
+    (
+        "已接受 CH347 60 MHz 读取风险；读取阶段将使用翻倍时钟（建议先运行自动训练验证）",
+        "Accepted CH347 60 MHz read risk; reads will use the boosted clock (run Auto Train first to validate)",
+    ),
     ("已擦除", "Erased"),
     ("已断开编程器", "Disconnected from programmer"),
     ("已暂停", "Paused"),
@@ -1659,6 +1705,10 @@ const ENTRIES: &[(&str, &str)] = &[
     ),
     ("已连接", "Connected"),
     ("已连接 {summary}", "Connected: {summary}"),
+    (
+        "已选择 CH347 SPI 模式 {}，连接后应用",
+        "Selected CH347 SPI mode {}; it will be applied on connect",
+    ),
     (
         "已选择 XTW-3 烧录模式 {}，连接后应用",
         "Selected XTW-3 socket mode {}; it will be applied on connect",
@@ -1706,6 +1756,14 @@ const ENTRIES: &[(&str, &str)] = &[
     ),
     ("开始刷写", "Flash"),
     ("开始自动", "Start Auto"),
+    (
+        "当前 CH347 后端不支持写入翻倍",
+        "Current CH347 backend does not support Write Boost",
+    ),
+    (
+        "当前 CH347 后端不支持读取翻倍",
+        "Current CH347 backend does not support Read Boost",
+    ),
     (
         "当前 XTW-5 固件不支持写入翻倍（需要带 .8B/.8S/.8R/.8C/.8K/.8P 标记的 v14+ 固件）",
         "Current XTW-5 firmware does not support Write Boost (requires v14+ with .8B/.8S/.8R/.8C/.8K/.8P)",
@@ -1793,6 +1851,10 @@ const ENTRIES: &[(&str, &str)] = &[
         "Current programmer does not support SPI VCC override",
     ),
     (
+        "当前编程器不支持 SPI 模式选择",
+        "Current programmer does not support SPI mode selection",
+    ),
+    (
         "当前编程器不支持 SPI 通道选择",
         "Current programmer does not support SPI channel selection",
     ),
@@ -1823,12 +1885,24 @@ const ENTRIES: &[(&str, &str)] = &[
     ),
     ("当前范围无效: {err}", "Invalid current range: {err}"),
     (
+        "当前连接不支持 CH347 SPI 模式选择",
+        "The current connection does not support CH347 SPI mode selection",
+    ),
+    (
         "当前连接不支持 XTW-5 SPI VCC 覆盖（仅 XTW-5 后端可用）",
         "The current connection does not support XTW-5 SPI VCC override (XTW-5 backend only)",
     ),
     (
         "当前连接的编程器不支持 SPI 自动训练（仅 XTW-5 / XTW100 / CH347 / EZP2025）",
         "Connected programmer does not support SPI Auto Train (XTW-5 / XTW100 / CH347 / EZP2025 only)",
+    ),
+    (
+        "当前连接的编程器不支持写入翻倍",
+        "Current programmer does not support Write Boost",
+    ),
+    (
+        "当前连接的编程器不支持读取翻倍",
+        "Current programmer does not support Read Boost",
     ),
     (
         "当前连接的编程器不是 XTW-3，无法执行 XTW-3 固件更新",
@@ -2287,6 +2361,10 @@ const ENTRIES: &[(&str, &str)] = &[
     ("正在写入", "Writing"),
     ("正在切换", "Switching"),
     (
+        "正在切换 CH347 SPI 模式: {}",
+        "Switching CH347 SPI mode: {}",
+    ),
+    (
         "正在切换 XTW-3 烧录模式: {}",
         "Switching XTW-3 socket mode: {}",
     ),
@@ -2674,6 +2752,7 @@ const ENTRIES: &[(&str, &str)] = &[
         "Offline · Auto Detect or select interface/profile, then Connect",
     ),
     ("设置 SPI VCC 失败", "Failed to set SPI VCC"),
+    ("设置SPI模式失败", "Failed to set SPI mode"),
     ("设置写入翻倍失败", "Failed to set write boost"),
     ("设置编程速度失败", "Failed to set programming speed"),
     ("设置读取翻倍失败", "Failed to set read boost"),
@@ -2853,6 +2932,10 @@ const ENTRIES: &[(&str, &str)] = &[
         "Selected range is all 0xFF (blank)",
     ),
     (
+        "选择 Mode 3（CPOL=1, CPHA=1）后，CH347T 实测可能破坏写入：当写命令或页编程的最后一个 MOSI 字节最低位为 1 时，写入可能被丢弃或出错，导致擦除状态异常、查空失败或校验不通过。\n\n大多数 SPI NOR 芯片同时支持 Mode 0 和 Mode 3；请优先使用默认的 Mode 0。仅在确认目标芯片或接线需要使用 Mode 3 且已备份数据时继续。\n\n点击“接受风险并继续”将立即把当前 CH347 切换为 Mode 3；点击“取消”保持原 SPI 模式。",
+        "Mode 3 (CPOL=1, CPHA=1) can corrupt writes on CH347T: when the last MOSI byte of a write command or page program has LSB=1, the write may be dropped or corrupted, causing abnormal erase status, failed blank checks, or failed verification.\n\nMost SPI NOR chips support both Mode 0 and Mode 3; prefer the default Mode 0. Continue only when the target chip or wiring requires Mode 3 and you have backed up the data.\n\nClick 'Accept Risk and Continue' to immediately switch the current CH347 to Mode 3; click 'Cancel' to keep the previous SPI mode.",
+    ),
+    (
         "选择 XTW-3 固件更新包 (.iap)",
         "Select XTW-3 firmware package (.iap)",
     ),
@@ -2995,6 +3078,54 @@ const ENTRIES: &[(&str, &str)] = &[
 
 const TEMPLATES: &[(&str, &str)] = &[
     (
+        "CH347 可选 SPI 速率最高 30 MHz；{} 只能通过读取翻倍/写入翻倍启用",
+        "CH347 selectable SPI speed is capped at 30 MHz; {} is only available through Read Boost/Write Boost",
+    ),
+    ("CH347 写入 SPI 翻倍: {}", "CH347 write SPI boost: {}"),
+    ("CH347 读取 SPI 翻倍: {}", "CH347 read SPI boost: {}"),
+    (
+        "已选择 CH347 写入翻倍{}，连接后应用",
+        "Selected CH347 Write Boost{}; it will be applied on connect",
+    ),
+    (
+        "已选择 CH347 读取翻倍{}，连接后应用",
+        "Selected CH347 Read Boost{}; it will be applied on connect",
+    ),
+    ("60 MHz（{} + 读取翻倍）", "60 MHz ({} + Read Boost)"),
+    ("{} + 读取翻倍（60 MHz）", "{} + Read Boost (60 MHz)"),
+    (
+        "最高稳定配置: {} + 读取翻倍（60 MHz）（已自动选择）",
+        "Highest stable configuration: {} + Read Boost (60 MHz) (auto-selected)",
+    ),
+    (
+        "SPI 训练 60 MHz（30 MHz + 读取翻倍）: 通过（{matched_reads}/{total_reads} 次读回一致）",
+        "SPI training 60 MHz (30 MHz + Read Boost): passed ({matched_reads}/{total_reads} matching reads)",
+    ),
+    (
+        "SPI 训练 60 MHz（30 MHz + 读取翻倍）: 失败（{error}），使用 30 MHz 基础挡位",
+        "SPI training 60 MHz (30 MHz + Read Boost): failed ({error}); using 30 MHz baseline",
+    ),
+    (
+        "第 {total_reads} 次 60 MHz 读回与 30 MHz 基础读取不一致（偏移 0x{:X}）",
+        "60 MHz read attempt {total_reads} differs from the 30 MHz baseline read (offset 0x{:X})",
+    ),
+    (
+        "读取 30 MHz 基础校验范围失败: {err}",
+        "Failed to read 30 MHz baseline verification range: {err}",
+    ),
+    (
+        "第 {total_reads} 次 60 MHz 读回与 {} 基准不一致（参考段 0x{:X}）",
+        "60 MHz read attempt {total_reads} does not match the {} baseline (reference block 0x{:X})",
+    ),
+    (
+        "第 {total_reads} 次 60 MHz 读取失败: {err}",
+        "60 MHz read attempt {total_reads} failed: {err}",
+    ),
+    (
+        "{action_line}\n\nCH347T 在 60 MHz 读取时可能偶发 0→1 采样误码（实测 30 MHz 读取稳定，60 MHz 写入可用）。主机会在读取阶段使用 60 MHz，但不具备 XTW-5 的 1-bit 对齐补偿，是否接受风险？\n\n建议先运行自动训练验证 30 MHz + 读取翻倍阶段；若训练失败请保持 30 MHz 基础速率。",
+        "{action_line}\n\nCH347T 60 MHz reads can show sporadic 0->1 sampling errors (30 MHz reads are stable and 60 MHz writes worked in testing). The host will use 60 MHz during reads and has no XTW-5 1-bit alignment compensation. Accept the risk?\n\nRun Auto Train to validate the 30 MHz + Read Boost stage first; if training fails, keep the 30 MHz base speed.",
+    ),
+    (
         "已按默认 FF 填充 {} 字节熔丝数据",
         "Filled {} fuse bytes with default FF",
     ),
@@ -3032,6 +3163,18 @@ const TEMPLATES: &[(&str, &str)] = &[
     ),
     ("随机非 0xFF 填充", "random non-0xFF fill"),
     ("字填充 0x{value:04X}", "Word fill 0x{value:04X}"),
+    (
+        "{} SPI 模式已设置为 {}（CPOL={}, CPHA={}）: 成功",
+        "{} SPI mode set to {} (CPOL={}, CPHA={}): success",
+    ),
+    (
+        "已选择 CH347 SPI 模式 {}，连接后应用",
+        "Selected CH347 SPI mode {}; it will be applied on connect",
+    ),
+    (
+        "正在切换 CH347 SPI 模式: {}",
+        "Switching CH347 SPI mode: {}",
+    ),
     ("随机填充", "Random fill"),
     (
         "序列号地址 0x{:X}..0x{:X} 超出芯片容量 0x{:X}",
@@ -5852,6 +5995,192 @@ mod tests {
             "Chip: W25Q256FV · 32.00 MiB\nImage: firmware.bin\nCRC32=0x12345678\nVerify passed\nTotal time: 1.2 s"
         );
         assert_eq!(text_in(Language::En, "未校验"), "Not verified");
+    }
+
+    #[test]
+    fn pattern_fill_strings_translate() {
+        assert_eq!(text_in(Language::En, "Pattern 填充"), "Pattern Fill");
+        assert_eq!(
+            text_in(
+                Language::En,
+                "将写入 0x10..0x30（32 字节）：循环填充 AA 55（2 字节图案），差分 RMW 保留范围外数据。"
+            ),
+            "Will write 0x10..0x30 (32 bytes): repeating pattern AA 55 (2 byte pattern); differential RMW preserves data outside the range."
+        );
+        assert_eq!(
+            text_in(
+                Language::En,
+                "自定义 Pattern 填充：范围 0x10..0x30，2 字节循环图案"
+            ),
+            "Custom pattern fill: range 0x10..0x30, 2 byte repeating pattern"
+        );
+    }
+
+    #[test]
+    fn spi_mode_strings_translate() {
+        assert_eq!(
+            text_in(
+                Language::En,
+                "CH347 SPI 模式已设置为 Mode 3（CPOL=1, CPHA=1）: 成功"
+            ),
+            "CH347 SPI mode set to Mode 3 (CPOL=1, CPHA=1): success"
+        );
+        assert_eq!(
+            text_in(Language::En, "正在切换 CH347 SPI 模式: Mode 1"),
+            "Switching CH347 SPI mode: Mode 1"
+        );
+        assert_eq!(
+            text_in(Language::En, "已选择 CH347 SPI 模式 Mode 2，连接后应用"),
+            "Selected CH347 SPI mode Mode 2; it will be applied on connect"
+        );
+        assert_eq!(
+            text_in(Language::En, "CH347 SPI 模式 3 警告"),
+            "CH347 SPI Mode 3 Warning"
+        );
+        assert_eq!(
+            text_in(
+                Language::En,
+                "选择 Mode 3（CPOL=1, CPHA=1）后，CH347T 实测可能破坏写入：当写命令或页编程的最后一个 MOSI 字节最低位为 1 时，写入可能被丢弃或出错，导致擦除状态异常、查空失败或校验不通过。\n\n大多数 SPI NOR 芯片同时支持 Mode 0 和 Mode 3；请优先使用默认的 Mode 0。仅在确认目标芯片或接线需要使用 Mode 3 且已备份数据时继续。\n\n点击“接受风险并继续”将立即把当前 CH347 切换为 Mode 3；点击“取消”保持原 SPI 模式。"
+            ),
+            "Mode 3 (CPOL=1, CPHA=1) can corrupt writes on CH347T: when the last MOSI byte of a write command or page program has LSB=1, the write may be dropped or corrupted, causing abnormal erase status, failed blank checks, or failed verification.\n\nMost SPI NOR chips support both Mode 0 and Mode 3; prefer the default Mode 0. Continue only when the target chip or wiring requires Mode 3 and you have backed up the data.\n\nClick 'Accept Risk and Continue' to immediately switch the current CH347 to Mode 3; click 'Cancel' to keep the previous SPI mode."
+        );
+        assert_eq!(
+            text_in(Language::En, "设置SPI模式失败"),
+            "Failed to set SPI mode"
+        );
+        assert_eq!(text_in(Language::En, "SPI模式"), "SPI Mode");
+        assert_eq!(
+            text_in(
+                Language::En,
+                "SPI 模式由 CPOL（时钟空闲电平）和 CPHA（采样边沿）决定：Mode 0 = CPOL 0 / CPHA 0（默认，最通用）；Mode 1 = CPOL 0 / CPHA 1；Mode 2 = CPOL 1 / CPHA 0；Mode 3 = CPOL 1 / CPHA 1（CH347T 上部分写操作可能异常）。SPI NOR 通常兼容 Mode 0 和 Mode 3。"
+            ),
+            "SPI mode is set by CPOL (clock idle level) and CPHA (sampling edge): Mode 0 = CPOL 0 / CPHA 0 (default, most compatible); Mode 1 = CPOL 0 / CPHA 1; Mode 2 = CPOL 1 / CPHA 0; Mode 3 = CPOL 1 / CPHA 1 (some CH347T writes can fail). SPI NOR normally supports Mode 0 and Mode 3."
+        );
+    }
+
+    #[test]
+    fn skip_blank_erase_strings_translate() {
+        assert_eq!(tr_in(Language::En, "跳空擦除"), "Skip Blank Erase");
+        assert_eq!(
+            text_in(Language::En, "W25Q256FV: 跳空擦除目前仅支持 SPI NOR 芯片"),
+            "W25Q256FV: Skip Blank Erase currently supports SPI NOR chips only"
+        );
+        assert_eq!(
+            text_in(
+                Language::En,
+                "跳空擦除：读取后跳过 3 个空白擦除单元（12.00 KiB），擦除 1 个非空擦除单元（4.00 KiB）"
+            ),
+            "Skip-blank erase: skipped 3 blank erase unit(s) (12.00 KiB) after reading; erased 1 non-blank erase unit(s) (4.00 KiB)"
+        );
+        assert_eq!(
+            text_in(
+                Language::En,
+                "跳空擦除：读取后检测到 1 个非空擦除单元（4.00 KiB），当前编程器不支持按擦除单元局部擦除，将执行原范围擦除"
+            ),
+            "Skip-blank erase: detected 1 non-blank erase unit(s) (4.00 KiB) after reading; this programmer does not support per-unit erase, so the original range erase will run"
+        );
+        assert_eq!(
+            text_in(Language::En, "跳空擦除跳过: 1 个擦除单元（4.00 KiB）"),
+            "Skip-blank erase skipped: 1 erase unit(s) (4.00 KiB)"
+        );
+        assert_eq!(
+            text_in(Language::En, "确认跳空擦除"),
+            "Confirm Skip Blank Erase"
+        );
+        assert_eq!(
+            tr_in(
+                Language::En,
+                "左键执行擦除；右键打开跳空擦除 / Pattern 填充"
+            ),
+            "Left-click to erase; right-click opens Skip Blank Erase / Pattern Fill"
+        );
+    }
+
+    #[test]
+    fn spi_training_logs_translate() {
+        assert_eq!(
+            text_in(
+                Language::En,
+                "SPI 自动训练: 基准 1.875 MHz，在芯片 8 个等分分区查找 4096 字节非 FF 参考段"
+            ),
+            "SPI Auto Train: 1.875 MHz baseline, scanning the chip's 8 equal partitions for a 4096 byte non-FF reference range"
+        );
+        assert_eq!(
+            text_in(
+                Language::En,
+                "SPI 自动训练失败：芯片 8 个等分分区内未找到非 FF 参考段"
+            ),
+            "SPI Auto Train failed: no non-FF reference range found in the chip's 8 equal partitions"
+        );
+        assert_eq!(
+            text_in(Language::En, "W25Q256FV: 芯片容量为 0，无法建立训练参考段"),
+            "W25Q256FV: chip capacity is 0; cannot build a training reference range"
+        );
+        assert_eq!(
+            text_in(Language::En, "SPI 训练 30 MHz: 通过（48/48 次读回一致）"),
+            "SPI training 30 MHz: passed (48/48 matching reads)"
+        );
+        assert_eq!(
+            text_in(
+                Language::En,
+                "SPI 训练 60 MHz: 失败（第 12 次读回与 1.875 MHz 基准不一致（参考段 0x404000）），继续测试下一档"
+            ),
+            "SPI training 60 MHz: failed (Read attempt 12 does not match the 1.875 MHz baseline (reference block 0x404000)); continuing to the next step"
+        );
+        assert_eq!(
+            text_in(
+                Language::En,
+                "第 7 次 36 MHz 读回与 1.125 MHz 基准不一致（参考段 0x8000）"
+            ),
+            "36 MHz read attempt 7 does not match the 1.125 MHz baseline (reference block 0x8000)"
+        );
+    }
+
+    #[test]
+    fn ch347_boost_strings_translate() {
+        assert_eq!(
+            text_in(Language::En, "CH347 写入 SPI 翻倍: 开启"),
+            "CH347 write SPI boost: On"
+        );
+        assert_eq!(
+            text_in(Language::En, "CH347 读取 SPI 翻倍: 关闭"),
+            "CH347 read SPI boost: Off"
+        );
+        assert_eq!(
+            text_in(
+                Language::En,
+                "SPI 训练 60 MHz（30 MHz + 读取翻倍）: 通过（44/44 次读回一致）"
+            ),
+            "SPI training 60 MHz (30 MHz + Read Boost): passed (44/44 matching reads)"
+        );
+        assert_eq!(
+            text_in(
+                Language::En,
+                "SPI 训练 60 MHz（30 MHz + 读取翻倍）: 失败（第 1 次 60 MHz 读回与 1.875 MHz 基准不一致（参考段 0x3000）），使用 30 MHz 基础挡位"
+            ),
+            "SPI training 60 MHz (30 MHz + Read Boost): failed (60 MHz read attempt 1 does not match the 1.875 MHz baseline (reference block 0x3000)); using 30 MHz baseline"
+        );
+        assert_eq!(
+            text_in(
+                Language::En,
+                "SPI 训练 60 MHz（30 MHz + 读取翻倍）: 失败（第 1 次 60 MHz 读回与 30 MHz 基础读取不一致（偏移 0xCA002）），使用 30 MHz 基础挡位"
+            ),
+            "SPI training 60 MHz (30 MHz + Read Boost): failed (60 MHz read attempt 1 differs from the 30 MHz baseline read (offset 0xCA002)); using 30 MHz baseline"
+        );
+        assert_eq!(
+            text_in(
+                Language::En,
+                "SPI 自动训练完成: 最高稳定配置 30 MHz + 读取翻倍（60 MHz），已自动选择"
+            ),
+            "SPI Auto Train complete: highest stable mode 30 MHz + Read Boost (60 MHz), selected automatically"
+        );
+        assert_eq!(
+            tr_in(
+                Language::En,
+                "在数据读取阶段将 SPI 时钟升一档（2×，例如 30 MHz → 60 MHz）；CH347T 在 60 MHz 读取时可能偶发采样误码，建议先运行自动训练验证"
+            ),
+            "Step the SPI clock up one step (2x, e.g. 30 MHz -> 60 MHz) during data reads; CH347T 60 MHz reads can show sporadic sampling errors, so run Auto Train first"
+        );
     }
 
     #[test]

@@ -479,6 +479,20 @@ pub fn security_erase_command(profile: &SecurityRegisterProfile, address: u16) -
     cmd
 }
 
+fn with_write_phase<T>(
+    prog: &mut dyn Programmer,
+    f: impl FnOnce(&mut dyn Programmer) -> Result<T>,
+) -> Result<T> {
+    prog.set_write_phase(true)?;
+    let result = f(prog);
+    let end = prog.set_write_phase(false);
+    match (result, end) {
+        (Err(err), _) => Err(err),
+        (Ok(_), Err(err)) => Err(err),
+        (Ok(value), Ok(())) => Ok(value),
+    }
+}
+
 fn wait_security_ready(prog: &mut dyn Programmer, cancel: &CancelToken) -> Result<()> {
     const TIMEOUT_MS: u64 = 5_000;
     let started = prog.now();
@@ -560,7 +574,7 @@ pub fn write_security_register(
     if profile.four_byte {
         prog.spi_transfer(&[0xb7], 0)?; // EN4B
     }
-    let write_result = (|| -> Result<()> {
+    let write_result = with_write_phase(prog, |prog| {
         for (chunk_index, chunk) in data.chunks(256).enumerate() {
             cancel.checkpoint()?;
             if profile.opcodes.otp_mode {
@@ -580,7 +594,7 @@ pub fn write_security_register(
             step?;
         }
         Ok(())
-    })();
+    });
     if profile.four_byte {
         let _ = prog.spi_transfer(&[0xe9], 0); // EX4B
     }
@@ -611,7 +625,7 @@ pub fn erase_security_register(
     if profile.opcodes.otp_mode {
         prog.spi_transfer(&[profile.opcodes.enter_otp], 0)?;
     }
-    let erase_result = (|| -> Result<()> {
+    let erase_result = with_write_phase(prog, |prog| {
         prog.spi_transfer(&[0x06], 0)?; // WREN
         if profile.four_byte {
             prog.spi_transfer(&[0xb7], 0)?; // EN4B
@@ -619,7 +633,7 @@ pub fn erase_security_register(
         let cmd = security_erase_command(&profile, register.address);
         prog.spi_transfer(&cmd, 0)?;
         wait_security_ready(prog, cancel)
-    })();
+    });
     if profile.opcodes.otp_mode {
         let _ = prog.spi_transfer(&[profile.opcodes.exit_otp], 0);
     }

@@ -8,8 +8,8 @@
 
 use omniprog_core::buffer::DualBuffer;
 use omniprog_core::bus::{
-    MemoryPattern, SocketMode, SocketState, SpiChannelSetting, SpiChannelState, SpiSpeed, SpiVcc,
-    spi_channel_label,
+    MemoryPattern, SocketMode, SocketState, SpiChannelSetting, SpiChannelState, SpiMode, SpiSpeed,
+    SpiVcc, spi_channel_label,
 };
 use omniprog_core::control::{CancelToken, Progress};
 use omniprog_core::database::ChipDatabase;
@@ -124,6 +124,10 @@ pub enum Command {
     SetSpiSpeed {
         speed: SpiSpeed,
     },
+    /// Select the connected CH347's target SPI mode (CPOL/CPHA).
+    SetSpiMode {
+        mode: SpiMode,
+    },
     /// Select the EZP2025 vendor programming speed index (0..7).
     SetSpeedIndex {
         index: u8,
@@ -149,12 +153,14 @@ pub enum Command {
     /// testing rates fastest-first with sustained reads (XTW-5 / XTW100 /
     /// CH347 / EZP2025, host-side) and selecting the highest stable rate.
     TrainSpi,
-    /// Enable/disable doubling the XTW-5 write-data SPI clock (v14 `.8B`).
-    SetXtwWriteBoost {
+    /// Enable/disable doubling the write-data SPI clock (XTW-5 firmware
+    /// v14 `.8B`; CH347 host-managed write/erase phase).
+    SetWriteBoost {
         enabled: bool,
     },
-    /// Enable/disable doubling the XTW-5 read-data SPI clock (v16 `.8R`).
-    SetXtwReadBoost {
+    /// Enable/disable doubling the read-data SPI clock (XTW-5 firmware
+    /// v16 `.8R`; CH347 host-managed data-read phase).
+    SetReadBoost {
         enabled: bool,
     },
     /// Flash an XTW-5 `.iap` application firmware package via BOOT mode.
@@ -619,6 +625,10 @@ pub enum Event {
         /// Connected XTW-5 firmware takes 0x3A speed codes 6/7, so the rate
         /// selector may offer 562.5 and 281.25 kHz below 1.125 MHz.
         low_spi_speed_supported: bool,
+        /// Connected programmer exposes selectable SPI modes (CH347).
+        spi_mode_supported: bool,
+        /// Current target SPI mode active on the programmer, when supported.
+        spi_mode: Option<SpiMode>,
     },
     Disconnected,
     /// Active programmer tab switched in the worker; `connected` reflects
@@ -639,14 +649,18 @@ pub enum Event {
         speed: SpiSpeed,
         ok: bool,
     },
+    SpiModeApplied {
+        mode: SpiMode,
+        ok: bool,
+    },
     XtwVccApplied {
         vcc: Option<SpiVcc>,
         ok: bool,
     },
     SpiTrainingFinished {
         speed: SpiSpeed,
-        /// Whether the XTW-5 36 MHz (18 MHz + read boost) candidate passed and
-        /// is now active on the programmer; always false for XTW100/CH347.
+        /// Whether the optional read-boost candidate passed (XTW-5 36 MHz
+        /// from 18 MHz; CH347 60 MHz from 30 MHz).
         read_boost: bool,
     },
     /// EZP2025 speed-index training finished; the best vendor speed index is
@@ -657,11 +671,11 @@ pub enum Event {
     /// Auto training failed or was cancelled, so the UI must leave Auto train
     /// mode and return to the previous manual speed.
     SpiTrainingFailed,
-    XtwWriteBoostApplied {
+    WriteBoostApplied {
         enabled: bool,
         ok: bool,
     },
-    XtwReadBoostApplied {
+    ReadBoostApplied {
         enabled: bool,
         ok: bool,
     },
@@ -1070,8 +1084,8 @@ struct WorkerTabState {
     image_rev: u64,
     last_backup: Option<Backup>,
     mock_seed: bool,
-    xtw_read_boost_active: bool,
-    xtw_write_boost_active: bool,
+    read_boost_active: bool,
+    write_boost_active: bool,
     programmer_speed_index: u8,
     channel_slots: [ChannelSlot; 2],
     active_channel: u8,
@@ -1093,8 +1107,8 @@ impl WorkerTabState {
             image_rev: 0,
             last_backup: None,
             mock_seed: true,
-            xtw_read_boost_active: false,
-            xtw_write_boost_active: false,
+            read_boost_active: false,
+            write_boost_active: false,
             programmer_speed_index: 0,
             channel_slots: [ChannelSlot::default(), ChannelSlot::default()],
             active_channel: 0,
@@ -1108,8 +1122,8 @@ impl WorkerTabState {
         self.transport = None;
         self.connected_backend = None;
         self.connected_device_id = None;
-        self.xtw_read_boost_active = false;
-        self.xtw_write_boost_active = false;
+        self.read_boost_active = false;
+        self.write_boost_active = false;
     }
 }
 
@@ -1133,9 +1147,9 @@ struct Worker {
     last_backup: Option<Backup>,
     mock_seed: bool,
     /// Last read-boost state successfully applied to the connected XTW-5.
-    xtw_read_boost_active: bool,
+    read_boost_active: bool,
     /// Last write-boost state successfully applied to the connected XTW-5.
-    xtw_write_boost_active: bool,
+    write_boost_active: bool,
     /// Selected EZP2025 programming-speed index, applied on connect/configure.
     programmer_speed_index: u8,
     /// Per-channel chip selection and read/write buffers (XTW-5 SPI1/SPI2).
@@ -1176,8 +1190,8 @@ impl Worker {
             image_rev: 0,
             last_backup: None,
             mock_seed: true,
-            xtw_read_boost_active: false,
-            xtw_write_boost_active: false,
+            read_boost_active: false,
+            write_boost_active: false,
             programmer_speed_index: 0,
             channel_slots: [ChannelSlot::default(), ChannelSlot::default()],
             active_channel: 0,
@@ -1274,8 +1288,8 @@ impl Worker {
             image_rev: std::mem::replace(&mut self.image_rev, 0),
             last_backup: self.last_backup.take(),
             mock_seed: std::mem::replace(&mut self.mock_seed, true),
-            xtw_read_boost_active: std::mem::replace(&mut self.xtw_read_boost_active, false),
-            xtw_write_boost_active: std::mem::replace(&mut self.xtw_write_boost_active, false),
+            read_boost_active: std::mem::replace(&mut self.read_boost_active, false),
+            write_boost_active: std::mem::replace(&mut self.write_boost_active, false),
             programmer_speed_index: std::mem::replace(&mut self.programmer_speed_index, 0),
             channel_slots: std::mem::take(&mut self.channel_slots),
             active_channel: std::mem::replace(&mut self.active_channel, 0),
@@ -1296,8 +1310,8 @@ impl Worker {
         self.image_rev = state.image_rev;
         self.last_backup = state.last_backup;
         self.mock_seed = state.mock_seed;
-        self.xtw_read_boost_active = state.xtw_read_boost_active;
-        self.xtw_write_boost_active = state.xtw_write_boost_active;
+        self.read_boost_active = state.read_boost_active;
+        self.write_boost_active = state.write_boost_active;
         self.programmer_speed_index = state.programmer_speed_index;
         self.channel_slots = state.channel_slots;
         self.active_channel = state.active_channel;
@@ -1369,6 +1383,7 @@ impl Worker {
             Command::Disconnect => self.cmd_disconnect(),
             Command::SwitchTab { tab } => self.cmd_switch_tab(tab),
             Command::SetSpiSpeed { speed } => self.cmd_set_spi_speed(speed),
+            Command::SetSpiMode { mode } => self.cmd_set_spi_mode(mode),
             Command::SetSpeedIndex { index } => self.cmd_set_speed_index(index),
             Command::SetXtwChannel { setting } => self.cmd_set_xtw_channel(setting),
             Command::SetXtw3Mode { mode } => self.cmd_set_xtw3_mode(mode),
@@ -1376,8 +1391,8 @@ impl Worker {
             Command::RefreshXtw5Channels => self.cmd_refresh_xtw5_channels(),
             Command::SetXtwVcc { vcc } => self.cmd_set_xtw_vcc(vcc),
             Command::TrainSpi => self.cmd_train_spi(),
-            Command::SetXtwWriteBoost { enabled } => self.cmd_set_xtw_write_boost(enabled),
-            Command::SetXtwReadBoost { enabled } => self.cmd_set_xtw_read_boost(enabled),
+            Command::SetWriteBoost { enabled } => self.cmd_set_write_boost(enabled),
+            Command::SetReadBoost { enabled } => self.cmd_set_read_boost(enabled),
             Command::FlashXtw5Firmware { path } => self.cmd_flash_xtw5_firmware(&path),
             Command::FlashXtw3Firmware { path } => self.cmd_flash_xtw3_firmware(&path),
             Command::ProductionCopy {
@@ -1644,8 +1659,8 @@ impl Worker {
         self.transport = None;
         self.connected_backend = None;
         self.connected_device_id = None;
-        self.xtw_read_boost_active = false;
-        self.xtw_write_boost_active = false;
+        self.read_boost_active = false;
+        self.write_boost_active = false;
         if let Ok(mut slot) = self.cancel_slot.lock() {
             *slot = None;
         }
@@ -1693,6 +1708,39 @@ impl Worker {
             Err(message) => {
                 self.error("修改SPI速率失败", &message);
                 self.emit(Event::SpiSpeedApplied { speed, ok: false });
+            }
+        }
+    }
+
+    fn cmd_set_spi_mode(&mut self, mode: SpiMode) {
+        let result = match self.session.as_mut() {
+            None => Err("编程器会话尚未建立".to_string()),
+            Some(session) if !session.supports_spi_mode() => {
+                Err("当前编程器不支持 SPI 模式选择".to_string())
+            }
+            Some(session) => session.set_spi_mode(mode).map_err(|err| err.to_string()),
+        };
+        let label = match self.connected_backend {
+            Some(DriverBackend::Ch347) => "CH347".to_string(),
+            _ => self
+                .session
+                .as_ref()
+                .map(|session| session.info().name.clone())
+                .unwrap_or_else(|| "编程器".into()),
+        };
+        match result {
+            Ok(()) => {
+                self.log(format!(
+                    "{label} SPI 模式已设置为 {}（CPOL={}, CPHA={}）: 成功",
+                    mode.label(),
+                    u8::from(mode.cpol()),
+                    u8::from(mode.cpha())
+                ));
+                self.emit(Event::SpiModeApplied { mode, ok: true });
+            }
+            Err(message) => {
+                self.error("设置SPI模式失败", &message);
+                self.emit(Event::SpiModeApplied { mode, ok: false });
             }
         }
     }
@@ -1865,8 +1913,8 @@ impl Worker {
                     spi_channel_label(state.active)
                 ));
                 if !boost_capable {
-                    self.xtw_read_boost_active = false;
-                    self.xtw_write_boost_active = false;
+                    self.read_boost_active = false;
+                    self.write_boost_active = false;
                 }
                 self.emit(Event::XtwChannelApplied {
                     setting: state.setting,
@@ -1969,8 +2017,8 @@ impl Worker {
                     ));
                 }
                 if !boost_capable {
-                    self.xtw_read_boost_active = false;
-                    self.xtw_write_boost_active = false;
+                    self.read_boost_active = false;
+                    self.write_boost_active = false;
                     self.log(
                         "提示: 通道 1（SPI2）固定最高 18 MHz，读取翻倍/写入翻倍仅对通道 0（SPI1）有效，已关闭并禁用翻倍选项",
                     );
@@ -2061,7 +2109,7 @@ impl Worker {
         let elapsed_ms = started.elapsed().as_millis() as u64;
         match result {
             Ok(TrainingOutcome::Speed(outcome)) => {
-                self.xtw_read_boost_active = outcome.best_read_boost;
+                self.read_boost_active = outcome.best_read_boost;
                 let mut lines = vec![format!(
                     "参考段: 0x{:X} - 0x{:X}，CRC32=0x{:08X}",
                     outcome.reference_offset,
@@ -2075,8 +2123,13 @@ impl Worker {
                         .as_deref()
                         .map(|err| format!("，{err}"))
                         .unwrap_or_default();
+                    let boost_clock = if attempt.speed == SpiSpeed::Mhz30 {
+                        "60 MHz"
+                    } else {
+                        "36 MHz"
+                    };
                     let label = if attempt.read_boost {
-                        format!("36 MHz（{} + 读取翻倍）", attempt.speed.label())
+                        format!("{boost_clock}（{} + 读取翻倍）", attempt.speed.label())
                     } else {
                         attempt.speed.label().to_string()
                     };
@@ -2096,14 +2149,19 @@ impl Worker {
                         spi_channel_label(state.active)
                     ));
                 }
+                let boost_clock = if outcome.best_speed == SpiSpeed::Mhz30 {
+                    "60 MHz"
+                } else {
+                    "36 MHz"
+                };
                 let suggestion = if outcome.best_read_boost {
-                    format!("{} + 读取翻倍（36 MHz）", outcome.best_speed.label())
+                    format!("{} + 读取翻倍（{boost_clock}）", outcome.best_speed.label())
                 } else {
                     outcome.best_speed.label().to_string()
                 };
                 if outcome.best_read_boost {
                     lines.push(format!(
-                        "最高稳定配置: {} + 读取翻倍（36 MHz）（已自动选择）",
+                        "最高稳定配置: {} + 读取翻倍（{boost_clock}）（已自动选择）",
                         outcome.best_speed.label()
                     ));
                 } else {
@@ -2218,11 +2276,10 @@ impl Worker {
         }
     }
 
-    fn cmd_set_xtw_write_boost(&mut self, enabled: bool) {
-        let result = if self.connected_backend != Some(DriverBackend::Xtw5) {
-            Err("当前连接的编程器不是 XTW-5".to_string())
-        } else {
-            match self.session.as_mut() {
+    fn cmd_set_write_boost(&mut self, enabled: bool) {
+        let backend = self.connected_backend;
+        let result = match backend {
+            Some(DriverBackend::Xtw5) => match self.session.as_mut() {
                 None => Err("编程器会话尚未建立".to_string()),
                 Some(session) if !session.supports_write_boost() => Err(
                     "当前 XTW-5 固件不支持写入翻倍（需要带 .8B/.8S/.8R/.8C/.8K/.8P 标记的 v14+ 固件）"
@@ -2240,29 +2297,43 @@ impl Worker {
                             .map_err(|err| err.to_string())
                     }
                 }
-            }
+            },
+            Some(DriverBackend::Ch347) => match self.session.as_mut() {
+                None => Err("编程器会话尚未建立".to_string()),
+                Some(session) if !session.supports_write_boost() => {
+                    Err("当前 CH347 后端不支持写入翻倍".to_string())
+                }
+                Some(session) => session
+                    .set_write_boost(enabled)
+                    .map_err(|err| err.to_string()),
+            },
+            _ => Err("当前连接的编程器不支持写入翻倍".to_string()),
         };
         match result {
             Ok(()) => {
-                self.xtw_write_boost_active = enabled;
+                self.write_boost_active = enabled;
+                let label = if backend == Some(DriverBackend::Ch347) {
+                    "CH347"
+                } else {
+                    "XTW-5"
+                };
                 self.log(format!(
-                    "XTW-5 写入 SPI 翻倍: {}",
+                    "{label} 写入 SPI 翻倍: {}",
                     if enabled { "开启" } else { "关闭" }
                 ));
-                self.emit(Event::XtwWriteBoostApplied { enabled, ok: true });
+                self.emit(Event::WriteBoostApplied { enabled, ok: true });
             }
             Err(message) => {
                 self.error("设置写入翻倍失败", &message);
-                self.emit(Event::XtwWriteBoostApplied { enabled, ok: false });
+                self.emit(Event::WriteBoostApplied { enabled, ok: false });
             }
         }
     }
 
-    fn cmd_set_xtw_read_boost(&mut self, enabled: bool) {
-        let result = if self.connected_backend != Some(DriverBackend::Xtw5) {
-            Err("当前连接的编程器不是 XTW-5".to_string())
-        } else {
-            match self.session.as_mut() {
+    fn cmd_set_read_boost(&mut self, enabled: bool) {
+        let backend = self.connected_backend;
+        let result = match backend {
+            Some(DriverBackend::Xtw5) => match self.session.as_mut() {
                 None => Err("编程器会话尚未建立".to_string()),
                 Some(session) if !session.supports_read_boost() => Err(
                     "当前 XTW-5 固件不支持读取翻倍（需要带 .8R/.8C/.8K/.8P 标记的 v16+ 固件）"
@@ -2280,20 +2351,35 @@ impl Worker {
                             .map_err(|err| err.to_string())
                     }
                 }
-            }
+            },
+            Some(DriverBackend::Ch347) => match self.session.as_mut() {
+                None => Err("编程器会话尚未建立".to_string()),
+                Some(session) if !session.supports_read_boost() => {
+                    Err("当前 CH347 后端不支持读取翻倍".to_string())
+                }
+                Some(session) => session
+                    .set_read_boost(enabled)
+                    .map_err(|err| err.to_string()),
+            },
+            _ => Err("当前连接的编程器不支持读取翻倍".to_string()),
         };
         match result {
             Ok(()) => {
-                self.xtw_read_boost_active = enabled;
+                self.read_boost_active = enabled;
+                let label = if backend == Some(DriverBackend::Ch347) {
+                    "CH347"
+                } else {
+                    "XTW-5"
+                };
                 self.log(format!(
-                    "XTW-5 读取 SPI 翻倍: {}",
+                    "{label} 读取 SPI 翻倍: {}",
                     if enabled { "开启" } else { "关闭" }
                 ));
-                self.emit(Event::XtwReadBoostApplied { enabled, ok: true });
+                self.emit(Event::ReadBoostApplied { enabled, ok: true });
             }
             Err(message) => {
                 self.error("设置读取翻倍失败", &message);
-                self.emit(Event::XtwReadBoostApplied { enabled, ok: false });
+                self.emit(Event::ReadBoostApplied { enabled, ok: false });
             }
         }
     }
@@ -2369,8 +2455,8 @@ impl Worker {
             .as_ref()
             .and_then(|session| session.spi_channel_state())
             .is_some_and(|state| state.boost_capable && state.active == 0);
-        let restore_read_boost = boost_restorable && self.xtw_read_boost_active;
-        let restore_write_boost = boost_restorable && self.xtw_write_boost_active;
+        let restore_read_boost = boost_restorable && self.read_boost_active;
+        let restore_write_boost = boost_restorable && self.write_boost_active;
         self.log(format!(
             "量产复制开始: {} [{}] → {} [{}]，整片 0x0 - 0x{:X}（{} 字节），目标使用基线差分 RMW",
             spi_channel_label(source_channel),
@@ -2397,25 +2483,25 @@ impl Worker {
         if let Some(session) = self.session.as_mut() {
             if restore_read_boost && session.supports_read_boost() {
                 match session.set_read_boost(true) {
-                    Ok(()) => self.xtw_read_boost_active = true,
+                    Ok(()) => self.read_boost_active = true,
                     Err(err) => {
-                        self.xtw_read_boost_active = false;
+                        self.read_boost_active = false;
                         restore_errors.push(format!("恢复读取翻倍失败: {err}"));
                     }
                 }
             } else {
-                self.xtw_read_boost_active = false;
+                self.read_boost_active = false;
             }
             if restore_write_boost && session.supports_write_boost() {
                 match session.set_write_boost(true) {
-                    Ok(()) => self.xtw_write_boost_active = true,
+                    Ok(()) => self.write_boost_active = true,
                     Err(err) => {
-                        self.xtw_write_boost_active = false;
+                        self.write_boost_active = false;
                         restore_errors.push(format!("恢复写入翻倍失败: {err}"));
                     }
                 }
             } else {
-                self.xtw_write_boost_active = false;
+                self.write_boost_active = false;
             }
         }
         for error in restore_errors {
@@ -2738,6 +2824,8 @@ impl Worker {
                 channel_active: None,
                 channel_available: [false; 2],
                 low_spi_speed_supported: false,
+                spi_mode_supported: false,
+                spi_mode: None,
             });
             self.log(summary);
             if let Some(chip) = self.chip.clone() {
@@ -2839,11 +2927,16 @@ impl Worker {
             .is_some_and(|session| session.supports_vcc_override());
         // Every XTW-5 firmware takes the first five 0x3A codes; only a build
         // whose handler also stores codes 6/7 offers the two lowest steps.
-        // XTW100 and CH347 have their own eight-step tables and do not use this flag.
+        // XTW100 and CH347 have their own speed tables and do not use this flag.
         let low_spi_speed_supported = self.connected_backend == Some(DriverBackend::Xtw5)
             && self.session.as_mut().is_some_and(|session| {
                 session.programmer_mut().spi_speed_steps().len() > SpiSpeed::XTW5_UNIVERSAL_STEPS
             });
+        let spi_mode_supported = self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.supports_spi_mode());
+        let spi_mode = self.session.as_ref().and_then(|session| session.spi_mode());
         if channel_supported && !boost_capable {
             self.log(format!(
                 "提示: 当前 XTW-5 活动通道为 {}，SPI2 固定最高 18 MHz，读取翻倍/写入翻倍仅对通道 0（SPI1）有效，已禁用翻倍选项",
@@ -2862,6 +2955,8 @@ impl Worker {
             channel_active,
             channel_available,
             low_spi_speed_supported,
+            spi_mode_supported,
+            spi_mode,
         });
     }
 

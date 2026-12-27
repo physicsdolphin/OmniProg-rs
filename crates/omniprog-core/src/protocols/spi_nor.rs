@@ -149,15 +149,17 @@ impl<'a> SpiNor<'a> {
     }
 
     pub fn write_status_register1(&mut self, value: u8) -> Result<()> {
-        self.write_enable()?;
-        self.prog.spi_transfer(&[CMD_WRSR1, value], 0)?;
-        wait_ready(
-            self.prog,
-            Phase::Polling,
-            PAGE_PROGRAM_TIMEOUT,
-            &CancelToken::new(),
-        )?;
-        Ok(())
+        self.with_write_phase(|this| {
+            this.write_enable()?;
+            this.prog.spi_transfer(&[CMD_WRSR1, value], 0)?;
+            wait_ready(
+                this.prog,
+                Phase::Polling,
+                PAGE_PROGRAM_TIMEOUT,
+                &CancelToken::new(),
+            )?;
+            Ok(())
+        })
     }
 
     pub fn write_enable(&mut self) -> Result<()> {
@@ -260,6 +262,17 @@ impl<'a> SpiNor<'a> {
         }
     }
 
+    fn with_write_phase<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.prog.set_write_phase(true)?;
+        let result = f(self);
+        let end = self.prog.set_write_phase(false);
+        match (result, end) {
+            (Err(e), _) => Err(e),
+            (Ok(_), Err(e)) => Err(e),
+            (Ok(v), Ok(())) => Ok(v),
+        }
+    }
+
     /// Read a byte range. The four-byte address mode is entered once for the
     /// whole operation, not once per chunk.
     pub fn read(
@@ -311,33 +324,35 @@ impl<'a> SpiNor<'a> {
         self.ensure_unprotected()?;
         let total: u64 = pages.iter().map(|p| p.data.len() as u64).sum();
         let mut done = 0u64;
-        self.with_address_mode(|this| {
-            for page in pages {
-                cancel.checkpoint()?;
-                if page.data.is_empty() || page.data.len() > this.page_size as usize {
-                    return Err(Error::InvalidArgument(format!(
-                        "page program length {} is invalid for page size {}",
-                        page.data.len(),
-                        this.page_size
-                    )));
+        self.with_write_phase(|this| {
+            this.with_address_mode(|this| {
+                for page in pages {
+                    cancel.checkpoint()?;
+                    if page.data.is_empty() || page.data.len() > this.page_size as usize {
+                        return Err(Error::InvalidArgument(format!(
+                            "page program length {} is invalid for page size {}",
+                            page.data.len(),
+                            this.page_size
+                        )));
+                    }
+                    if page.offset % u64::from(this.page_size) != 0 {
+                        return Err(Error::InvalidArgument(format!(
+                            "page program at 0x{:x} is not page aligned",
+                            page.offset
+                        )));
+                    }
+                    let _ = ByteRange::new(page.offset, page.data.len() as u64)
+                        .validate(this.chip.size_bytes, "page program")?;
+                    let mut cmd = this.command_with_address(CMD_PP, page.offset);
+                    cmd.extend_from_slice(&page.data);
+                    this.write_enable()?;
+                    this.prog.spi_transfer(&cmd, 0)?;
+                    wait_ready(this.prog, Phase::Programming, PAGE_PROGRAM_TIMEOUT, cancel)?;
+                    done += page.data.len() as u64;
+                    progress(Progress::new(Phase::Programming, done, total));
                 }
-                if page.offset % u64::from(this.page_size) != 0 {
-                    return Err(Error::InvalidArgument(format!(
-                        "page program at 0x{:x} is not page aligned",
-                        page.offset
-                    )));
-                }
-                let _ = ByteRange::new(page.offset, page.data.len() as u64)
-                    .validate(this.chip.size_bytes, "page program")?;
-                let mut cmd = this.command_with_address(CMD_PP, page.offset);
-                cmd.extend_from_slice(&page.data);
-                this.write_enable()?;
-                this.prog.spi_transfer(&cmd, 0)?;
-                wait_ready(this.prog, Phase::Programming, PAGE_PROGRAM_TIMEOUT, cancel)?;
-                done += page.data.len() as u64;
-                progress(Progress::new(Phase::Programming, done, total));
-            }
-            Ok(())
+                Ok(())
+            })
         })
     }
 
@@ -377,23 +392,25 @@ impl<'a> SpiNor<'a> {
         self.ensure_unprotected()?;
         let total: u64 = units.iter().map(|u| u.len).sum();
         let mut done = 0u64;
-        self.with_address_mode(|this| {
-            for unit in units {
-                cancel.checkpoint()?;
-                let opcode = this.opcode_for_erase_size(unit.len).ok_or_else(|| {
-                    Error::Unsupported(format!(
-                        "no erase opcode for {} byte units on {}",
-                        unit.len, this.chip.name
-                    ))
-                })?;
-                let cmd = this.command_with_address(opcode, unit.offset);
-                this.write_enable()?;
-                this.prog.spi_transfer(&cmd, 0)?;
-                wait_ready(this.prog, Phase::Erasing, ERASE_TIMEOUT, cancel)?;
-                done += unit.len;
-                progress(Progress::new(Phase::Erasing, done, total));
-            }
-            Ok(())
+        self.with_write_phase(|this| {
+            this.with_address_mode(|this| {
+                for unit in units {
+                    cancel.checkpoint()?;
+                    let opcode = this.opcode_for_erase_size(unit.len).ok_or_else(|| {
+                        Error::Unsupported(format!(
+                            "no erase opcode for {} byte units on {}",
+                            unit.len, this.chip.name
+                        ))
+                    })?;
+                    let cmd = this.command_with_address(opcode, unit.offset);
+                    this.write_enable()?;
+                    this.prog.spi_transfer(&cmd, 0)?;
+                    wait_ready(this.prog, Phase::Erasing, ERASE_TIMEOUT, cancel)?;
+                    done += unit.len;
+                    progress(Progress::new(Phase::Erasing, done, total));
+                }
+                Ok(())
+            })
         })
     }
 
@@ -410,11 +427,13 @@ impl<'a> SpiNor<'a> {
         }
         self.ensure_unprotected()?;
         progress(Progress::new(Phase::Erasing, 0, 1));
-        self.write_enable()?;
-        self.prog.spi_transfer(&[CMD_CHIP_ERASE], 0)?;
-        wait_ready(self.prog, Phase::Erasing, CHIP_ERASE_TIMEOUT, cancel)?;
-        progress(Progress::new(Phase::Erasing, 1, 1));
-        Ok(())
+        self.with_write_phase(|this| {
+            this.write_enable()?;
+            this.prog.spi_transfer(&[CMD_CHIP_ERASE], 0)?;
+            wait_ready(this.prog, Phase::Erasing, CHIP_ERASE_TIMEOUT, cancel)?;
+            progress(Progress::new(Phase::Erasing, 1, 1));
+            Ok(())
+        })
     }
 
     pub fn erase_map(&self) -> &crate::model::EraseMap {
@@ -431,6 +450,10 @@ pub fn wait_ready(
     cancel: &CancelToken,
 ) -> Result<()> {
     let start = prog.now();
+    let initial = prog.status_poll_initial_delay();
+    if !initial.is_zero() {
+        prog.delay(initial);
+    }
     let mut interval = Duration::from_micros(50);
     loop {
         cancel.check()?;

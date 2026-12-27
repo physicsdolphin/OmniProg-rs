@@ -6,7 +6,8 @@
 use crate::buffer::{DualBuffer, ReadBuffer};
 use crate::bus::{
     BusStats, MemoryPattern, Programmer, ProgrammerInfo, SocketMode, SocketState,
-    SpiChannelSetting, SpiChannelState, SpiSpeed, SpiTrainingResult, SpiVcc, spi_channel_label,
+    SpiChannelSetting, SpiChannelState, SpiMode, SpiSpeed, SpiTrainingResult, SpiVcc,
+    spi_channel_label,
 };
 use crate::control::{CancelToken, Phase, Progress};
 use crate::database::ChipDatabase;
@@ -471,6 +472,18 @@ impl ProgrammerSession {
 
     pub fn supports_fast_verify_chip(&self, chip: &ChipSpec) -> bool {
         self.programmer.supports_fast_verify_chip(chip)
+    }
+
+    pub fn supports_spi_mode(&self) -> bool {
+        self.programmer.supports_spi_mode()
+    }
+
+    pub fn spi_mode(&self) -> Option<SpiMode> {
+        self.programmer.spi_mode()
+    }
+
+    pub fn set_spi_mode(&mut self, mode: SpiMode) -> Result<()> {
+        self.programmer.set_spi_mode(mode)
     }
 
     pub fn supports_spi_speed(&self) -> bool {

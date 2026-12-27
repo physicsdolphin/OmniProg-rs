@@ -23,8 +23,8 @@ pub use bus::{
     BusStats, FastBlankCheckResult, MemoryDetection, MemoryPattern, MemoryPatternCheckResult,
     MicrowireRequest, Programmer, ProgrammerCapabilities, ProgrammerInfo, ProgrammerProfile,
     SocketMode, SocketState, SpeedIndexTrainingAttempt, SpeedIndexTrainingResult,
-    SpiChannelSetting, SpiChannelState, SpiSpeed, SpiTrainingAttempt, SpiTrainingResult, SpiVcc,
-    spi_channel_label,
+    SpiChannelSetting, SpiChannelState, SpiMode, SpiSpeed, SpiTrainingAttempt, SpiTrainingResult,
+    SpiVcc, spi_channel_label,
 };
 pub use control::{CancelToken, PAUSE_ACK_TIMEOUT, Phase, Progress};
 pub use crc32::{Crc32, crc32};

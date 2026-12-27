@@ -19,12 +19,18 @@
 
 use crate::ch341a::DeviceEntry;
 use omniprog_core::bus::{
-    BusStats, Programmer, ProgrammerCapabilities, ProgrammerInfo, SpiSpeed, SpiTrainingResult,
+    BusStats, Programmer, ProgrammerCapabilities, ProgrammerInfo, SpiMode, SpiSpeed,
+    SpiTrainingAttempt, SpiTrainingResult,
 };
 use omniprog_core::control::{CancelToken, Progress};
 use omniprog_core::error::{Error, Result};
-use omniprog_core::model::ChipSpec;
-use omniprog_core::training::host_train_spi_speed;
+use omniprog_core::model::{ChipGeometry, ChipSpec};
+use omniprog_core::protocols::spi_nor::SpiNor;
+use omniprog_core::range::ByteRange;
+use omniprog_core::training::{
+    HOST_TRAINING_BLOCK_LEN, HOST_TRAINING_REPEATS, collect_training_references,
+    training_probe_done,
+};
 use std::ffi::{CString, c_void};
 use std::mem::size_of;
 use std::ptr;
@@ -66,6 +72,7 @@ const CH347_DEFAULT_TIMEOUT_MS: u32 = 500;
 /// SPI command IDs.
 const CMD_SPI_INIT: u8 = 0xC0;
 const CMD_SPI_CONTROL: u8 = 0xC1;
+const CMD_SPI_RD_WR: u8 = 0xC2;
 const CMD_SPI_BLOCK_READ: u8 = 0xC3;
 const CMD_SPI_BLOCK_WRITE: u8 = 0xC4;
 const CMD_INFO_READ: u8 = 0xCA;
@@ -77,19 +84,32 @@ const SPI_READ_PACKET: usize = SPI_MAX_TRX + 3;
 /// Chip-select control bits: `0x80` selects CS0 low (active), `0xC0` releases it.
 const SPI_CS_LOW: u8 = 0x80;
 const SPI_CS_HIGH: u8 = 0xC0;
+/// Select CS0 low with bit 5 set: CH347 automatically releases CS after the
+/// next SPI data command completes, saving one USB control transfer.
+const SPI_CS_LOW_AUTO: u8 = 0xA0;
 /// Default CH347 clock: 15 MHz is the vendor default for CH347T v1.1 and is
 /// safe for most adapters; the user can raise it up to 60 MHz in the UI/CLI.
 pub const DEFAULT_SPI_SPEED: SpiSpeed = SpiSpeed::Mhz15;
+/// Default CH347 SPI mode: mode 0 (CPOL=0, CPHA=0). Mode 3 is selectable in
+/// the UI/CLI for compatibility experiments, but on CH347T hardware it can
+/// corrupt writes whose final byte has LSB=1.
+pub const DEFAULT_SPI_MODE: SpiMode = SpiMode::Mode0;
 
-/// Host-side SPI speed training: start from the safe 1.875 MHz step and climb
-/// through the CH347 steps, stopping at the first failing rate.
+/// Delay before the first status poll: W25Q-class page program takes roughly
+/// 0.3-0.4 ms, and each CH347 status round trip costs ~150 us; waiting first
+/// avoids two or three immediately-busy polls per page.
+const CH347_STATUS_POLL_INITIAL_DELAY: Duration = Duration::from_micros(350);
+
+/// Host-side SPI speed training: start from the safe 1.875 MHz baseline and
+/// probe the selectable CH347 steps fastest-first (max base 30 MHz), then
+/// optionally validate 30 MHz + read boost (60 MHz data reads), matching the
+/// XTW-5 training flow.
 const CH347_TRAINING_BASELINE: SpiSpeed = SpiSpeed::Mhz1_875;
-const CH347_TRAINING_CANDIDATES: [SpiSpeed; 5] = [
+const CH347_TRAINING_CANDIDATES: [SpiSpeed; 4] = [
     SpiSpeed::Mhz3_75,
     SpiSpeed::Mhz7_5,
     SpiSpeed::Mhz15,
     SpiSpeed::Mhz30,
-    SpiSpeed::Mhz60,
 ];
 
 /// I2C stream command bytes.
@@ -361,12 +381,17 @@ fn open_interface_path(path: &str) -> Result<Box<dyn Programmer>> {
         },
         driver,
         speed: DEFAULT_SPI_SPEED,
+        wire_speed: DEFAULT_SPI_SPEED,
+        spi_mode: DEFAULT_SPI_MODE,
+        read_boost_enabled: false,
+        write_boost_enabled: false,
+        write_phase_active: false,
         mode: BusMode::None,
         clock: Instant::now(),
         stats: BusStats::default(),
     };
     dev.read_hardware_config()?;
-    dev.ensure_spi()?;
+    dev.ensure_spi(DEFAULT_SPI_SPEED)?;
     Ok(Box::new(dev))
 }
 
@@ -407,7 +432,14 @@ enum BusMode {
 struct Ch347 {
     info: ProgrammerInfo,
     driver: WchDriver,
+    /// Selected base (read/training) SPI clock, capped at 30 MHz.
     speed: SpiSpeed,
+    /// Clock currently committed to the CH347 SPI controller.
+    wire_speed: SpiSpeed,
+    spi_mode: SpiMode,
+    read_boost_enabled: bool,
+    write_boost_enabled: bool,
+    write_phase_active: bool,
     mode: BusMode,
     clock: Instant,
     stats: BusStats,
@@ -417,11 +449,18 @@ fn put_u16(buf: &mut [u8], offset: usize, value: u16) {
     buf[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
 }
 
-/// Build the 26-byte SPI config block (mode 3, MSB first, 8-bit, software CS).
-fn build_spi_config(speed: SpiSpeed) -> Result<[u8; 26]> {
+/// Build the 26-byte SPI config block (selected mode, MSB first, 8-bit,
+/// software CS).
+///
+/// The vendor DLL maps mode 0..3 to CPOL at offset 6 (`0x0000`/`0x0002`) and
+/// CPHA at offset 8 (`0x0000`/`0x0001`). Mode 0 is the default instead of the
+/// vendor's historical mode 3: on CH347T hardware, mode 3 dropped/corrupted
+/// write commands whose final data byte had LSB=1, which broke page
+/// programming and status polling during erase.
+fn build_spi_config(speed: SpiSpeed, spi_mode: SpiMode) -> Result<[u8; 26]> {
     let index = speed.ch347_index().ok_or_else(|| {
         Error::Unsupported(format!(
-            "CH347 不支持 SPI 速率 {}（可选 60/30/15/7.5/3.75/1.875 MHz、937.5/468.75 kHz）",
+            "CH347 不支持 SPI 速率 {}（可选 30/15/7.5/3.75/1.875 MHz、937.5/468.75 kHz）",
             speed.label()
         ))
     })?;
@@ -429,8 +468,8 @@ fn build_spi_config(speed: SpiSpeed) -> Result<[u8; 26]> {
     put_u16(&mut cfg, 0, 0x0000); // 2-line full duplex
     put_u16(&mut cfg, 2, 0x0104); // SPI master
     put_u16(&mut cfg, 4, 0x0000); // 8-bit data
-    put_u16(&mut cfg, 6, 0x0002); // CPOL high
-    put_u16(&mut cfg, 8, 0x0001); // CPHA second edge (mode 3)
+    put_u16(&mut cfg, 6, if spi_mode.cpol() { 0x0002 } else { 0x0000 }); // CPOL
+    put_u16(&mut cfg, 8, if spi_mode.cpha() { 0x0001 } else { 0x0000 }); // CPHA
     put_u16(&mut cfg, 10, 0x0200); // software NSS
     // The CH347 register encodes the clock prescaler as index * 8.
     put_u16(&mut cfg, 12, u16::from(index) * 8);
@@ -457,6 +496,14 @@ fn spi_block_write_packet(chunk: &[u8]) -> Vec<u8> {
     packet
 }
 
+fn spi_readwrite_packet(chunk: &[u8]) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(3 + chunk.len());
+    packet.push(CMD_SPI_RD_WR);
+    packet.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+    packet.extend_from_slice(chunk);
+    packet
+}
+
 fn spi_block_read_request(len: usize) -> [u8; 7] {
     let mut packet = [0u8; 7];
     packet[0] = CMD_SPI_BLOCK_READ;
@@ -478,6 +525,23 @@ fn validate_spi_write_response(resp: &[u8]) -> Result<()> {
         return Err(Error::Protocol(format!(
             "CH347 SPI 写响应长度不足: {}",
             hex_bytes(resp)
+        )));
+    }
+    Ok(())
+}
+
+fn validate_spi_readwrite_response(resp: &[u8], expected_payload: usize) -> Result<()> {
+    if resp.len() < 3 || resp[0] != CMD_SPI_RD_WR {
+        return Err(Error::Protocol(format!(
+            "CH347 SPI 全双工响应异常: {}",
+            hex_bytes(resp)
+        )));
+    }
+    let payload_len = usize::from(resp[1]) | (usize::from(resp[2]) << 8);
+    if payload_len != expected_payload || resp.len() < 3 + payload_len {
+        return Err(Error::Protocol(format!(
+            "CH347 SPI 全双工响应长度异常（声明 {payload_len}，期望 {expected_payload}，实际 {}）",
+            resp.len().saturating_sub(3)
         )));
     }
     Ok(())
@@ -550,6 +614,44 @@ fn i2c_probe_stream(addr7: u8) -> Vec<u8> {
     ]
 }
 
+/// Read one training reference through the standard SPI NOR read path.
+fn read_training_block(
+    prog: &mut dyn Programmer,
+    chip: &ChipSpec,
+    range: ByteRange,
+    cancel: &CancelToken,
+) -> Result<Vec<u8>> {
+    SpiNor::new(prog, chip)?.read(range, cancel, &mut |_| {})
+}
+
+/// Data-read transactions eligible for CH347 read boost. Status/ID/SFDP/bank
+/// register reads stay at the trained base clock so control paths remain
+/// reliable; bulk memory and security-register reads use the boosted clock.
+fn transaction_uses_read_boost(write: &[u8], read_len: usize) -> bool {
+    if read_len == 0 || write.is_empty() {
+        return false;
+    }
+    !matches!(write[0], 0x05 | 0x35 | 0x15 | 0x9F | 0x5A | 0x16)
+}
+
+fn select_transaction_clock(
+    speed: SpiSpeed,
+    read_boost_enabled: bool,
+    write_boost_enabled: bool,
+    write_phase_active: bool,
+    write: &[u8],
+    read_len: usize,
+) -> SpiSpeed {
+    let boost = speed.ch347_boost().unwrap_or(speed);
+    if write_phase_active {
+        return if write_boost_enabled { boost } else { speed };
+    }
+    if read_boost_enabled && transaction_uses_read_boost(write, read_len) {
+        return boost;
+    }
+    speed
+}
+
 fn hex_bytes(bytes: &[u8]) -> String {
     bytes
         .iter()
@@ -580,8 +682,8 @@ impl Ch347 {
         Ok(())
     }
 
-    fn commit_spi_config(&mut self) -> Result<()> {
-        let cfg = build_spi_config(self.speed)?;
+    fn write_spi_config(&mut self, speed: SpiSpeed) -> Result<()> {
+        let cfg = build_spi_config(speed, self.spi_mode)?;
         let mut packet = Vec::with_capacity(3 + cfg.len());
         packet.push(CMD_SPI_INIT);
         packet.extend_from_slice(&(cfg.len() as u16).to_le_bytes());
@@ -610,15 +712,302 @@ impl Ch347 {
         Ok(())
     }
 
-    fn ensure_spi(&mut self) -> Result<()> {
-        if self.mode == BusMode::Spi {
+    fn switch_wire_speed(&mut self, desired: SpiSpeed) -> Result<()> {
+        if self.mode != BusMode::Spi {
+            self.wire_speed = desired;
             return Ok(());
         }
-        self.commit_spi_config()?;
-        self.driver
-            .write_bytes(&spi_cs_packet(SPI_CS_HIGH), &mut self.stats)?;
-        self.mode = BusMode::Spi;
+        if self.wire_speed == desired {
+            return Ok(());
+        }
+        let previous = self.wire_speed;
+        if let Err(err) = self.write_spi_config(desired) {
+            let _ = self.write_spi_config(previous);
+            return Err(err);
+        }
+        self.wire_speed = desired;
         Ok(())
+    }
+
+    fn write_phase_clock(&self) -> SpiSpeed {
+        if self.write_boost_enabled {
+            self.speed.ch347_boost().unwrap_or(self.speed)
+        } else {
+            self.speed
+        }
+    }
+
+    fn transaction_clock(&self, write: &[u8], read_len: usize) -> SpiSpeed {
+        select_transaction_clock(
+            self.speed,
+            self.read_boost_enabled,
+            self.write_boost_enabled,
+            self.write_phase_active,
+            write,
+            read_len,
+        )
+    }
+
+    fn ensure_spi(&mut self, desired_speed: SpiSpeed) -> Result<()> {
+        if self.mode == BusMode::Spi && self.wire_speed == desired_speed {
+            return Ok(());
+        }
+        let previous_mode = self.mode;
+        if let Err(err) = self.write_spi_config(desired_speed) {
+            if previous_mode == BusMode::Spi {
+                let _ = self.write_spi_config(self.wire_speed);
+            }
+            return Err(err);
+        }
+        self.wire_speed = desired_speed;
+        if previous_mode != BusMode::Spi {
+            if let Err(err) = self
+                .driver
+                .write_bytes(&spi_cs_packet(SPI_CS_HIGH), &mut self.stats)
+            {
+                self.mode = previous_mode;
+                return Err(err);
+            }
+            self.mode = BusMode::Spi;
+        }
+        Ok(())
+    }
+
+    fn train_spi_speed_inner(
+        &mut self,
+        chip: &ChipSpec,
+        cancel: &CancelToken,
+        log: &mut dyn FnMut(String),
+    ) -> Result<SpiTrainingResult> {
+        let baseline = CH347_TRAINING_BASELINE;
+        self.set_spi_speed(baseline)?;
+        let reference_len = HOST_TRAINING_BLOCK_LEN.min(chip.size_bytes);
+        log(format!(
+            "SPI 自动训练: 基准 {}，在芯片 8 个等分分区查找 {} 字节非 FF 参考段",
+            baseline.label(),
+            reference_len
+        ));
+
+        let references =
+            collect_training_references(chip.size_bytes, reference_len, cancel, |offset| {
+                read_training_block(self, chip, ByteRange::new(offset, reference_len), cancel)
+            })?;
+        let Some(primary) = references.first() else {
+            return Err(Error::Protocol(
+                "SPI 自动训练失败：芯片 8 个等分分区内未找到非 FF 参考段".into(),
+            ));
+        };
+        let reference_offset = primary.offset;
+        let confirm = read_training_block(
+            self,
+            chip,
+            ByteRange::new(reference_offset, reference_len),
+            cancel,
+        )?;
+        if confirm.as_slice() != primary.data.as_slice() {
+            return Err(Error::Protocol(format!(
+                "SPI 自动训练失败：{} 基准重复读取不一致",
+                baseline.label()
+            )));
+        }
+        let reference_crc32 = omniprog_core::crc32(&primary.data);
+        log(format!(
+            "SPI 自动训练: 参考段 0x{:X} - 0x{:X}，CRC32=0x{:08X}",
+            reference_offset,
+            reference_offset + reference_len,
+            reference_crc32
+        ));
+
+        let mut best_speed = baseline;
+        let mut attempts = Vec::new();
+        for speed in CH347_TRAINING_CANDIDATES.iter().rev().copied() {
+            cancel.checkpoint()?;
+            let mut matched_reads = 0u32;
+            let mut total_reads = 0u32;
+            let mut failure: Option<String> = None;
+            if let Err(err) = self.set_spi_speed(speed) {
+                failure = Some(format!("切换速率失败: {err}"));
+            } else {
+                let started = self.now();
+                loop {
+                    cancel.checkpoint()?;
+                    total_reads += 1;
+                    let reference = &references[(total_reads as usize - 1) % references.len()];
+                    let range = ByteRange::new(reference.offset, reference_len);
+                    match read_training_block(self, chip, range, cancel) {
+                        Ok(data) if data == reference.data => matched_reads += 1,
+                        Ok(_) => {
+                            failure = Some(format!(
+                                "第 {total_reads} 次读回与 {} 基准不一致（参考段 0x{:X}）",
+                                baseline.label(),
+                                reference.offset
+                            ));
+                            break;
+                        }
+                        Err(err) => {
+                            failure = Some(format!("第 {total_reads} 次读取失败: {err}"));
+                            break;
+                        }
+                    }
+                    if training_probe_done(self, started, matched_reads, total_reads) {
+                        break;
+                    }
+                }
+            }
+            let passed = failure.is_none() && matched_reads >= HOST_TRAINING_REPEATS;
+            if passed {
+                best_speed = speed;
+                log(format!(
+                    "SPI 训练 {}: 通过（{matched_reads}/{total_reads} 次读回一致）",
+                    speed.label()
+                ));
+            } else if let Some(ref error) = failure {
+                log(format!(
+                    "SPI 训练 {}: 失败（{error}），继续测试下一档",
+                    speed.label()
+                ));
+            }
+            attempts.push(SpiTrainingAttempt {
+                speed,
+                read_boost: false,
+                passed,
+                matched_reads,
+                total_reads,
+                error: failure,
+            });
+            if passed {
+                break;
+            }
+        }
+
+        // Optional highest mode: 30 MHz base + read boost (60 MHz data reads).
+        // Test it only after the 30 MHz base clock itself passed. CH347T 60 MHz
+        // reads can show sparse 0->1 sampling errors over longer sustained
+        // reads even when repeated small reference blocks look clean, so also
+        // snapshot a 1 MiB (or whole-chip) range at 30 MHz and compare the
+        // boosted readback against it.
+        let mut best_read_boost = false;
+        if best_speed == SpiSpeed::Mhz30 {
+            cancel.checkpoint()?;
+            const BOOST_VERIFY_LEN: u64 = 1024 * 1024;
+            let verify_len = BOOST_VERIFY_LEN.min(chip.size_bytes).max(reference_len);
+            let verify_start = if chip.size_bytes > verify_len {
+                reference_offset.min(chip.size_bytes - verify_len)
+            } else {
+                0
+            };
+            let verify_range = ByteRange::new(verify_start, verify_len);
+            let mut matched_reads = 0u32;
+            let mut total_reads = 0u32;
+            let mut failure: Option<String> = None;
+            let baseline_snapshot = match read_training_block(self, chip, verify_range, cancel) {
+                Ok(data) => Some(data),
+                Err(err) => {
+                    failure = Some(format!("读取 30 MHz 基础校验范围失败: {err}"));
+                    None
+                }
+            };
+            if let Some(baseline_data) = baseline_snapshot.as_ref() {
+                if let Err(err) = self.set_read_boost(true) {
+                    failure = Some(format!("开启读取翻倍失败: {err}"));
+                } else {
+                    let started = self.now();
+                    loop {
+                        cancel.checkpoint()?;
+                        total_reads += 1;
+                        if total_reads == 1 {
+                            match read_training_block(self, chip, verify_range, cancel) {
+                                Ok(data) if data == *baseline_data => matched_reads += 1,
+                                Ok(data) => {
+                                    let offset = data
+                                        .iter()
+                                        .zip(baseline_data.iter())
+                                        .position(|(actual, expected)| actual != expected)
+                                        .map(|index| verify_start + index as u64)
+                                        .unwrap_or(verify_start);
+                                    failure = Some(format!(
+                                        "第 {total_reads} 次 60 MHz 读回与 30 MHz 基础读取不一致（偏移 0x{:X}）",
+                                        offset
+                                    ));
+                                    break;
+                                }
+                                Err(err) => {
+                                    failure =
+                                        Some(format!("第 {total_reads} 次 60 MHz 读取失败: {err}"));
+                                    break;
+                                }
+                            }
+                        } else {
+                            let reference =
+                                &references[(total_reads as usize - 2) % references.len()];
+                            let range = ByteRange::new(reference.offset, reference_len);
+                            match read_training_block(self, chip, range, cancel) {
+                                Ok(data) if data == reference.data => matched_reads += 1,
+                                Ok(_) => {
+                                    failure = Some(format!(
+                                        "第 {total_reads} 次 60 MHz 读回与 {} 基准不一致（参考段 0x{:X}）",
+                                        baseline.label(),
+                                        reference.offset
+                                    ));
+                                    break;
+                                }
+                                Err(err) => {
+                                    failure =
+                                        Some(format!("第 {total_reads} 次 60 MHz 读取失败: {err}"));
+                                    break;
+                                }
+                            }
+                        }
+                        if training_probe_done(self, started, matched_reads, total_reads) {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                total_reads = 1;
+            }
+            let passed = failure.is_none() && matched_reads >= HOST_TRAINING_REPEATS;
+            if passed {
+                best_read_boost = true;
+                log(format!(
+                    "SPI 训练 60 MHz（30 MHz + 读取翻倍）: 通过（{matched_reads}/{total_reads} 次读回一致）"
+                ));
+            } else if let Some(ref error) = failure {
+                log(format!(
+                    "SPI 训练 60 MHz（30 MHz + 读取翻倍）: 失败（{error}），使用 30 MHz 基础挡位"
+                ));
+            }
+            attempts.push(SpiTrainingAttempt {
+                speed: SpiSpeed::Mhz30,
+                read_boost: true,
+                passed,
+                matched_reads,
+                total_reads,
+                error: failure,
+            });
+        } else {
+            log("SPI 训练 60 MHz（30 MHz + 读取翻倍）: 跳过（30 MHz 基础挡位未通过）".into());
+        }
+
+        self.set_read_boost(false)?;
+        self.set_spi_speed(best_speed)?;
+        if best_read_boost {
+            self.set_read_boost(true)?;
+            log("SPI 自动训练完成: 最高稳定配置 30 MHz + 读取翻倍（60 MHz），已自动选择".into());
+        } else {
+            log(format!(
+                "SPI 自动训练完成: 最高稳定速率 {}，已自动选择",
+                best_speed.label()
+            ));
+        }
+        Ok(SpiTrainingResult {
+            reference_offset,
+            reference_len,
+            reference_crc32,
+            best_speed,
+            best_read_boost,
+            attempts,
+        })
     }
 
     fn ensure_i2c(&mut self) -> Result<()> {
@@ -640,6 +1029,30 @@ impl Ch347 {
     fn cs(&mut self, level: u8) -> Result<()> {
         self.driver
             .write_bytes(&spi_cs_packet(level), &mut self.stats)
+    }
+
+    /// Fast single-packet transaction for short commands/reads: select CS
+    /// with auto-release, send a `0xC2` full-duplex transfer (appending
+    /// `read_len` dummy bytes) and return the captured read tail. This cuts a
+    /// 6-transfer manual CS + `0xC4` + `0xC3` poll down to 3 transfers.
+    fn spi_transfer_short(&mut self, write: &[u8], read_len: usize) -> Result<Vec<u8>> {
+        let total = write.len() + read_len;
+        let mut payload = Vec::with_capacity(total);
+        payload.extend_from_slice(write);
+        payload.resize(total, 0xFF);
+        let result = (|| -> Result<Vec<u8>> {
+            self.cs(SPI_CS_LOW_AUTO)?;
+            let packet = spi_readwrite_packet(&payload);
+            self.driver.write_bytes(&packet, &mut self.stats)?;
+            let resp = self.driver.read_bytes(3 + total, &mut self.stats)?;
+            validate_spi_readwrite_response(&resp, total)?;
+            Ok(resp[3 + write.len()..3 + total].to_vec())
+        })();
+        if result.is_err() {
+            // Best-effort release in case auto-deactivate did not run.
+            let _ = self.cs(SPI_CS_HIGH);
+        }
+        result
     }
 
     fn spi_read_block(&mut self, read_len: usize) -> Result<Vec<u8>> {
@@ -703,7 +1116,15 @@ impl Programmer for Ch347 {
         if write.is_empty() && read_len == 0 {
             return Ok(Vec::new());
         }
-        self.ensure_spi()?;
+        let desired_clock = self.transaction_clock(write, read_len);
+        self.ensure_spi(desired_clock)?;
+        if !write.is_empty() && write.len() + read_len <= SPI_MAX_TRX {
+            let response = self.spi_transfer_short(write, read_len)?;
+            self.stats.transactions += 1;
+            self.stats.bytes_out += write.len() as u64;
+            self.stats.bytes_in += read_len as u64;
+            return Ok(response);
+        }
         self.cs(SPI_CS_LOW)?;
         let result = (|| -> Result<Vec<u8>> {
             for chunk in write.chunks(SPI_MAX_TRX) {
@@ -779,19 +1200,63 @@ impl Programmer for Ch347 {
 
     fn set_spi_speed(&mut self, speed: SpiSpeed) -> Result<()> {
         if speed.ch347_index().is_none() {
-            return build_spi_config(speed).map(|_| ());
+            return Err(Error::Unsupported(format!(
+                "CH347 不支持 SPI 速率 {}（可选 30/15/7.5/3.75/1.875 MHz、937.5/468.75 kHz）",
+                speed.label()
+            )));
+        }
+        if !SpiSpeed::CH347_STEPS.contains(&speed) {
+            return Err(Error::Unsupported(format!(
+                "CH347 可选 SPI 速率最高 30 MHz；{} 只能通过读取翻倍/写入翻倍启用",
+                speed.label()
+            )));
         }
         let previous = self.speed;
         self.speed = speed;
-        if self.mode == BusMode::Spi
-            && let Err(err) = self.commit_spi_config()
-        {
+        let desired = if self.write_phase_active {
+            self.write_phase_clock()
+        } else {
+            self.speed
+        };
+        if let Err(err) = self.switch_wire_speed(desired) {
             self.speed = previous;
-            let _ = self.commit_spi_config();
             return Err(err);
         }
         if self.mode == BusMode::I2c {
             // Re-initialize the SPI controller with the new clock on the next
+            // SPI operation.
+            self.mode = BusMode::None;
+        }
+        Ok(())
+    }
+
+    fn supports_spi_mode(&self) -> bool {
+        true
+    }
+
+    fn spi_mode(&self) -> Option<SpiMode> {
+        Some(self.spi_mode)
+    }
+
+    fn set_spi_mode(&mut self, spi_mode: SpiMode) -> Result<()> {
+        if self.spi_mode == spi_mode {
+            if self.mode == BusMode::I2c {
+                self.mode = BusMode::None;
+            }
+            return Ok(());
+        }
+        let previous = self.spi_mode;
+        self.spi_mode = spi_mode;
+        if self.mode == BusMode::Spi {
+            let speed = self.wire_speed;
+            if let Err(err) = self.write_spi_config(speed) {
+                self.spi_mode = previous;
+                let _ = self.write_spi_config(speed);
+                return Err(err);
+            }
+        }
+        if self.mode == BusMode::I2c {
+            // Re-initialize the SPI controller with the new mode on the next
             // SPI operation.
             self.mode = BusMode::None;
         }
@@ -809,25 +1274,101 @@ impl Programmer for Ch347 {
         log: &mut dyn FnMut(String),
         _progress: &mut dyn FnMut(Progress),
     ) -> Result<SpiTrainingResult> {
+        if !matches!(chip.geometry, ChipGeometry::SpiNor { .. }) {
+            return Err(Error::Unsupported(format!(
+                "{}: SPI 自动训练仅支持 SPI NOR 芯片",
+                chip.name
+            )));
+        }
+        if chip.size_bytes == 0 {
+            return Err(Error::Unsupported(format!(
+                "{}: 芯片容量为 0，无法建立训练参考段",
+                chip.name
+            )));
+        }
         let original_speed = self.speed;
-        let result = host_train_spi_speed(
-            self,
-            chip,
-            CH347_TRAINING_BASELINE,
-            &CH347_TRAINING_CANDIDATES,
-            cancel,
-            log,
-        );
+        let original_read_boost = self.read_boost_enabled;
+        self.set_read_boost(false)?;
+        let result = self.train_spi_speed_inner(chip, cancel, log);
         match result {
             Ok(outcome) => Ok(outcome),
-            Err(err) => match self.set_spi_speed(original_speed) {
-                Ok(()) => Err(err),
-                Err(restore_err) => Err(Error::Protocol(format!(
-                    "SPI 自动训练失败: {err}；恢复原 SPI 速率 {} 也失败: {restore_err}",
-                    original_speed.label()
-                ))),
-            },
+            Err(err) => {
+                let restore_speed = self.set_spi_speed(original_speed);
+                let restore_boost = self.set_read_boost(original_read_boost);
+                match (restore_speed, restore_boost) {
+                    (Ok(()), Ok(())) => Err(err),
+                    (Err(restore_err), _) => Err(Error::Protocol(format!(
+                        "SPI 自动训练失败: {err}；恢复原 SPI 速率 {} 也失败: {restore_err}",
+                        original_speed.label()
+                    ))),
+                    (Ok(()), Err(restore_err)) => Err(Error::Protocol(format!(
+                        "SPI 自动训练失败: {err}；恢复原读取翻倍状态也失败: {restore_err}"
+                    ))),
+                }
+            }
         }
+    }
+
+    fn supports_read_boost(&self) -> bool {
+        true
+    }
+
+    fn set_read_boost(&mut self, enabled: bool) -> Result<()> {
+        let previous = self.read_boost_enabled;
+        if previous == enabled {
+            return Ok(());
+        }
+        self.read_boost_enabled = enabled;
+        if !self.write_phase_active
+            && !enabled
+            && let Err(err) = self.switch_wire_speed(self.speed)
+        {
+            self.read_boost_enabled = previous;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn supports_write_boost(&self) -> bool {
+        true
+    }
+
+    fn set_write_boost(&mut self, enabled: bool) -> Result<()> {
+        let previous = self.write_boost_enabled;
+        if previous == enabled {
+            return Ok(());
+        }
+        self.write_boost_enabled = enabled;
+        if self.write_phase_active {
+            let desired = self.write_phase_clock();
+            if let Err(err) = self.switch_wire_speed(desired) {
+                self.write_boost_enabled = previous;
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    fn set_write_phase(&mut self, active: bool) -> Result<()> {
+        if self.write_phase_active == active {
+            return Ok(());
+        }
+        let previous = self.write_phase_active;
+        self.write_phase_active = active;
+        let desired = if active {
+            self.write_phase_clock()
+        } else {
+            self.speed
+        };
+        if let Err(err) = self.switch_wire_speed(desired) {
+            self.write_phase_active = previous;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn status_poll_initial_delay(&self) -> Duration {
+        CH347_STATUS_POLL_INITIAL_DELAY
     }
 
     fn now(&mut self) -> Duration {
@@ -876,16 +1417,112 @@ mod tests {
 
     #[test]
     fn spi_config_matches_ch347_register_layout() {
-        let cfg = build_spi_config(SpiSpeed::Mhz15).unwrap();
+        let cfg = build_spi_config(SpiSpeed::Mhz15, DEFAULT_SPI_MODE).unwrap();
         assert_eq!(cfg.len(), 26);
         assert_eq!(u16::from_le_bytes([cfg[0], cfg[1]]), 0x0000);
         assert_eq!(u16::from_le_bytes([cfg[2], cfg[3]]), 0x0104);
-        assert_eq!(u16::from_le_bytes([cfg[6], cfg[7]]), 0x0002);
-        assert_eq!(u16::from_le_bytes([cfg[8], cfg[9]]), 0x0001);
+        assert_eq!(u16::from_le_bytes([cfg[6], cfg[7]]), 0x0000);
+        assert_eq!(u16::from_le_bytes([cfg[8], cfg[9]]), 0x0000);
         assert_eq!(u16::from_le_bytes([cfg[10], cfg[11]]), 0x0200);
         assert_eq!(u16::from_le_bytes([cfg[12], cfg[13]]), 16);
         assert_eq!(cfg[20], 0xFF);
-        assert!(build_spi_config(SpiSpeed::Mhz36).is_err());
+        assert!(build_spi_config(SpiSpeed::Mhz36, DEFAULT_SPI_MODE).is_err());
+    }
+
+    #[test]
+    fn selectable_ch347_speeds_cap_at_30_mhz_and_boost_doubles() {
+        assert_eq!(SpiSpeed::CH347_STEPS[0], SpiSpeed::Mhz30);
+        assert!(!SpiSpeed::CH347_STEPS.contains(&SpiSpeed::Mhz60));
+        assert_eq!(SpiSpeed::Mhz30.ch347_boost(), Some(SpiSpeed::Mhz60));
+        assert_eq!(SpiSpeed::Mhz15.ch347_boost(), Some(SpiSpeed::Mhz30));
+        assert_eq!(SpiSpeed::Khz468_75.ch347_boost(), Some(SpiSpeed::Khz937_5));
+        assert_eq!(SpiSpeed::Mhz60.ch347_boost(), None);
+        assert_eq!(SpiSpeed::Mhz36.ch347_boost(), None);
+        let boost = build_spi_config(SpiSpeed::Mhz60, DEFAULT_SPI_MODE).unwrap();
+        assert_eq!(u16::from_le_bytes([boost[12], boost[13]]), 0);
+        let base = build_spi_config(SpiSpeed::Mhz30, DEFAULT_SPI_MODE).unwrap();
+        assert_eq!(u16::from_le_bytes([base[12], base[13]]), 8);
+    }
+
+    #[test]
+    fn read_boost_classification_keeps_control_reads_at_base_clock() {
+        assert!(transaction_uses_read_boost(&[0x03, 0, 0, 0], 4096));
+        assert!(transaction_uses_read_boost(&[0x48, 0, 0x10, 0], 256));
+        assert!(!transaction_uses_read_boost(&[0x05], 1));
+        assert!(!transaction_uses_read_boost(&[0x35], 1));
+        assert!(!transaction_uses_read_boost(&[0x9F], 3));
+        assert!(!transaction_uses_read_boost(&[0x5A, 0, 0, 0, 0], 256));
+        assert!(!transaction_uses_read_boost(&[0x02, 0, 0, 0], 0));
+        assert!(!transaction_uses_read_boost(&[], 4));
+    }
+
+    #[test]
+    fn transaction_clock_applies_boost_to_selected_phases_only() {
+        let read = [0x03u8, 0, 0, 0];
+        let status = [0x05u8];
+        let pp = [0x02u8, 0, 0, 0];
+        // Base clock: neither boost changes anything.
+        assert_eq!(
+            select_transaction_clock(SpiSpeed::Mhz30, false, false, false, &read, 4096),
+            SpiSpeed::Mhz30
+        );
+        // Read boost affects data reads, never status polls or writes.
+        assert_eq!(
+            select_transaction_clock(SpiSpeed::Mhz30, true, false, false, &read, 4096),
+            SpiSpeed::Mhz60
+        );
+        assert_eq!(
+            select_transaction_clock(SpiSpeed::Mhz30, true, false, false, &status, 1),
+            SpiSpeed::Mhz30
+        );
+        assert_eq!(
+            select_transaction_clock(SpiSpeed::Mhz15, true, false, false, &read, 4096),
+            SpiSpeed::Mhz30
+        );
+        // Write phase uses write boost for every transaction, including
+        // status polls and page programs; read boost never leaks into it.
+        assert_eq!(
+            select_transaction_clock(SpiSpeed::Mhz30, true, true, true, &status, 1),
+            SpiSpeed::Mhz60
+        );
+        assert_eq!(
+            select_transaction_clock(SpiSpeed::Mhz30, false, true, true, &pp, 0),
+            SpiSpeed::Mhz60
+        );
+        assert_eq!(
+            select_transaction_clock(SpiSpeed::Mhz30, true, false, true, &read, 4096),
+            SpiSpeed::Mhz30
+        );
+        // 60 MHz is already the hardware maximum, so boost is a no-op.
+        assert_eq!(
+            select_transaction_clock(SpiSpeed::Mhz60, true, true, true, &pp, 0),
+            SpiSpeed::Mhz60
+        );
+    }
+
+    #[test]
+    fn spi_config_encodes_all_four_spi_modes() {
+        let expected = [
+            (SpiMode::Mode0, 0x0000, 0x0000),
+            (SpiMode::Mode1, 0x0000, 0x0001),
+            (SpiMode::Mode2, 0x0002, 0x0000),
+            (SpiMode::Mode3, 0x0002, 0x0001),
+        ];
+        for (mode, cpol, cpha) in expected {
+            let cfg = build_spi_config(SpiSpeed::Mhz15, mode).unwrap();
+            assert_eq!(
+                u16::from_le_bytes([cfg[6], cfg[7]]),
+                cpol,
+                "{}",
+                mode.label()
+            );
+            assert_eq!(
+                u16::from_le_bytes([cfg[8], cfg[9]]),
+                cpha,
+                "{}",
+                mode.label()
+            );
+        }
     }
 
     #[test]

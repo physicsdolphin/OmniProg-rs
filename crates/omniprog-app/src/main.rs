@@ -18,7 +18,7 @@ use omniprog_core::range::ByteRange;
 use omniprog_core::security::SecurityRegisterSpec;
 use omniprog_core::{
     FillPattern, MemoryPattern, PAUSE_ACK_TIMEOUT, SocketMode, SocketState, SpiChannelSetting,
-    SpiSpeed, SpiVcc, Voltage, crc32, fill_pattern_bytes, fmt_size,
+    SpiMode, SpiSpeed, SpiVcc, Voltage, crc32, fill_pattern_bytes, fmt_size,
 };
 use omniprog_transport::{DriverBackend, profiles_for_backend};
 use service::{
@@ -655,6 +655,7 @@ enum Message {
     TransportChanged(Option<usize>),
     ProfileChanged(Option<usize>),
     SpiSpeedChanged(Option<usize>),
+    SpiModeChanged(Option<usize>),
     ProgrammerSpeedChanged(Option<usize>),
     ChannelChanged(Option<usize>),
     Xtw3ModeChanged(Option<usize>),
@@ -668,7 +669,8 @@ enum Message {
     XtwFirmwarePicked(Result<Option<PathBuf>, String>),
     XtwFirmwareConfirmClosed(ContentDialogResult),
     Xtw3FirmwareConfirmClosed(ContentDialogResult),
-    XtwReadBoostRiskClosed(ContentDialogResult),
+    ReadBoostRiskClosed(ContentDialogResult),
+    SpiMode3WarningClosed(ContentDialogResult),
     ToggleXtwCopyDirection,
     RunXtwCopy,
     DeviceChanged(Option<usize>),
@@ -897,6 +899,10 @@ struct ProgrammerTabUiState {
     spi_speed_dirty: bool,
     spi_speed_step_count: usize,
     spi_auto_train: bool,
+    spi_mode_index: usize,
+    spi_mode_applied_index: usize,
+    spi_mode_dirty: bool,
+    spi_mode_supported: bool,
     channel_supported: bool,
     channel_index: usize,
     channel_applied_index: usize,
@@ -980,6 +986,10 @@ impl Default for ProgrammerTabUiState {
             spi_speed_dirty: false,
             spi_speed_step_count: SpiSpeed::XTW5_UNIVERSAL_STEPS,
             spi_auto_train: false,
+            spi_mode_index: 0,
+            spi_mode_applied_index: 0,
+            spi_mode_dirty: false,
+            spi_mode_supported: false,
             channel_supported: false,
             channel_index: 0,
             channel_applied_index: 0,
@@ -1094,6 +1104,14 @@ struct OmniProgApp {
     /// host-side SPI training and select the highest stable rate (XTW-5 also
     /// considers the optional 36 MHz read-boost mode).
     spi_auto_train: bool,
+    /// CH347 SPI mode selector index (0..3): user selection.
+    spi_mode_index: usize,
+    /// Last successful CH347 SPI mode selection.
+    spi_mode_applied_index: usize,
+    /// Selected mode has not been applied to the current session yet.
+    spi_mode_dirty: bool,
+    /// Connected programmer exposes selectable SPI modes.
+    spi_mode_supported: bool,
     channel_supported: bool,
     /// XTW-5 SPI channel selector index: 0=auto, 1=channel 0 (SPI1), 2=channel 1 (SPI2).
     channel_index: usize,
@@ -1225,7 +1243,8 @@ struct OmniProgApp {
     confirm: Option<ConfirmState>,
     xtw_firmware_confirm: Option<PathBuf>,
     xtw3_firmware_confirm: Option<PathBuf>,
-    xtw_read_boost_risk: Option<ReadBoostRiskAction>,
+    read_boost_risk: Option<ReadBoostRiskAction>,
+    spi_mode3_warning: Option<usize>,
     fill_dialog: Option<FillDialogState>,
     save_range_dialog: Option<SaveRangeDialogState>,
     load_at_offset_dialog: Option<LoadAtOffsetDialogState>,
@@ -3776,6 +3795,10 @@ impl OmniProgApp {
             spi_speed_dirty: self.spi_speed_dirty,
             spi_speed_step_count: self.spi_speed_step_count,
             spi_auto_train: self.spi_auto_train,
+            spi_mode_index: self.spi_mode_index,
+            spi_mode_applied_index: self.spi_mode_applied_index,
+            spi_mode_dirty: self.spi_mode_dirty,
+            spi_mode_supported: self.spi_mode_supported,
             channel_supported: self.channel_supported,
             channel_index: self.channel_index,
             channel_applied_index: self.channel_applied_index,
@@ -3862,6 +3885,10 @@ impl OmniProgApp {
         self.spi_speed_dirty = state.spi_speed_dirty;
         self.spi_speed_step_count = state.spi_speed_step_count;
         self.spi_auto_train = state.spi_auto_train;
+        self.spi_mode_index = state.spi_mode_index;
+        self.spi_mode_applied_index = state.spi_mode_applied_index;
+        self.spi_mode_dirty = state.spi_mode_dirty;
+        self.spi_mode_supported = state.spi_mode_supported;
         self.channel_supported = state.channel_supported;
         self.channel_index = state.channel_index;
         self.channel_applied_index = state.channel_applied_index;
@@ -3992,7 +4019,8 @@ impl OmniProgApp {
             self.confirm = None;
             self.xtw_firmware_confirm = None;
             self.xtw3_firmware_confirm = None;
-            self.xtw_read_boost_risk = None;
+            self.read_boost_risk = None;
+            self.spi_mode3_warning = None;
             self.fill_dialog = None;
             self.save_range_dialog = None;
             self.load_at_offset_dialog = None;
@@ -4085,6 +4113,7 @@ impl OmniProgApp {
         let previous = self.transport_index;
         self.transport_index = transport_index;
         self.reset_spi_speed_for_transport(previous, self.transport_index);
+        self.reset_spi_mode_for_transport(previous, self.transport_index);
         self.profile_index = profile_index;
         self.devices = candidate.devices;
         let selected = candidate.device_position.saturating_add(1);
@@ -4093,7 +4122,8 @@ impl OmniProgApp {
         } else {
             0
         });
-        self.xtw_read_boost_risk = None;
+        self.read_boost_risk = None;
+        self.spi_mode3_warning = None;
         self.ch341a_1v8_warning = None;
         self.auto_probe_step_success = None;
         if self.transport_index == 9 {
@@ -4171,7 +4201,8 @@ impl OmniProgApp {
         self.profile_index = 0;
         self.devices.clear();
         self.device_index = Some(0);
-        self.xtw_read_boost_risk = None;
+        self.read_boost_risk = None;
+        self.spi_mode3_warning = None;
         self.ch341a_1v8_warning = None;
         let profile_id = profiles_for_transport(0)
             .first()
@@ -4267,7 +4298,8 @@ impl OmniProgApp {
             && self.ch341a_1v8_warning.is_none()
             && self.xtw_firmware_confirm.is_none()
             && self.xtw3_firmware_confirm.is_none()
-            && self.xtw_read_boost_risk.is_none()
+            && self.read_boost_risk.is_none()
+            && self.spi_mode3_warning.is_none()
             && !self.ext_dialog_open
             && !self.batch_burn_enabled
     }
@@ -4379,7 +4411,13 @@ impl OmniProgApp {
         self.xtw3_socket_state = None;
         self.xtw3_mode_applied_index = 0;
         self.spi_vcc_applied_index = 0;
-        self.xtw_read_boost_risk = None;
+        self.spi_mode_supported = false;
+        self.spi_mode_applied_index = 0;
+        if self.spi_mode_index != 0 {
+            self.spi_mode_dirty = true;
+        }
+        self.read_boost_risk = None;
+        self.spi_mode3_warning = None;
         // The next firmware is unknown, so only offer the steps every
         // 0x3A implementation takes.
         self.set_spi_speed_step_count(SpiSpeed::XTW5_UNIVERSAL_STEPS);
@@ -4472,6 +4510,8 @@ impl OmniProgApp {
                 channel_active,
                 channel_available,
                 low_spi_speed_supported,
+                spi_mode_supported,
+                spi_mode,
             } => {
                 let preserve_auto_probe = self.auto_probe_active;
                 let was_firmware_updating = self.firmware_updating;
@@ -4506,7 +4546,8 @@ impl OmniProgApp {
                 self.security_data.fill(None);
                 if self.spi_auto_train {
                     // Auto mode starts with both manual boost flags off; the
-                    // training run re-applies read boost only if 36 MHz passes.
+                    // training run re-applies read boost only if the boosted
+                    // stage passes (XTW-5 18->36 MHz, CH347 30->60 MHz).
                     self.read_boost_enabled = false;
                     self.read_boost_applied = false;
                     self.write_boost_enabled = false;
@@ -4542,27 +4583,30 @@ impl OmniProgApp {
                         self.channel_active == Some(1)
                     };
                 let channel_boost_ok = !self.channel_supported || !pending_channel_one;
+                let boost_transport = matches!(self.transport_index, 4 | 6);
                 self.read_boost_supported =
-                    read_boost_supported && self.transport_index == 4 && channel_boost_ok;
+                    read_boost_supported && boost_transport && channel_boost_ok;
                 if !self.read_boost_supported {
                     self.read_boost_enabled = false;
                     self.read_boost_applied = false;
                 } else {
                     // Sync the device with the current checkbox state after
-                    // every connection (the flag is RAM-only in firmware).
-                    self.service.send(Command::SetXtwReadBoost {
+                    // every connection (XTW-5 flags are RAM-only in firmware;
+                    // CH347 applies read boost on the next data-read phase).
+                    self.service.send(Command::SetReadBoost {
                         enabled: self.read_boost_enabled,
                     });
                 }
                 self.write_boost_supported =
-                    write_boost_supported && self.transport_index == 4 && channel_boost_ok;
+                    write_boost_supported && boost_transport && channel_boost_ok;
                 if !self.write_boost_supported {
                     self.write_boost_enabled = false;
                     self.write_boost_applied = false;
                 } else {
                     // Sync the device with the current checkbox state after
-                    // every connection (the flag is RAM-only in firmware).
-                    self.service.send(Command::SetXtwWriteBoost {
+                    // every connection (XTW-5 flags are RAM-only in firmware;
+                    // CH347 applies write boost on the next program/erase phase).
+                    self.service.send(Command::SetWriteBoost {
                         enabled: self.write_boost_enabled,
                     });
                 }
@@ -4583,6 +4627,25 @@ impl OmniProgApp {
                     let speed = self.spi_speed_catalog()
                         [self.spi_speed_index.min(self.spi_speed_catalog().len() - 1)];
                     self.service.send(Command::SetSpiSpeed { speed });
+                }
+                self.spi_mode_supported = spi_mode_supported && self.transport_index == 6;
+                if self.spi_mode_supported {
+                    let active_index = spi_mode.map(SpiMode::selector_index);
+                    if self.spi_mode_dirty {
+                        if let Some(mode) = SpiMode::from_selector_index(self.spi_mode_index) {
+                            if active_index == Some(mode.selector_index()) {
+                                self.spi_mode_applied_index = mode.selector_index();
+                                self.spi_mode_dirty = false;
+                            } else {
+                                self.service.send(Command::SetSpiMode { mode });
+                            }
+                        }
+                    } else if let Some(active_index) = active_index {
+                        self.spi_mode_index = active_index;
+                        self.spi_mode_applied_index = active_index;
+                    }
+                } else {
+                    self.spi_mode_applied_index = 0;
                 }
                 if self.transport_index == 7 {
                     self.xtw3_socket_state = None;
@@ -4666,14 +4729,30 @@ impl OmniProgApp {
                     self.spi_speed_dirty = false;
                 }
             }
+            Event::SpiModeApplied { mode, ok } => {
+                if self.transport_index != 6 {
+                    return;
+                }
+                let selector = mode.selector_index();
+                if ok {
+                    self.spi_mode_applied_index = selector;
+                    if self.spi_mode_index == selector {
+                        self.spi_mode_dirty = false;
+                    }
+                } else if self.spi_mode_index == selector {
+                    self.spi_mode_index = self.spi_mode_applied_index;
+                    self.spi_mode_dirty = false;
+                }
+            }
             Event::SpiTrainingFinished { speed, read_boost } => {
                 if let Some(index) = self.spi_speed_catalog().iter().position(|s| *s == speed) {
                     self.spi_speed_index = index;
                     self.spi_speed_applied_index = index;
                     self.spi_speed_dirty = false;
                 }
-                let read_boost =
-                    read_boost && self.transport_index == 4 && self.xtw_channel_allows_boost();
+                let read_boost = read_boost
+                    && ((self.transport_index == 4 && self.xtw_channel_allows_boost())
+                        || self.transport_index == 6);
                 self.read_boost_enabled = read_boost;
                 self.read_boost_applied = read_boost;
             }
@@ -4690,11 +4769,11 @@ impl OmniProgApp {
                     self.read_boost_applied = false;
                     self.write_boost_enabled = false;
                     self.write_boost_applied = false;
-                    self.xtw_read_boost_risk = None;
+                    self.read_boost_risk = None;
                     self.push_log("自动训练未成功，已退出 Auto train 并恢复原 SPI 速率".into());
                 }
             }
-            Event::XtwReadBoostApplied { enabled, ok } => {
+            Event::ReadBoostApplied { enabled, ok } => {
                 if ok {
                     self.read_boost_applied = enabled;
                     self.read_boost_enabled = enabled;
@@ -4702,7 +4781,7 @@ impl OmniProgApp {
                     self.read_boost_enabled = self.read_boost_applied;
                 }
             }
-            Event::XtwWriteBoostApplied { enabled, ok } => {
+            Event::WriteBoostApplied { enabled, ok } => {
                 if ok {
                     self.write_boost_applied = enabled;
                     self.write_boost_enabled = enabled;
@@ -4743,7 +4822,7 @@ impl OmniProgApp {
                         self.write_boost_applied = false;
                     }
                     if !boost_capable {
-                        self.xtw_read_boost_risk = None;
+                        self.read_boost_risk = None;
                     }
                 }
             }
@@ -5401,6 +5480,10 @@ impl Component for OmniProgApp {
             spi_speed_dirty: false,
             spi_speed_step_count: SpiSpeed::XTW5_UNIVERSAL_STEPS,
             spi_auto_train: false,
+            spi_mode_index: 0,
+            spi_mode_applied_index: 0,
+            spi_mode_dirty: false,
+            spi_mode_supported: false,
             channel_supported: false,
             channel_index: 0,
             channel_applied_index: 0,
@@ -5505,7 +5588,8 @@ impl Component for OmniProgApp {
             confirm: None,
             xtw_firmware_confirm: None,
             xtw3_firmware_confirm: None,
-            xtw_read_boost_risk: None,
+            read_boost_risk: None,
+            spi_mode3_warning: None,
             fill_dialog: None,
             save_range_dialog: None,
             load_at_offset_dialog: None,
@@ -5612,12 +5696,14 @@ impl Component for OmniProgApp {
                 self.stop_batch_burn("切换接口");
                 self.transport_index = index.min(9);
                 self.reset_spi_speed_for_transport(previous, self.transport_index);
+                self.reset_spi_mode_for_transport(previous, self.transport_index);
                 if self.transport_index == 9 {
                     self.service.send(Command::SetSpeedIndex {
                         index: self.spi_speed_index as u8,
                     });
                 }
-                self.xtw_read_boost_risk = None;
+                self.read_boost_risk = None;
+                self.spi_mode3_warning = None;
                 self.ch341a_1v8_warning = None;
                 self.profile_index = 0;
                 self.devices.clear();
@@ -5658,18 +5744,54 @@ impl Component for OmniProgApp {
                 if index >= self.spi_speed_catalog().len() {
                     return;
                 }
-                if self.transport_index == 4
+                if matches!(self.transport_index, 4 | 6)
                     && index != self.spi_speed_index
-                    && self.is_xtw_36mhz_read_combo(index, self.read_boost_enabled)
+                    && self.is_read_boost_risk_combo(index, self.read_boost_enabled)
                 {
                     self.spi_auto_train = false;
-                    self.xtw_read_boost_risk = Some(ReadBoostRiskAction::SelectSpiSpeed(index));
+                    self.read_boost_risk = Some(ReadBoostRiskAction::SelectSpiSpeed(index));
                 } else {
                     self.spi_auto_train = false;
                     self.apply_spi_speed_selection(index);
                 }
             }
             Message::SpiSpeedChanged(None) => {}
+            Message::SpiModeChanged(Some(index)) => {
+                if self.transport_index != 6 || self.busy {
+                    return;
+                }
+                let Some(mode) = SpiMode::from_selector_index(index) else {
+                    return;
+                };
+                if self.connected && !self.spi_mode_supported {
+                    self.spi_mode_index = self.spi_mode_applied_index;
+                    self.push_log("当前连接不支持 CH347 SPI 模式选择".into());
+                    return;
+                }
+                if mode == SpiMode::Mode3 {
+                    self.spi_mode3_warning = Some(index);
+                    return;
+                }
+                self.apply_spi_mode_selection(mode);
+            }
+            Message::SpiModeChanged(None) => {}
+            Message::SpiMode3WarningClosed(result) => {
+                let Some(index) = self.spi_mode3_warning.take() else {
+                    return;
+                };
+                if result == ContentDialogResult::Primary
+                    && self.transport_index == 6
+                    && !self.busy
+                    && let Some(mode) = SpiMode::from_selector_index(index)
+                {
+                    if self.connected && !self.spi_mode_supported {
+                        self.spi_mode_index = self.spi_mode_applied_index;
+                        self.push_log("当前连接不支持 CH347 SPI 模式选择".into());
+                    } else {
+                        self.apply_spi_mode_selection(mode);
+                    }
+                }
+            }
             Message::ProgrammerSpeedChanged(Some(index)) => {
                 if self.busy || self.transport_index != 9 {
                     return;
@@ -5779,63 +5901,80 @@ impl Component for OmniProgApp {
                 self.select_spi_auto_train();
             }
             Message::ReadBoostChanged(Some(enabled)) => {
-                if self.transport_index != 4 || self.busy || self.spi_auto_train {
+                if !matches!(self.transport_index, 4 | 6) || self.busy || self.spi_auto_train {
                     return;
                 }
-                if !self.xtw_channel_allows_boost() {
+                if self.transport_index == 4 {
+                    if !self.xtw_channel_allows_boost() {
+                        self.read_boost_enabled = false;
+                        self.read_boost_applied = false;
+                        self.push_log(
+                            "当前为 XTW-5 通道 1（SPI2），固定最高 18 MHz，不支持读取翻倍（仅通道 0/SPI1 支持）"
+                                .into(),
+                        );
+                        return;
+                    }
+                    if self.connected && !self.read_boost_supported {
+                        self.read_boost_enabled = false;
+                        self.push_log(
+                            "当前 XTW-5 固件不支持读取翻倍（需要带 .8R/.8C/.8K/.8P 标记的 v16+ 固件）"
+                                .into(),
+                        );
+                        return;
+                    }
+                } else if self.connected && !self.read_boost_supported {
                     self.read_boost_enabled = false;
-                    self.read_boost_applied = false;
-                    self.push_log(
-                        "当前为 XTW-5 通道 1（SPI2），固定最高 18 MHz，不支持读取翻倍（仅通道 0/SPI1 支持）"
-                            .into(),
-                    );
-                    return;
-                }
-                if self.connected && !self.read_boost_supported {
-                    self.read_boost_enabled = false;
-                    self.push_log(
-                        "当前 XTW-5 固件不支持读取翻倍（需要带 .8R/.8C/.8K/.8P 标记的 v16+ 固件）"
-                            .into(),
-                    );
+                    self.push_log("当前 CH347 后端不支持读取翻倍".into());
                     return;
                 }
                 if enabled
                     && !self.read_boost_enabled
-                    && self.is_xtw_36mhz_read_combo(self.spi_speed_index, true)
+                    && self.is_read_boost_risk_combo(self.spi_speed_index, true)
                 {
-                    self.xtw_read_boost_risk = Some(ReadBoostRiskAction::EnableReadBoost);
+                    self.read_boost_risk = Some(ReadBoostRiskAction::EnableReadBoost);
                     return;
                 }
-                self.apply_xtw_read_boost_selection(enabled);
+                self.apply_read_boost_selection(enabled);
             }
             Message::ReadBoostChanged(None) => {}
             Message::WriteBoostChanged(Some(enabled)) => {
-                if self.transport_index != 4 || self.busy || self.spi_auto_train {
+                if !matches!(self.transport_index, 4 | 6) || self.busy || self.spi_auto_train {
                     return;
                 }
-                if !self.xtw_channel_allows_boost() {
+                if self.transport_index == 4 {
+                    if !self.xtw_channel_allows_boost() {
+                        self.write_boost_enabled = false;
+                        self.write_boost_applied = false;
+                        self.push_log(
+                            "当前为 XTW-5 通道 1（SPI2），固定最高 18 MHz，不支持写入翻倍（仅通道 0/SPI1 支持）"
+                                .into(),
+                        );
+                        return;
+                    }
+                    if self.connected && !self.write_boost_supported {
+                        self.write_boost_enabled = false;
+                        self.push_log(
+                            "当前 XTW-5 固件不支持写入翻倍（需要带 .8B/.8S/.8R/.8C/.8K/.8P 标记的 v14+ 固件）"
+                                .into(),
+                        );
+                        return;
+                    }
+                } else if self.connected && !self.write_boost_supported {
                     self.write_boost_enabled = false;
-                    self.write_boost_applied = false;
-                    self.push_log(
-                        "当前为 XTW-5 通道 1（SPI2），固定最高 18 MHz，不支持写入翻倍（仅通道 0/SPI1 支持）"
-                            .into(),
-                    );
-                    return;
-                }
-                if self.connected && !self.write_boost_supported {
-                    self.write_boost_enabled = false;
-                    self.push_log(
-                        "当前 XTW-5 固件不支持写入翻倍（需要带 .8B/.8S/.8R/.8C/.8K/.8P 标记的 v14+ 固件）"
-                            .into(),
-                    );
+                    self.push_log("当前 CH347 后端不支持写入翻倍".into());
                     return;
                 }
                 self.write_boost_enabled = enabled;
                 if self.connected {
-                    self.service.send(Command::SetXtwWriteBoost { enabled });
+                    self.service.send(Command::SetWriteBoost { enabled });
                 } else {
+                    let label = if self.transport_index == 6 {
+                        "CH347"
+                    } else {
+                        "XTW-5"
+                    };
                     self.push_log(format!(
-                        "已选择 XTW-5 写入翻倍{}，连接后应用",
+                        "已选择 {label} 写入翻倍{}，连接后应用",
                         if enabled { "开启" } else { "关闭" }
                     ));
                 }
@@ -5894,44 +6033,70 @@ impl Component for OmniProgApp {
             Message::XtwFirmwarePicked(Err(err)) => {
                 self.local_error("文件对话框失败", &err);
             }
-            Message::XtwReadBoostRiskClosed(result) => {
-                let Some(action) = self.xtw_read_boost_risk.take() else {
+            Message::ReadBoostRiskClosed(result) => {
+                let Some(action) = self.read_boost_risk.take() else {
                     return;
+                };
+                let risk_accepted_log = if self.transport_index == 6 {
+                    "已接受 CH347 60 MHz 读取风险；读取阶段将使用翻倍时钟（建议先运行自动训练验证）"
+                } else {
+                    "已接受 36 MHz 读取风险；主机会在读取时自动校准并补偿 1-bit 对齐"
                 };
                 if result == ContentDialogResult::Primary {
                     match action {
                         ReadBoostRiskAction::EnableReadBoost => {
-                            if self.transport_index == 4
-                                && !self.busy
-                                && self.xtw_channel_allows_boost()
-                                && (!self.connected || self.read_boost_supported)
-                            {
-                                self.apply_xtw_read_boost_selection(true);
-                                self.push_log(
-                                    "已接受 36 MHz 读取风险；主机会在读取时自动校准并补偿 1-bit 对齐"
-                                        .into(),
-                                );
+                            let allowed = match self.transport_index {
+                                4 => {
+                                    !self.busy
+                                        && self.xtw_channel_allows_boost()
+                                        && (!self.connected || self.read_boost_supported)
+                                }
+                                6 => !self.busy && (!self.connected || self.read_boost_supported),
+                                _ => false,
+                            };
+                            if allowed {
+                                self.apply_read_boost_selection(true);
+                                self.push_log(risk_accepted_log.into());
                             } else {
-                                self.push_log("已取消开启 XTW-5 读取翻倍：当前状态已变化".into());
+                                let label = if self.transport_index == 6 {
+                                    "CH347"
+                                } else {
+                                    "XTW-5"
+                                };
+                                self.push_log(format!(
+                                    "已取消开启 {label} 读取翻倍：当前状态已变化"
+                                ));
                             }
                         }
                         ReadBoostRiskAction::SelectSpiSpeed(index) => {
-                            if self.transport_index == 4 && index < self.spi_speed_step_count {
+                            let allowed = match self.transport_index {
+                                4 => index < self.spi_speed_step_count,
+                                6 => index < SpiSpeed::CH347_STEPS.len(),
+                                _ => false,
+                            };
+                            if allowed {
                                 self.apply_spi_speed_selection(index);
-                                self.push_log(
-                                    "已接受 36 MHz 读取风险；主机会在读取时自动校准并补偿 1-bit 对齐"
-                                        .into(),
-                                );
+                                self.push_log(risk_accepted_log.into());
                             }
                         }
                     }
                 } else {
                     match action {
                         ReadBoostRiskAction::EnableReadBoost => {
-                            self.push_log("已取消开启 XTW-5 读取翻倍".into())
+                            let label = if self.transport_index == 6 {
+                                "CH347"
+                            } else {
+                                "XTW-5"
+                            };
+                            self.push_log(format!("已取消开启 {label} 读取翻倍"));
                         }
                         ReadBoostRiskAction::SelectSpiSpeed(_) => {
-                            self.push_log("已取消切换到 18 MHz（保持原 SPI 速率）".into())
+                            let speed = if self.transport_index == 6 {
+                                "30 MHz"
+                            } else {
+                                "18 MHz"
+                            };
+                            self.push_log(format!("已取消切换到 {speed}（保持原 SPI 速率）"));
                         }
                     }
                 }
@@ -7048,8 +7213,9 @@ impl Component for OmniProgApp {
         //   Band 1 (always):
         //     [图案检查]                (right)
         //     [自动探测] │ 接口▼ 板型▼ 设备▼ │ 连接 断开 刷新
-        //   Band 2 (XTW-5 only): device parameters
+        //   Band 2 (XTW-5 / XTW100 / CH347): device parameters
         //     XTW-5 参数  通道▼ │ 速率▼ 自动训练 │ 读取翻倍 写入翻倍 │ VCC▼
+        //     CH347 参数  SPI模式▼ │ 速率▼ 自动训练 │ 读取翻倍 写入翻倍
         // Parameter selectors follow the operation flow (probe → interface →
         // profile → device); session actions stay anchored at the far right.
         let show_profile_selector = transport_shows_profile_selector(self.transport_index);
@@ -7237,10 +7403,32 @@ impl Component for OmniProgApp {
                         "查询 XTW-5 CH1/CH2 两个 SPI 通道对所选芯片类型的检测状态（命令 0x38）",
                     )),
                 ));
+            let mode_items: Vec<String> = SpiMode::ALL
+                .iter()
+                .map(|mode| mode.label().to_string())
+                .collect();
+            let mode_group: View = StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(TOP_BAR_CONTROL_SPACING)
+                .children((
+                    top_bar_label("SPI模式"),
+                    dropdown_button(
+                        context,
+                        "CH347SPI模式",
+                        &mode_items,
+                        Some(self.spi_mode_index.min(SpiMode::ALL.len() - 1)),
+                        idle && (!self.connected || self.spi_mode_supported),
+                        Some(i18n::tr(
+                            "SPI 模式由 CPOL（时钟空闲电平）和 CPHA（采样边沿）决定：Mode 0 = CPOL 0 / CPHA 0（默认，最通用）；Mode 1 = CPOL 0 / CPHA 1；Mode 2 = CPOL 1 / CPHA 0；Mode 3 = CPOL 1 / CPHA 1（CH347T 上部分写操作可能异常）。SPI NOR 通常兼容 Mode 0 和 Mode 3。",
+                        )),
+                        |index| Message::SpiModeChanged(Some(index)),
+                    ),
+                ))
+                .into();
             let rate_tooltip = if is_xtw100 {
                 "XTW100 SPI 速率（36 MHz 起逐档二分，最低 281.25 kHz）"
             } else if is_ch347 {
-                "CH347 SPI 速率（60 MHz 起逐档二分，最低 468.75 kHz）"
+                "CH347 SPI 速率（最高 30 MHz 起逐档二分，最低 468.75 kHz；读取/写入翻倍可升一档至 60 MHz）"
             } else {
                 "XTW-5 SPI 速率（通道 1/SPI2 固定最高 18 MHz）"
             };
@@ -7273,6 +7461,21 @@ impl Component for OmniProgApp {
                     .tooltip(i18n::tr("对当前编程器执行 SPI 速率自动训练（主机侧实测）")),
                 ))
                 .into();
+            let boost_channel_allowed = !is_xtw5 || self.xtw_channel_allows_boost();
+            let read_boost_tooltip = if is_ch347 {
+                "在数据读取阶段将 SPI 时钟升一档（2×，例如 30 MHz → 60 MHz）；CH347T 在 60 MHz 读取时可能偶发采样误码，建议先运行自动训练验证"
+            } else if !self.xtw_channel_allows_boost() {
+                "当前为通道 1 (SPI2)，固定最高 18 MHz，不支持读取翻倍（仅通道 0/SPI1 支持）"
+            } else {
+                "将 SPI1 读取数据阶段时钟升一档（18 MHz 时数据阶段 36 MHz，接近硬件采样时序极限）"
+            };
+            let write_boost_tooltip = if is_ch347 {
+                "在写入/擦除阶段将 SPI 时钟升一档（2×，例如 30 MHz → 60 MHz）；读回校验仍使用当前基础速率"
+            } else if !self.xtw_channel_allows_boost() {
+                "当前为通道 1 (SPI2)，固定最高 18 MHz，不支持写入翻倍（仅通道 0/SPI1 支持）"
+            } else {
+                "将 SPI1 写入数据阶段时钟升一档（仅通道 0/SPI1 支持；通道 1/SPI2 固定最高 18 MHz）"
+            };
             let boost_group = StackPanel::new()
                 .orientation(Orientation::Horizontal)
                 .spacing(TOP_BAR_CONTROL_SPACING)
@@ -7291,16 +7494,12 @@ impl Component for OmniProgApp {
                         .is_checked(self.read_boost_enabled)
                         .is_enabled(
                             idle && !self.spi_auto_train
-                                && self.xtw_channel_allows_boost()
+                                && boost_channel_allowed
                                 && (!self.connected || self.read_boost_supported),
                         )
                         .on_is_checked_changed(context.callback(Message::ReadBoostChanged))
                         .vertical_alignment(VerticalAlignment::Center)
-                        .tooltip(i18n::tr(if !self.xtw_channel_allows_boost() {
-                            "当前为通道 1 (SPI2)，固定最高 18 MHz，不支持读取翻倍（仅通道 0/SPI1 支持）"
-                        } else {
-                            "将 SPI1 读取数据阶段时钟升一档（18 MHz 时数据阶段 36 MHz，接近硬件采样时序极限）"
-                        })),
+                        .tooltip(i18n::tr(read_boost_tooltip)),
                     CheckBox::new()
                         .content(
                             TextBlock::new()
@@ -7315,16 +7514,12 @@ impl Component for OmniProgApp {
                         .is_checked(self.write_boost_enabled)
                         .is_enabled(
                             idle && !self.spi_auto_train
-                                && self.xtw_channel_allows_boost()
+                                && boost_channel_allowed
                                 && (!self.connected || self.write_boost_supported),
                         )
                         .on_is_checked_changed(context.callback(Message::WriteBoostChanged))
                         .vertical_alignment(VerticalAlignment::Center)
-                        .tooltip(i18n::tr(if !self.xtw_channel_allows_boost() {
-                            "当前为通道 1 (SPI2)，固定最高 18 MHz，不支持写入翻倍（仅通道 0/SPI1 支持）"
-                        } else {
-                            "将 SPI1 写入数据阶段时钟升一档（仅通道 0/SPI1 支持；通道 1/SPI2 固定最高 18 MHz）"
-                        })),
+                        .tooltip(i18n::tr(write_boost_tooltip)),
                 ));
             let vcc_items: Vec<String> = vec![
                 i18n::tr("自动").to_string(),
@@ -7368,11 +7563,21 @@ impl Component for OmniProgApp {
                     bar_separator(dark).into(),
                 ]);
             }
+            if is_ch347 {
+                xtw_band_children.extend([
+                    mode_group,
+                    bar_separator(dark).into(),
+                ]);
+            }
             xtw_band_children.push(rate_group);
-            if is_xtw5 {
+            if is_xtw5 || is_ch347 {
                 xtw_band_children.extend([
                     bar_separator(dark).into(),
                     boost_group.into(),
+                ]);
+            }
+            if is_xtw5 {
+                xtw_band_children.extend([
                     bar_separator(dark).into(),
                     vcc_group.into(),
                 ]);
@@ -9096,6 +9301,34 @@ impl Component for OmniProgApp {
                 )
                 .on_closed(context.callback(Message::Ch341a1v8WarningClosed));
             root.content_dialog(dialog)
+        } else if self.spi_mode3_warning.is_some() {
+            let message = i18n::string(
+                "选择 Mode 3（CPOL=1, CPHA=1）后，CH347T 实测可能破坏写入：当写命令或页编程的最后一个 MOSI 字节最低位为 1 时，写入可能被丢弃或出错，导致擦除状态异常、查空失败或校验不通过。\n\n大多数 SPI NOR 芯片同时支持 Mode 0 和 Mode 3；请优先使用默认的 Mode 0。仅在确认目标芯片或接线需要使用 Mode 3 且已备份数据时继续。\n\n点击“接受风险并继续”将立即把当前 CH347 切换为 Mode 3；点击“取消”保持原 SPI 模式。",
+            );
+            let dialog = ContentDialog::new()
+                .is_open(true)
+                .title(i18n::tr("CH347 SPI 模式 3 警告"))
+                .primary_button_text(i18n::tr("接受风险并继续"))
+                .close_button_text(i18n::tr("取消"))
+                .default_button(ContentDialogButton::None)
+                .resource_overrides(dialog_tones.clone())
+                .content(
+                    ScrollViewer::new()
+                        .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+                        .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+                        .max_height(260.0)
+                        .content(
+                            TextBlock::new()
+                                .text(message)
+                                .font_size(13.0)
+                                .line_height(17.0)
+                                .text_wrapping(TextWrapping::Wrap)
+                                .is_text_selection_enabled(true)
+                                .margin(scroll_content_margin()),
+                        ),
+                )
+                .on_closed(context.callback(Message::SpiMode3WarningClosed));
+            root.content_dialog(dialog)
         } else if let Some(confirm) = &self.confirm {
             let title = match (confirm.action, confirm.differential, confirm.skip_blank) {
                 (ConfirmAction::Write, true, true) => "确认跳空+差分写入",
@@ -10300,18 +10533,33 @@ impl Component for OmniProgApp {
                     context.callback(|_result: ContentDialogResult| Message::ExtDialogClosed),
                 );
             root.content_dialog(dialog)
-        } else if let Some(action) = self.xtw_read_boost_risk {
+        } else if let Some(action) = self.read_boost_risk {
+            let is_ch347 = self.transport_index == 6;
             let action_line = match action {
                 ReadBoostRiskAction::EnableReadBoost => {
-                    "即将开启“读取翻倍”：SPI 速率 18 MHz + 读取翻倍 → 读数据阶段 36 MHz。"
+                    if is_ch347 {
+                        "即将开启“读取翻倍”：SPI 速率 30 MHz + 读取翻倍 → 读取阶段 60 MHz。"
+                    } else {
+                        "即将开启“读取翻倍”：SPI 速率 18 MHz + 读取翻倍 → 读数据阶段 36 MHz。"
+                    }
                 }
                 ReadBoostRiskAction::SelectSpiSpeed(_) => {
-                    "即将切换到 SPI 速率 18 MHz；当前已勾选“读取翻倍” → 读数据阶段 36 MHz。"
+                    if is_ch347 {
+                        "即将切换到 SPI 速率 30 MHz；当前已勾选“读取翻倍” → 读取阶段 60 MHz。"
+                    } else {
+                        "即将切换到 SPI 速率 18 MHz；当前已勾选“读取翻倍” → 读数据阶段 36 MHz。"
+                    }
                 }
             };
-            let message = format!(
-                "{action_line}\n\n接近硬件时序极限，实测需要通过固件校正补偿，是否接受风险？\n\n确认后主机会在读取时自动探测 36 MHz 数据采样；若检测到 1-bit 延迟，则按每 8192 B 原始数据解码 8191 B 进行对齐补偿，末尾不足部分回退到未升档读取。补偿依赖板卡与芯片时序，仍可能失败。"
-            );
+            let message = if is_ch347 {
+                format!(
+                    "{action_line}\n\nCH347T 在 60 MHz 读取时可能偶发 0→1 采样误码（实测 30 MHz 读取稳定，60 MHz 写入可用）。主机会在读取阶段使用 60 MHz，但不具备 XTW-5 的 1-bit 对齐补偿，是否接受风险？\n\n建议先运行自动训练验证 30 MHz + 读取翻倍阶段；若训练失败请保持 30 MHz 基础速率。"
+                )
+            } else {
+                format!(
+                    "{action_line}\n\n接近硬件时序极限，实测需要通过固件校正补偿，是否接受风险？\n\n确认后主机会在读取时自动探测 36 MHz 数据采样；若检测到 1-bit 延迟，则按每 8192 B 原始数据解码 8191 B 进行对齐补偿，末尾不足部分回退到未升档读取。补偿依赖板卡与芯片时序，仍可能失败。"
+                )
+            };
             let message = i18n::string(&message);
             let dialog = ContentDialog::new()
                 .is_open(true)
@@ -10324,7 +10572,7 @@ impl Component for OmniProgApp {
                     ScrollViewer::new()
                         .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
                         .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
-                        .max_height(220.0)
+                        .max_height(260.0)
                         .content(
                             TextBlock::new()
                                 .text(message)
@@ -10335,7 +10583,7 @@ impl Component for OmniProgApp {
                                 .margin(scroll_content_margin()),
                         ),
                 )
-                .on_closed(context.callback(Message::XtwReadBoostRiskClosed));
+                .on_closed(context.callback(Message::ReadBoostRiskClosed));
             root.content_dialog(dialog)
         } else {
             root.into()
@@ -10479,6 +10727,19 @@ impl OmniProgApp {
         }
     }
 
+    /// Reset the SPI mode selector when leaving or entering a backend that
+    /// supports runtime mode selection (currently CH347). Switching between
+    /// devices of the same backend keeps the user's selected mode.
+    fn reset_spi_mode_for_transport(&mut self, previous: usize, next: usize) {
+        if previous == next || ((previous == 6) == (next == 6)) {
+            return;
+        }
+        self.spi_mode_index = 0;
+        self.spi_mode_applied_index = 0;
+        self.spi_mode_dirty = false;
+        self.spi_mode_supported = false;
+    }
+
     /// Offer the leading `count` steps of [`SpiSpeed::ALL`]. A selection or
     /// applied mark that the new count no longer covers (the firmware changed
     /// after a 562.5/281.25 kHz selection) falls back to 18 MHz, the clock
@@ -10536,12 +10797,10 @@ impl OmniProgApp {
         self.write_boost_applied = false;
         if self.connected {
             if self.read_boost_supported {
-                self.service
-                    .send(Command::SetXtwReadBoost { enabled: false });
+                self.service.send(Command::SetReadBoost { enabled: false });
             }
             if self.write_boost_supported {
-                self.service
-                    .send(Command::SetXtwWriteBoost { enabled: false });
+                self.service.send(Command::SetWriteBoost { enabled: false });
             }
             self.start_spi_training();
         } else {
@@ -10603,8 +10862,23 @@ impl OmniProgApp {
         }
     }
 
-    fn apply_xtw_read_boost_selection(&mut self, enabled: bool) {
-        if enabled && !self.xtw_channel_allows_boost() {
+    fn apply_spi_mode_selection(&mut self, mode: SpiMode) {
+        let index = mode.selector_index();
+        self.spi_mode_index = index;
+        self.spi_mode_dirty = true;
+        if self.connected {
+            self.push_log(format!("正在切换 CH347 SPI 模式: {}", mode.label()));
+            self.service.send(Command::SetSpiMode { mode });
+        } else {
+            self.push_log(format!(
+                "已选择 CH347 SPI 模式 {}，连接后应用",
+                mode.label()
+            ));
+        }
+    }
+
+    fn apply_read_boost_selection(&mut self, enabled: bool) {
+        if self.transport_index == 4 && enabled && !self.xtw_channel_allows_boost() {
             self.read_boost_enabled = false;
             self.read_boost_applied = false;
             self.push_log(
@@ -10615,10 +10889,15 @@ impl OmniProgApp {
         }
         self.read_boost_enabled = enabled;
         if self.connected {
-            self.service.send(Command::SetXtwReadBoost { enabled });
+            self.service.send(Command::SetReadBoost { enabled });
         } else {
+            let label = if self.transport_index == 6 {
+                "CH347"
+            } else {
+                "XTW-5"
+            };
             self.push_log(format!(
-                "已选择 XTW-5 读取翻倍{}，连接后应用",
+                "已选择 {label} 读取翻倍{}，连接后应用",
                 if enabled { "开启" } else { "关闭" }
             ));
         }
@@ -10651,11 +10930,18 @@ impl OmniProgApp {
         }
     }
 
-    fn is_xtw_36mhz_read_combo(&self, speed_index: usize, read_boost_enabled: bool) -> bool {
-        self.transport_index == 4
-            && read_boost_enabled
-            && self.xtw_channel_allows_boost()
-            && SpiSpeed::ALL.get(speed_index).copied() == Some(SpiSpeed::Mhz18)
+    fn is_read_boost_risk_combo(&self, speed_index: usize, read_boost_enabled: bool) -> bool {
+        if !read_boost_enabled {
+            return false;
+        }
+        match self.transport_index {
+            4 => {
+                self.xtw_channel_allows_boost()
+                    && SpiSpeed::ALL.get(speed_index).copied() == Some(SpiSpeed::Mhz18)
+            }
+            6 => SpiSpeed::CH347_STEPS.get(speed_index).copied() == Some(SpiSpeed::Mhz30),
+            _ => false,
+        }
     }
 
     /// Key handling shared by the query box, the dropdown button and the open

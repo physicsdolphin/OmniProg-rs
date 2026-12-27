@@ -6,8 +6,8 @@ use omniprog_core::plan::PlanMode;
 use omniprog_core::{
     BufferVerifyStatus, ByteRange, CancelToken, ChipDatabase, ChipFamily, ChipSpec,
     DifferentialMode, DualBuffer, MemoryPattern, OperationOptions, OperationReport,
-    ProgrammerSession, Progress, SocketMode, SpiChannelSetting, SpiSpeed, SpiVcc, WriteMode, crc32,
-    spi_channel_label,
+    ProgrammerSession, Progress, SocketMode, SpiChannelSetting, SpiMode, SpiSpeed, SpiVcc,
+    WriteMode, crc32, spi_channel_label,
 };
 use omniprog_testkit::MockProgrammer;
 use omniprog_testkit::samples::{i2c_chip, microwire_chip, spi_nand_chip, spi_nor_chip};
@@ -67,10 +67,20 @@ struct Cli {
     /// Zero-based USB device index for the selected backend.
     #[arg(long, global = true)]
     device: Option<usize>,
-    /// XTW-5/XTW100/CH347 SPI clock (for example 60, 36, 18, 9, 4.5, 2.25 or 1.125 MHz, or 562.5/281.25 kHz).
-    /// XTW100 and CH347 accept all eight steps of their own series; XTW-5 offers 18 MHz down to 1.125 MHz, and its two kHz steps need firmware whose 0x3A handler accepts speed codes 6 and 7.
+    /// XTW-5/XTW100/CH347 SPI clock (for example 36, 18, 9, 4.5, 2.25 or 1.125 MHz, or 562.5/281.25 kHz).
+    /// XTW100 offers eight steps from 36 MHz; CH347 offers seven selectable steps from 30 MHz (60 MHz is only used by --read-boost/--write-boost); XTW-5 offers 18 MHz down to 1.125 MHz, and its two kHz steps need firmware whose 0x3A handler accepts speed codes 6 and 7.
     #[arg(long, global = true)]
     spi_speed: Option<String>,
+    /// Enable doubling the read-data SPI clock (XTW-5 18 MHz + read boost -> 36 MHz; CH347 30 MHz + read boost -> 60 MHz). The base speed stays selected by --spi-speed.
+    #[arg(long, global = true)]
+    read_boost: bool,
+    /// Enable doubling the write-data SPI clock (XTW-5 firmware write boost; CH347 program/erase phase runs at the next faster step).
+    #[arg(long, global = true)]
+    write_boost: bool,
+    /// Target SPI mode for programmers with selectable CPOL/CPHA (CH347): 0..3 or Mode0..Mode3.
+    /// Defaults to Mode 0; Mode 3 is available for compatibility experiments but corrupts some CH347T writes.
+    #[arg(long, global = true)]
+    spi_mode: Option<String>,
     /// EZP2025 vendor programming speed index (0..7) or label (12MHz, 6MHz, 3MHz, 1.5MHz, 750KHz, 375KHz, 185KHz, 95KHz).
     #[arg(long, global = true)]
     ezp_speed: Option<String>,
@@ -496,7 +506,8 @@ fn parse_pattern(raw: &str) -> Result<MemoryPattern> {
 /// `khz`/`k` and `hz` suffixes are accepted case-insensitively, so `1.125`,
 /// `1.125mhz`, `562.5k`, `281.25 kHz`, `60` and `468.75` all resolve. The
 /// value must equal one of the XTW100 or CH347 clock steps exactly (XTW-5
-/// offers the subset in [`SpiSpeed::ALL`]).
+/// offers the subset in [`SpiSpeed::ALL`]). `60` parses but is rejected for
+/// CH347 by `--spi-speed` because 60 MHz is only enabled by boost flags.
 fn parse_spi_speed(raw: &str) -> Result<SpiSpeed> {
     let text = raw
         .trim()
@@ -526,16 +537,63 @@ fn parse_spi_speed(raw: &str) -> Result<SpiSpeed> {
             SpiSpeed::XTW100_STEPS
                 .into_iter()
                 .chain(SpiSpeed::CH347_STEPS)
+                .chain([SpiSpeed::Mhz60])
                 .find(|speed| f64::from(speed.hz()) == hz)
         })
     });
     speed.ok_or_else(|| {
         anyhow!(
             "invalid --spi-speed '{raw}' (XTW100: 36, 18, 9, 4.5, 2.25, 1.125 MHz, \
-             562.5 or 281.25 kHz; CH347: 60, 30, 15, 7.5, 3.75, 1.875 MHz, 937.5 or 468.75 kHz; \
+             562.5 or 281.25 kHz; CH347: 30, 15, 7.5, 3.75, 1.875 MHz, 937.5 or 468.75 kHz; \
              XTW-5: 18 MHz down to 281.25 kHz, e.g. 562.5k)"
         )
     })
+}
+
+fn parse_spi_mode(raw: &str) -> Result<SpiMode> {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "0" => return Ok(SpiMode::Mode0),
+        "1" => return Ok(SpiMode::Mode1),
+        "2" => return Ok(SpiMode::Mode2),
+        "3" => return Ok(SpiMode::Mode3),
+        _ => {}
+    }
+    let normalized = lower.replace([' ', '_', '-'], "");
+    match normalized.as_str() {
+        "mode0" | "spi0" => Ok(SpiMode::Mode0),
+        "mode1" | "spi1" => Ok(SpiMode::Mode1),
+        "mode2" | "spi2" => Ok(SpiMode::Mode2),
+        "mode3" | "spi3" => Ok(SpiMode::Mode3),
+        _ => bail!("invalid --spi-mode '{raw}' (use 0..3 or Mode0..Mode3)"),
+    }
+}
+
+fn apply_cli_spi_mode(cli: &Cli, session: &mut ProgrammerSession) -> Result<()> {
+    let Some(raw) = cli.spi_mode.as_deref() else {
+        return Ok(());
+    };
+    let mode = parse_spi_mode(raw)?;
+    if !session.supports_spi_mode() {
+        bail!(
+            "--spi-mode is only supported by backends with selectable SPI mode (currently CH347)"
+        );
+    }
+    let label = if session.info().id == "ch347" {
+        "CH347".to_string()
+    } else {
+        session.info().name.clone()
+    };
+    session
+        .set_spi_mode(mode)
+        .with_context(|| format!("set {label} SPI mode {}", mode.label()))?;
+    println!(
+        "{label} SPI mode set to {} (CPOL={}, CPHA={})",
+        mode.label(),
+        u8::from(mode.cpol()),
+        u8::from(mode.cpha())
+    );
+    Ok(())
 }
 
 fn parse_channel(raw: &str) -> Result<SpiChannelSetting> {
@@ -637,7 +695,7 @@ fn apply_cli_spi_speed(cli: &Cli, session: &mut ProgrammerSession) -> Result<()>
         }
         if label == "CH347" {
             bail!(
-                "--spi-speed {}: CH347 takes 60, 30, 15, 7.5, 3.75, 1.875 MHz or 937.5/468.75 kHz",
+                "--spi-speed {}: CH347 selectable speeds are 30, 15, 7.5, 3.75, 1.875 MHz or 937.5/468.75 kHz; 60 MHz is only available through --read-boost/--write-boost",
                 speed.label()
             );
         }
@@ -652,6 +710,26 @@ fn apply_cli_spi_speed(cli: &Cli, session: &mut ProgrammerSession) -> Result<()>
         .set_spi_speed(speed)
         .with_context(|| format!("set SPI speed {}", speed.label()))?;
     println!("{} SPI speed set to {}", label, speed.label());
+    Ok(())
+}
+
+fn apply_cli_boost(cli: &Cli, session: &mut ProgrammerSession) -> Result<()> {
+    if cli.read_boost {
+        if !session.supports_read_boost() {
+            bail!("--read-boost is only supported by the XTW-5 and CH347 backends");
+        }
+        session.set_read_boost(true).context("enable read boost")?;
+        println!("SPI read boost enabled");
+    }
+    if cli.write_boost {
+        if !session.supports_write_boost() {
+            bail!("--write-boost is only supported by the XTW-5 and CH347 backends");
+        }
+        session
+            .set_write_boost(true)
+            .context("enable write boost")?;
+        println!("SPI write boost enabled");
+    }
     Ok(())
 }
 
@@ -761,7 +839,9 @@ fn open_session(cli: &Cli, chip: &ChipSpec) -> Result<ProgrammerSession> {
     };
     apply_cli_channel(cli, &mut session)?;
     apply_cli_vcc(cli, &mut session, Some(chip))?;
+    apply_cli_spi_mode(cli, &mut session)?;
     apply_cli_spi_speed(cli, &mut session)?;
+    apply_cli_boost(cli, &mut session)?;
     apply_cli_speed_index(cli, &mut session)?;
     apply_cli_xtw3_mode(cli, &mut session)?;
     Ok(session)
@@ -1047,7 +1127,9 @@ fn run(cli: &Cli) -> Result<()> {
             };
             apply_cli_channel(cli, &mut session)?;
             apply_cli_vcc(cli, &mut session, None)?;
+            apply_cli_spi_mode(cli, &mut session)?;
             apply_cli_spi_speed(cli, &mut session)?;
+            apply_cli_boost(cli, &mut session)?;
             apply_cli_speed_index(cli, &mut session)?;
             apply_cli_xtw3_mode(cli, &mut session)?;
             let result = match kind.to_ascii_lowercase().as_str() {
@@ -1512,8 +1594,13 @@ fn run(cli: &Cli) -> Result<()> {
                 result.reference_crc32
             );
             for attempt in &result.attempts {
+                let boost_clock = if attempt.speed == SpiSpeed::Mhz30 {
+                    "60 MHz"
+                } else {
+                    "36 MHz"
+                };
                 let label = if attempt.read_boost {
-                    format!("36 MHz ({} + read boost)", attempt.speed.label())
+                    format!("{boost_clock} ({} + read boost)", attempt.speed.label())
                 } else {
                     attempt.speed.label().to_string()
                 };
@@ -1531,8 +1618,13 @@ fn run(cli: &Cli) -> Result<()> {
                 );
             }
             if result.best_read_boost {
+                let boost_clock = if result.best_speed == SpiSpeed::Mhz30 {
+                    "60 MHz"
+                } else {
+                    "36 MHz"
+                };
                 println!(
-                    "selected SPI configuration: {} + read boost (36 MHz)",
+                    "selected SPI configuration: {} + read boost ({boost_clock})",
                     result.best_speed.label()
                 );
             } else {
@@ -1827,6 +1919,18 @@ mod tests {
         assert_eq!(parse_xtw3_mode("一拖二模式").unwrap(), SocketMode::Dual);
         assert!(parse_xtw3_mode("sop16").is_err());
         assert!(parse_xtw3_mode("fast").is_err());
+    }
+
+    #[test]
+    fn spi_mode_names_parse_and_reject_unknown_values() {
+        assert_eq!(parse_spi_mode("0").unwrap(), SpiMode::Mode0);
+        assert_eq!(parse_spi_mode("Mode 1").unwrap(), SpiMode::Mode1);
+        assert_eq!(parse_spi_mode("mode-2").unwrap(), SpiMode::Mode2);
+        assert_eq!(parse_spi_mode("MODE3").unwrap(), SpiMode::Mode3);
+        assert_eq!(parse_spi_mode(" spi 1 ").unwrap(), SpiMode::Mode1);
+        for raw in ["", "4", "Mode4", "-1", "mode", "cpol0", "abc"] {
+            assert!(parse_spi_mode(raw).is_err(), "{raw:?}");
+        }
     }
 
     #[test]

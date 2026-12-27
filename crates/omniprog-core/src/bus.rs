@@ -87,6 +87,27 @@ pub trait Programmer {
         )))
     }
 
+    /// True when the programmer exposes selectable target SPI modes
+    /// (CPOL/CPHA, Mode 0 through Mode 3). Currently CH347 supports runtime
+    /// mode changes; fixed-protocol backends leave this false.
+    fn supports_spi_mode(&self) -> bool {
+        false
+    }
+
+    /// Currently selected target SPI mode, when the programmer exposes it.
+    fn spi_mode(&self) -> Option<SpiMode> {
+        None
+    }
+
+    /// Change the programmer's target SPI mode. Programmers without runtime
+    /// mode control return `Unsupported`.
+    fn set_spi_mode(&mut self, _mode: SpiMode) -> Result<()> {
+        Err(Error::Unsupported(format!(
+            "{} does not support SPI mode selection",
+            self.info().name
+        )))
+    }
+
     /// True when the programmer exposes a vendor-defined programming-speed
     /// index selector (EZP2025: eight steps from 12 MHz down to 95 kHz sent
     /// in the chip configuration command rather than as a target SPI clock).
@@ -188,6 +209,14 @@ pub trait Programmer {
             "{} does not support write speed boost",
             self.info().name
         )))
+    }
+
+    /// Notify a host-clocked programmer that a SPI NOR program/erase phase is
+    /// starting or ending. Firmware-internal boost implementations ignore
+    /// this; host-driven transports such as CH347 switch their SPI clock for
+    /// the whole phase so reads and verification stay at the base speed.
+    fn set_write_phase(&mut self, _active: bool) -> Result<()> {
+        Ok(())
     }
 
     /// True when the programmer supports doubling the target read-data SPI
@@ -443,6 +472,14 @@ pub trait Programmer {
 
     fn delay(&mut self, duration: Duration);
 
+    /// Optional delay before the first SR1 ready poll after a program/erase
+    /// command. Transports whose status poll round-trip is expensive can wait
+    /// for a typical page-program time first to avoid an immediately busy
+    /// poll without changing other backends.
+    fn status_poll_initial_delay(&self) -> Duration {
+        Duration::ZERO
+    }
+
     fn stats(&self) -> BusStats {
         BusStats::default()
     }
@@ -487,6 +524,65 @@ pub enum SpiSpeed {
     Khz281_25,
 }
 
+/// Target SPI bus mode, defined by clock polarity (CPOL) and clock phase
+/// (CPHA). Mode 0 is the common default for SPI NOR flash; some programmers
+/// and targets use Mode 3 (CPOL=1, CPHA=1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpiMode {
+    Mode0,
+    Mode1,
+    Mode2,
+    Mode3,
+}
+
+impl SpiMode {
+    /// Modes in numeric order for UI selectors and CLI parsing.
+    pub const ALL: [Self; 4] = [Self::Mode0, Self::Mode1, Self::Mode2, Self::Mode3];
+
+    pub const fn number(self) -> u8 {
+        match self {
+            Self::Mode0 => 0,
+            Self::Mode1 => 1,
+            Self::Mode2 => 2,
+            Self::Mode3 => 3,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Mode0 => "Mode 0",
+            Self::Mode1 => "Mode 1",
+            Self::Mode2 => "Mode 2",
+            Self::Mode3 => "Mode 3",
+        }
+    }
+
+    pub const fn selector_index(self) -> usize {
+        self.number() as usize
+    }
+
+    pub const fn from_selector_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::Mode0),
+            1 => Some(Self::Mode1),
+            2 => Some(Self::Mode2),
+            3 => Some(Self::Mode3),
+            _ => None,
+        }
+    }
+
+    /// Clock polarity: false = idle low (CPOL=0), true = idle high (CPOL=1).
+    pub const fn cpol(self) -> bool {
+        matches!(self, Self::Mode2 | Self::Mode3)
+    }
+
+    /// Clock phase: false = sample on first edge (CPHA=0), true = sample on
+    /// second edge (CPHA=1).
+    pub const fn cpha(self) -> bool {
+        matches!(self, Self::Mode1 | Self::Mode3)
+    }
+}
+
 impl SpiSpeed {
     /// XTW-5 steps, fastest first (command 0x3A codes 1..=7).
     pub const ALL: [Self; 7] = [
@@ -520,9 +616,10 @@ impl SpiSpeed {
         Self::Khz281_25,
     ];
 
-    /// CH347 SPI steps, fastest first: 60 MHz / 2^index for index 0..=7.
-    pub const CH347_STEPS: [Self; 8] = [
-        Self::Mhz60,
+    /// Selectable CH347 SPI steps, fastest first. The UI/CLI cap is
+    /// 30 MHz because 60 MHz reads are marginal on CH347T wiring; 60 MHz is
+    /// reached only through the explicit read/write boost toggles.
+    pub const CH347_STEPS: [Self; 7] = [
         Self::Mhz30,
         Self::Mhz15,
         Self::Mhz7_5,
@@ -575,6 +672,22 @@ impl SpiSpeed {
             Self::Mhz1_875 => Some(5),
             Self::Khz937_5 => Some(6),
             Self::Khz468_75 => Some(7),
+            _ => None,
+        }
+    }
+
+    /// Next-faster CH347 clock used by the read/write boost toggles (2x the
+    /// selected base speed), or `None` when `self` is not a CH347 step or is
+    /// already the 60 MHz hardware maximum.
+    pub const fn ch347_boost(self) -> Option<Self> {
+        match self {
+            Self::Mhz30 => Some(Self::Mhz60),
+            Self::Mhz15 => Some(Self::Mhz30),
+            Self::Mhz7_5 => Some(Self::Mhz15),
+            Self::Mhz3_75 => Some(Self::Mhz7_5),
+            Self::Mhz1_875 => Some(Self::Mhz3_75),
+            Self::Khz937_5 => Some(Self::Mhz1_875),
+            Self::Khz468_75 => Some(Self::Khz937_5),
             _ => None,
         }
     }
@@ -781,8 +894,8 @@ impl SpiVcc {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpiTrainingAttempt {
     pub speed: SpiSpeed,
-    /// True for the combined 18 MHz base + read-boost (36 MHz data phase)
-    /// probe; false for ordinary base-clock probes.
+    /// True for a combined base + read-boost probe (XTW-5 18->36 MHz,
+    /// CH347 30->60 MHz); false for ordinary base-clock probes.
     pub read_boost: bool,
     pub passed: bool,
     /// Number of consecutive full-block reads that matched the reference.
@@ -1062,6 +1175,31 @@ impl BusStats {
             bytes_in: self.bytes_in.saturating_sub(before.bytes_in),
             delay_us: self.delay_us.saturating_sub(before.delay_us),
         }
+    }
+}
+
+#[cfg(test)]
+mod spi_mode_tests {
+    use super::SpiMode;
+
+    #[test]
+    fn spi_mode_numbers_labels_and_flags_match_spec() {
+        let expected = [
+            (SpiMode::Mode0, 0, "Mode 0", false, false),
+            (SpiMode::Mode1, 1, "Mode 1", false, true),
+            (SpiMode::Mode2, 2, "Mode 2", true, false),
+            (SpiMode::Mode3, 3, "Mode 3", true, true),
+        ];
+        assert_eq!(SpiMode::ALL.len(), expected.len());
+        for (index, (mode, number, label, cpol, cpha)) in expected.into_iter().enumerate() {
+            assert_eq!(mode.number(), number);
+            assert_eq!(mode.label(), label);
+            assert_eq!(mode.selector_index(), index);
+            assert_eq!(SpiMode::from_selector_index(index), Some(mode));
+            assert_eq!(mode.cpol(), cpol, "{label}");
+            assert_eq!(mode.cpha(), cpha, "{label}");
+        }
+        assert_eq!(SpiMode::from_selector_index(4), None);
     }
 }
 
