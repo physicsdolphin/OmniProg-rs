@@ -16,7 +16,65 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
+  verify:
+    name: Verify tag and tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Install Linux Qt 6 and Xvfb dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            qt6-base-dev qt6-base-dev-tools libqt6widgets6 libqt6gui6 \
+            qt6-qpa-plugins libxcb-cursor0 libgl1 xvfb fonts-noto-cjk
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v2-rust
+          shared-key: omniprog-ubuntu-24.04-stable
+          add-job-id-key: false
+          cache-targets: true
+
+      - name: Verify tag matches workspace version
+        shell: bash
+        run: |
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
+          tag_version="${GITHUB_REF_NAME%-cross}"
+          if [ "${GITHUB_REF_NAME}" != "v${version}-cross" ] || [ "${tag_version}" != "v${version}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match workspace version v${version}-cross" >&2
+            exit 1
+          fi
+          echo "VERSION=${version}" >> "$GITHUB_ENV"
+          echo "Verifying OmniProg-rs ${version} (Linux/macOS workbench)"
+
+      - name: Validate public chip database
+        run: python -I tools/build_chip_db.py --check data/chips_imported.tsv
+
+      - name: Check dependency licenses
+        run: python -I tools/check_licenses.py
+
+      - name: Reject private or firmware files
+        run: python -I tools/check_repo_files.py
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+  package:
     name: Package (${{ matrix.label }})
     strategy:
       fail-fast: false
@@ -42,7 +100,7 @@ jobs:
         with:
           python-version: "3.x"
 
-      - name: Install Linux Qt 6, dpkg and Xvfb dependencies
+      - name: Install Linux Qt 6 and Xvfb dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
@@ -51,13 +109,11 @@ jobs:
             qt6-qpa-plugins libxcb-cursor0 libgl1 xvfb fonts-noto-cjk dpkg
 
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v2-rust
-          shared-key: omniprog-${{ matrix.os }}-stable
+          shared-key: omniprog-${{ matrix.os }}-build-stable
           add-job-id-key: false
           cache-targets: true
 
@@ -71,25 +127,7 @@ jobs:
             exit 1
           fi
           echo "VERSION=${version}" >> "$GITHUB_ENV"
-          echo "Releasing OmniProg-rs ${version} (Linux/macOS workbench)"
-
-      - name: Validate public chip database
-        run: python -I tools/build_chip_db.py --check data/chips_imported.tsv
-
-      - name: Check dependency licenses
-        run: python -I tools/check_licenses.py
-
-      - name: Reject private or firmware files
-        run: python -I tools/check_repo_files.py
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-      - name: Test
-        run: cargo test --workspace --locked
+          echo "Packaging OmniProg-rs ${version} (${{ matrix.artifact }})"
 
       - name: Package Linux release
         if: runner.os == 'Linux'
@@ -123,8 +161,8 @@ jobs:
 
   publish:
     name: Publish draft release
-    needs: build
-    runs-on: ubuntu-latest
+    needs: [verify, package]
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
         with:

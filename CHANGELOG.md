@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- CI and release workflows now split independent lint, test, per-architecture
+  release-build and packaging jobs so Linux/macOS x64/arm64 jobs run in parallel.
 - Synced the cross-platform branch core, transport, engine, CLI, testkit and
   chip database with `main` 0.2.0: new database chip families (25xx/95xx SPI
   EEPROM, 45xx DataFlash, SWD ARM; operated by the Windows-only XTW-3

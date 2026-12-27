@@ -16,19 +16,15 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  test:
-    name: Test (${{ matrix.label }})
+  lint:
+    name: Lint (${{ matrix.label }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - label: Linux x64
+          - label: Linux
             os: ubuntu-24.04
-          - label: Linux arm64
-            os: ubuntu-24.04-arm
-          - label: macOS x64
-            os: macos-15-intel
-          - label: macOS arm64
+          - label: macOS
             os: macos-15
     runs-on: ${{ matrix.os }}
     steps:
@@ -38,7 +34,7 @@ jobs:
         with:
           python-version: "3.x"
 
-      - name: Install Linux Qt 6 and Xvfb dependencies
+      - name: Install Linux Qt 6 dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
@@ -53,7 +49,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v2-rust
-          shared-key: omniprog-${{ matrix.os }}-stable
+          shared-key: omniprog-${{ matrix.os }}-lint-stable
           add-job-id-key: false
           cache-targets: true
 
@@ -72,8 +68,78 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+  test:
+    name: Test (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux x64
+            os: ubuntu-24.04
+          - label: Linux arm64
+            os: ubuntu-24.04-arm
+          - label: macOS x64
+            os: macos-15-intel
+          - label: macOS arm64
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Qt 6 dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            qt6-base-dev qt6-base-dev-tools libqt6widgets6 libqt6gui6 \
+            qt6-qpa-plugins libxcb-cursor0 libgl1 xvfb fonts-noto-cjk
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v2-rust
+          shared-key: omniprog-${{ matrix.os }}-stable
+          add-job-id-key: false
+          cache-targets: true
+
       - name: Test
         run: cargo test --workspace --locked
+
+  build:
+    name: Build release (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux x64
+            os: ubuntu-24.04
+          - label: Linux arm64
+            os: ubuntu-24.04-arm
+          - label: macOS x64
+            os: macos-15-intel
+          - label: macOS arm64
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Qt 6 and Xvfb dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            qt6-base-dev qt6-base-dev-tools libqt6widgets6 libqt6gui6 \
+            qt6-qpa-plugins libxcb-cursor0 libgl1 xvfb fonts-noto-cjk
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v2-rust
+          shared-key: omniprog-${{ matrix.os }}-build-stable
+          add-job-id-key: false
+          cache-targets: true
 
       - name: Build release binaries
         run: cargo build --locked --release -p omniprog-workbench -p omniprog-cli
