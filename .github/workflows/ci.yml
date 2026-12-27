@@ -13,7 +13,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  test:
+  lint:
+    name: Lint
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -24,13 +25,12 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-pc-windows-msvc
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v1-rust
-          shared-key: omniprog-windows-stable
+          shared-key: omniprog-windows-lint-stable
           add-job-id-key: false
           cache-targets: true
 
@@ -65,11 +65,74 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+  test:
+    name: Test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
+          shared-key: omniprog-windows-stable
+          add-job-id-key: false
+          cache-targets: true
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/windows-reactor-setup/temp/v1
+          key: ${{ runner.os }}-windows-reactor-setup-v1
+
+      - name: Prefetch Windows App Runtime
+        run: python -I tools/fetch-reactor-runtime.py --workers 24
+
       - name: Test
         run: cargo test --workspace --locked
 
-      - name: Build release binaries
-        run: cargo build --locked --release -p omniprog-app -p omniprog-cli
+  build:
+    name: Build release (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target_args: ''
+            cache_key: omniprog-windows-x64-stable
+          - arch: arm64
+            target_args: '--target aarch64-pc-windows-msvc'
+            cache_key: omniprog-windows-arm64-stable
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
 
-      - name: Build ARM64 release binaries
-        run: cargo build --locked --release -p omniprog-app -p omniprog-cli --target aarch64-pc-windows-msvc
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
+          shared-key: ${{ matrix.cache_key }}
+          add-job-id-key: false
+          cache-targets: true
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/windows-reactor-setup/temp/v1
+          key: ${{ runner.os }}-windows-reactor-setup-v1
+
+      - name: Prefetch Windows App Runtime
+        run: python -I tools/fetch-reactor-runtime.py --workers 24
+
+      - name: Build release binaries (${{ matrix.arch }})
+        run: cargo build --locked --release -p omniprog-app -p omniprog-cli ${{ matrix.target_args }}

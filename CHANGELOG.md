@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- CI and release workflows now run lint, test, x64/arm64 release builds and
+  per-architecture packaging as parallel jobs.
 - Windows portable ZIPs now include the CLI executable (`omniprog.exe`) beside
   `omniprog-app.exe`; separate `windows-*-cli.zip` archives are no longer
   published, and `SHA256SUMS.txt` covers the portable ZIPs.
