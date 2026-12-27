@@ -144,9 +144,10 @@ pub enum Command {
     SetXtwVcc {
         vcc: Option<SpiVcc>,
     },
-    /// Auto-train the target SPI clock/speed on a 4 KiB non-FF reference
-    /// segment (XTW-5 / XTW100 / CH347 / EZP2025, host-side) and select the
-    /// highest stable rate.
+    /// Auto-train the target SPI clock/speed using non-FF reference blocks
+    /// across the chip's eight equal partitions (whole-chip for tiny chips),
+    /// testing rates fastest-first with sustained reads (XTW-5 / XTW100 /
+    /// CH347 / EZP2025, host-side) and selecting the highest stable rate.
     TrainSpi,
     /// Enable/disable doubling the XTW-5 write-data SPI clock (v14 `.8B`).
     SetXtwWriteBoost {

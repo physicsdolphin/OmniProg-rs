@@ -1145,8 +1145,9 @@ impl Programmer for Ezp2025Programmer {
     ) -> Result<SpeedIndexTrainingResult> {
         self.ensure_ready()?;
         let original_index = self.speed_index;
-        // Start from the slowest vendor step (95KHz) and climb index 6..0
-        // toward 12MHz, stopping at the first failing rate.
+        // Start from the slowest vendor step (95KHz) as the safe baseline; the
+        // shared helper reverses this slow-to-fast list and tests 12MHz down,
+        // stopping at the first passing rate.
         let baseline = SPEED_LABELS.len() as u8 - 1;
         let candidates: Vec<u8> = (0..baseline).rev().collect();
         let result = host_train_spi_speed_index(self, chip, baseline, &candidates, cancel, log);

@@ -290,8 +290,9 @@ enum Command {
         offset: u64,
     },
     /// Train the target SPI clock / programming speed (XTW-5 / XTW100 / CH347 /
-    /// EZP2025) on a 4 KiB non-FF reference segment and select the highest
-    /// stable rate for the current wiring/adapter.
+    /// EZP2025) using non-FF reference blocks across the chip's eight equal
+    /// partitions (whole-chip reference for tiny chips), testing rates
+    /// fastest-first with sustained reads and selecting the highest stable rate.
     SpiTrain,
     /// Compute CRC-32 (IEEE) of a raw file, or read a chip range and hash it.
     Crc32 {

@@ -79,8 +79,8 @@ const WRITE_SETTLE_POLL: Duration = Duration::from_millis(2);
 /// EEPROMs finish their internal write cycle before END closes the session.
 const I2C_WRITE_SETTLE: Duration = Duration::from_millis(100);
 
-/// Host-side SPI speed training: start from the safe 1.125 MHz step and climb
-/// through the eight XTW100 steps, stopping at the first failing rate.
+/// Host-side SPI speed training: start from the safe 1.125 MHz baseline and
+/// test the XTW100 steps fastest-first, stopping at the first passing rate.
 const XTW100_TRAINING_BASELINE: SpiSpeed = SpiSpeed::Mhz1_125;
 const XTW100_TRAINING_CANDIDATES: [SpiSpeed; 5] = [
     SpiSpeed::Mhz2_25,

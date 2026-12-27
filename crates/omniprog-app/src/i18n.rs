@@ -535,8 +535,8 @@ const ENTRIES: &[(&str, &str)] = &[
         "SPI Auto Train: reference range 0x{:X} - 0x{:X}, CRC32=0x{:08X}",
     ),
     (
-        "SPI 自动训练: 基准 1.125 MHz，从头查找 4 KiB 非 FF 参考段",
-        "SPI Auto Train: 1.125 MHz baseline, scanning from start for a 4 KiB non-FF reference range",
+        "SPI 自动训练: 基准 {}，在芯片 8 个等分分区查找 {} 字节非 FF 参考段",
+        "SPI Auto Train: {} baseline, scanning the chip's 8 equal partitions for a {} byte non-FF reference range",
     ),
     (
         "SPI 自动训练失败: {err}；恢复原 SPI 速率 {} 也失败: {restore_err}",
@@ -547,8 +547,8 @@ const ENTRIES: &[(&str, &str)] = &[
         "SPI Auto Train failed: 1.125 MHz baseline repeated reads are inconsistent",
     ),
     (
-        "SPI 自动训练失败：芯片前 0x{scanned:X} 字节未找到非 FF 的 4 KiB 段",
-        "SPI Auto Train failed: no non-FF 4 KiB range found in the first 0x{scanned:X} bytes",
+        "SPI 自动训练失败：芯片 8 个等分分区内未找到非 FF 参考段",
+        "SPI Auto Train failed: no non-FF reference range found in the chip's 8 equal partitions",
     ),
     (
         "SPI 自动训练完成: 最高稳定速率 {}，已自动选择",
@@ -579,16 +579,20 @@ const ENTRIES: &[(&str, &str)] = &[
         "SPI training 36 MHz (18 MHz + Read Boost): skipped (current firmware does not support Read Boost)",
     ),
     (
-        "SPI 训练 36 MHz（18 MHz + 读取翻倍）: 通过（{matched_reads}/{SPI_TRAINING_REPEATS} 次读回一致，主机补偿有效）",
-        "SPI training 36 MHz (18 MHz + Read Boost): passed ({matched_reads}/{SPI_TRAINING_REPEATS} matching reads, host compensation effective)",
+        "SPI 训练 36 MHz（18 MHz + 读取翻倍）: 通过（{matched_reads}/{total_reads} 次读回一致，主机补偿有效）",
+        "SPI training 36 MHz (18 MHz + Read Boost): passed ({matched_reads}/{total_reads} matching reads, host compensation effective)",
     ),
     (
         "SPI 训练 {}: 失败（{error}），停止继续升频",
         "SPI training {}: failed ({error}); stopping frequency increase",
     ),
     (
-        "SPI 训练 {}: 通过（{matched_reads}/{SPI_TRAINING_REPEATS} 次读回一致）",
-        "SPI training {}: passed ({matched_reads}/{SPI_TRAINING_REPEATS} matching reads)",
+        "SPI 训练 {}: 失败（{error}），继续测试下一档",
+        "SPI training {}: failed ({error}); continuing to the next step",
+    ),
+    (
+        "SPI 训练 {}: 通过（{matched_reads}/{total_reads} 次读回一致）",
+        "SPI training {}: passed ({matched_reads}/{total_reads} matching reads)",
     ),
     ("SPI 训练失败: {message}", "SPI training failed: {message}"),
     (
@@ -982,8 +986,8 @@ const ENTRIES: &[(&str, &str)] = &[
         "{}: on-chip blank check supports SPI NOR chips only",
     ),
     (
-        "{}: 芯片容量小于 4 KiB，无法建立训练参考段",
-        "{}: chip capacity is under 4 KiB; cannot build a training reference range",
+        "{}: 芯片容量为 0，无法建立训练参考段",
+        "{}: chip capacity is 0; cannot build a training reference range",
     ),
     (
         "{}: 跳空写入目前仅支持 SPI NOR 芯片",
@@ -3120,8 +3124,8 @@ const TEMPLATES: &[(&str, &str)] = &[
         "SPI training 36 MHz (18 MHz + Read Boost): failed ({error}); using 18 MHz baseline",
     ),
     (
-        "SPI 训练 36 MHz（18 MHz + 读取翻倍）: 通过（{matched_reads}/{SPI_TRAINING_REPEATS} 次读回一致，主机补偿有效）",
-        "SPI training 36 MHz (18 MHz + Read Boost): passed ({matched_reads}/{SPI_TRAINING_REPEATS} matching reads, host compensation effective)",
+        "SPI 训练 36 MHz（18 MHz + 读取翻倍）: 通过（{matched_reads}/{total_reads} 次读回一致，主机补偿有效）",
+        "SPI training 36 MHz (18 MHz + Read Boost): passed ({matched_reads}/{total_reads} matching reads, host compensation effective)",
     ),
     (
         ".iap 包中的 iap.bin 范围越界（偏移 0x{offset:X}，长度 0x{len:X}）",
@@ -3333,8 +3337,8 @@ const TEMPLATES: &[(&str, &str)] = &[
         "XTW-5 SPI channel switched to {} (active: {}, flags: ch0={}, ch1={})",
     ),
     (
-        "SPI 自动训练失败：芯片前 0x{scanned:X} 字节未找到非 FF 的 4 KiB 段",
-        "SPI Auto Train failed: no non-FF 4 KiB range found in the first 0x{scanned:X} bytes",
+        "SPI 自动训练失败：芯片 8 个等分分区内未找到非 FF 参考段",
+        "SPI Auto Train failed: no non-FF reference range found in the chip's 8 equal partitions",
     ),
     (
         "已选择 XTW-5 SPI 通道 {}，连接后应用",
@@ -3613,12 +3617,12 @@ const TEMPLATES: &[(&str, &str)] = &[
         "Affected units: {}   Writeback: {}   Verify: {}",
     ),
     (
-        "SPI 训练 {}: 通过（{matched_reads}/{SPI_TRAINING_REPEATS} 次读回一致）",
-        "SPI training {}: passed ({matched_reads}/{SPI_TRAINING_REPEATS} matching reads)",
+        "SPI 训练 {}: 通过（{matched_reads}/{total_reads} 次读回一致）",
+        "SPI training {}: passed ({matched_reads}/{total_reads} matching reads)",
     ),
     (
-        "SPI 训练 {}: 失败（{error}），停止继续升频",
-        "SPI training {}: failed ({error}); stopping frequency increase",
+        "SPI 训练 {}: 失败（{error}），继续测试下一档",
+        "SPI training {}: failed ({error}); continuing to the next step",
     ),
     (
         "受影响单元: {} 个，共 {}（0x{:X}）",
@@ -3884,6 +3888,14 @@ const TEMPLATES: &[(&str, &str)] = &[
     ("发现 {found} 台设备", "Found {found} device(s)"),
     ("自动：{}", "Auto: {}"),
     (
+        "第 {total_reads} 次 36 MHz 读回与 {} 基准不一致（参考段 0x{:X}）",
+        "36 MHz read attempt {total_reads} does not match the {} baseline (reference block 0x{:X})",
+    ),
+    (
+        "第 {total_reads} 次读回与 {} 基准不一致（参考段 0x{:X}）",
+        "Read attempt {total_reads} does not match the {} baseline (reference block 0x{:X})",
+    ),
+    (
         "第 {} 次 36 MHz 读回与 1.125 MHz 基准不一致",
         "36 MHz read attempt {} does not match the 1.125 MHz baseline",
     ),
@@ -3955,8 +3967,8 @@ const TEMPLATES: &[(&str, &str)] = &[
         "{}: XTW-5 compatibility layer does not support SPI NAND yet",
     ),
     (
-        "{}: 芯片容量小于 4 KiB，无法建立训练参考段",
-        "{}: chip capacity is under 4 KiB; cannot build a training reference range",
+        "{}: 芯片容量为 0，无法建立训练参考段",
+        "{}: chip capacity is 0; cannot build a training reference range",
     ),
     (
         "{} 当前尚未选择芯片（可独立检测或手动选择型号）",
@@ -4213,8 +4225,8 @@ const TEMPLATES: &[(&str, &str)] = &[
     ),
     ("标签页 {}: {}", "Tab {}: {}"),
     (
-        "SPI 自动训练: 基准 {}，从头查找 4 KiB 非 FF 参考段",
-        "SPI Auto Train: {} baseline, scanning from start for a 4 KiB non-FF reference range",
+        "SPI 自动训练: 基准 {}，在芯片 8 个等分分区查找 {} 字节非 FF 参考段",
+        "SPI Auto Train: {} baseline, scanning the chip's 8 equal partitions for a {} byte non-FF reference range",
     ),
     (
         "SPI 自动训练失败：{} 基准重复读取不一致",
@@ -4549,8 +4561,8 @@ const PHRASES: &[(&str, &str)] = &[
         "SPI NAND erases in blocks; partial writes require read-modify-write of whole blocks while preserving spare/ECC.",
     ),
     (
-        "SPI 自动训练: 基准 1.125 MHz，从头查找 4 KiB 非 FF 参考段",
-        "SPI Auto Train: 1.125 MHz baseline, scanning from start for a 4 KiB non-FF reference range",
+        "SPI 自动训练: 基准 {}，在芯片 8 个等分分区查找 {} 字节非 FF 参考段",
+        "SPI Auto Train: {} baseline, scanning the chip's 8 equal partitions for a {} byte non-FF reference range",
     ),
     (
         "全量差分完成；芯片已修改，读出缓冲在该范围的基线已失效；如需再次差分写入请先重新读取",

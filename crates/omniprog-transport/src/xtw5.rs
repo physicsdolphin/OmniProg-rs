@@ -21,6 +21,10 @@ use omniprog_core::model::{
     ChipFamily, ChipGeometry, ChipSpec, FourByteStyle, NorAddressing, Voltage,
 };
 use omniprog_core::range::ByteRange;
+use omniprog_core::training::{
+    HOST_TRAINING_BLOCK_LEN, HOST_TRAINING_REPEATS, TrainingReference, collect_training_references,
+    training_probe_done,
+};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -123,13 +127,11 @@ const SECTOR_ERASE_TIMEOUT: Duration = Duration::from_secs(40);
 const FAST_INTERNAL_HOST_CHUNK: u64 = 256 * 1024;
 const FAST_INTERNAL_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// SPI auto-training uses a 4 KiB non-FF reference segment found from the
-/// start of the chip, then requires every repeated read at a candidate clock
-/// to match it exactly. The scan is capped at 1 MiB so an erased/blank chip
-/// does not stall for minutes at the 1.125 MHz baseline.
-const SPI_TRAINING_BLOCK_LEN: u64 = 4096;
-const SPI_TRAINING_SCAN_BLOCKS: u64 = 256;
-const SPI_TRAINING_REPEATS: u32 = 5;
+/// SPI auto-training probes the eight equal partitions for a non-FF
+/// reference set at the safe 1.125 MHz baseline, then tests candidate clocks
+/// fastest-first until one passes a sustained read check. Tiny chips use the
+/// whole chip as the reference; the sequential fallback scan is shared with
+/// the core training helper.
 const SPI_TRAINING_CANDIDATES: [SpiSpeed; 4] = [
     SpiSpeed::Mhz2_25,
     SpiSpeed::Mhz4_5,
@@ -2237,9 +2239,11 @@ impl Xtw5Programmer {
         })
     }
 
-    /// Step the target SPI clock upward while reading the same 4 KiB non-FF
-    /// reference block several times at every rate. The first rate that fails
-    /// stops the climb and the previous verified rate is selected.
+    /// Probe the eight equal chip partitions for non-FF reference blocks at
+    /// the safe 1.125 MHz baseline, then test candidate SPI clocks
+    /// fastest-first and stop at the first rate that passes a sustained read
+    /// check. After 18 MHz passes, optionally validate 18 MHz + read boost
+    /// (36 MHz read data phase) with host compensation.
     fn train_spi_speed_inner(
         &mut self,
         chip: &ChipSpec,
@@ -2252,9 +2256,9 @@ impl Xtw5Programmer {
                 chip.name
             )));
         }
-        if chip.size_bytes < SPI_TRAINING_BLOCK_LEN {
+        if chip.size_bytes == 0 {
             return Err(Error::Unsupported(format!(
-                "{}: 芯片容量小于 4 KiB，无法建立训练参考段",
+                "{}: 芯片容量为 0，无法建立训练参考段",
                 chip.name
             )));
         }
@@ -2264,80 +2268,98 @@ impl Xtw5Programmer {
         self.configure(chip)?;
         let active_channel = self.active_channel();
         let boost_capable = active_channel == 0;
-        self.set_spi_speed(SpiSpeed::Mhz1_125)?;
-        log("SPI 自动训练: 基准 1.125 MHz，从头查找 4 KiB 非 FF 参考段".into());
+        let baseline = SpiSpeed::Mhz1_125;
+        self.set_spi_speed(baseline)?;
+        let reference_len = HOST_TRAINING_BLOCK_LEN.min(chip.size_bytes);
+        log(format!(
+            "SPI 自动训练: 基准 {}，在芯片 8 个等分分区查找 {} 字节非 FF 参考段",
+            baseline.label(),
+            reference_len
+        ));
 
-        let max_blocks =
-            (chip.size_bytes / SPI_TRAINING_BLOCK_LEN).clamp(1, SPI_TRAINING_SCAN_BLOCKS);
-        let mut found: Option<(u64, Vec<u8>)> = None;
-        for block in 0..max_blocks {
-            cancel.checkpoint()?;
-            let offset = block * SPI_TRAINING_BLOCK_LEN;
-            let range = ByteRange::new(offset, SPI_TRAINING_BLOCK_LEN);
-            let data = self.read_range_raw(chip, range, cancel, &mut |_| {})?;
-            if data.iter().any(|byte| *byte != 0xFF) {
-                found = Some((offset, data));
-                break;
-            }
-        }
-        let Some((reference_offset, reference)) = found else {
-            let scanned = max_blocks * SPI_TRAINING_BLOCK_LEN;
-            return Err(Error::Protocol(format!(
-                "SPI 自动训练失败：芯片前 0x{scanned:X} 字节未找到非 FF 的 4 KiB 段"
-            )));
-        };
-        let reference_range = ByteRange::new(reference_offset, SPI_TRAINING_BLOCK_LEN);
-        let confirm = self.read_range_raw(chip, reference_range, cancel, &mut |_| {})?;
-        if confirm != reference {
+        let references =
+            collect_training_references(chip.size_bytes, reference_len, cancel, |offset| {
+                self.read_range_raw(
+                    chip,
+                    ByteRange::new(offset, reference_len),
+                    cancel,
+                    &mut |_| {},
+                )
+            })?;
+        let Some(primary) = references.first() else {
             return Err(Error::Protocol(
-                "SPI 自动训练失败：1.125 MHz 基准重复读取不一致".into(),
+                "SPI 自动训练失败：芯片 8 个等分分区内未找到非 FF 参考段".into(),
             ));
+        };
+        let reference_offset = primary.offset;
+        let confirm = self.read_range_raw(
+            chip,
+            ByteRange::new(reference_offset, reference_len),
+            cancel,
+            &mut |_| {},
+        )?;
+        if confirm.as_slice() != primary.data.as_slice() {
+            return Err(Error::Protocol(format!(
+                "SPI 自动训练失败：{} 基准重复读取不一致",
+                baseline.label()
+            )));
         }
-        let reference_crc32 = omniprog_core::crc32(&reference);
+        let reference_crc32 = omniprog_core::crc32(&primary.data);
         log(format!(
             "SPI 自动训练: 参考段 0x{:X} - 0x{:X}，CRC32=0x{:08X}",
             reference_offset,
-            reference_offset + SPI_TRAINING_BLOCK_LEN,
+            reference_offset + reference_len,
             reference_crc32
         ));
 
-        let mut best_speed = SpiSpeed::Mhz1_125;
+        let mut best_speed = baseline;
         let mut attempts = Vec::new();
-        for speed in SPI_TRAINING_CANDIDATES {
+        // Test fastest-first and stop at the first passing rate so lower
+        // clocks do not consume training time.
+        for speed in SPI_TRAINING_CANDIDATES.iter().rev().copied() {
             cancel.checkpoint()?;
             let mut matched_reads = 0u32;
+            let mut total_reads = 0u32;
             let mut failure: Option<String> = None;
             if let Err(err) = self.set_spi_speed(speed) {
                 failure = Some(format!("切换速率失败: {err}"));
             } else {
-                for read_index in 0..SPI_TRAINING_REPEATS {
+                let started = self.now();
+                loop {
                     cancel.checkpoint()?;
-                    match self.read_range_raw(chip, reference_range, cancel, &mut |_| {}) {
-                        Ok(data) if data == reference => matched_reads += 1,
+                    total_reads += 1;
+                    let reference = &references[(total_reads as usize - 1) % references.len()];
+                    let range = ByteRange::new(reference.offset, reference_len);
+                    match self.read_range_raw(chip, range, cancel, &mut |_| {}) {
+                        Ok(data) if data == reference.data => matched_reads += 1,
                         Ok(_) => {
                             failure = Some(format!(
-                                "第 {} 次读回与 1.125 MHz 基准不一致",
-                                read_index + 1
+                                "第 {total_reads} 次读回与 {} 基准不一致（参考段 0x{:X}）",
+                                baseline.label(),
+                                reference.offset
                             ));
                             break;
                         }
                         Err(err) => {
-                            failure = Some(format!("第 {} 次读取失败: {err}", read_index + 1));
+                            failure = Some(format!("第 {total_reads} 次读取失败: {err}"));
                             break;
                         }
                     }
+                    if training_probe_done(self, started, matched_reads, total_reads) {
+                        break;
+                    }
                 }
             }
-            let passed = failure.is_none() && matched_reads == SPI_TRAINING_REPEATS;
+            let passed = failure.is_none() && matched_reads >= HOST_TRAINING_REPEATS;
             if passed {
                 best_speed = speed;
                 log(format!(
-                    "SPI 训练 {}: 通过（{matched_reads}/{SPI_TRAINING_REPEATS} 次读回一致）",
+                    "SPI 训练 {}: 通过（{matched_reads}/{total_reads} 次读回一致）",
                     speed.label()
                 ));
             } else if let Some(ref error) = failure {
                 log(format!(
-                    "SPI 训练 {}: 失败（{error}），停止继续升频",
+                    "SPI 训练 {}: 失败（{error}），继续测试下一档",
                     speed.label()
                 ));
             }
@@ -2346,19 +2368,19 @@ impl Xtw5Programmer {
                 read_boost: false,
                 passed,
                 matched_reads,
-                total_reads: SPI_TRAINING_REPEATS,
+                total_reads,
                 error: failure,
             });
-            if !passed {
+            if passed {
                 break;
             }
         }
 
         // The highest optional mode is 18 MHz base + read boost, i.e. a
         // 36 MHz read data phase. Test it only when 18 MHz itself passed:
-        // read one extra raw byte per 4 KiB block so the host can recognize
-        // either straight or deterministic 1-bit-delayed 36 MHz data and
-        // compare the decoded result with the 1.125 MHz reference.
+        // read one extra raw byte per reference block so the host can
+        // recognize either straight or deterministic 1-bit-delayed 36 MHz
+        // data and compare the decoded result with the 1.125 MHz reference.
         let mut best_read_boost = false;
         if best_speed == SpiSpeed::Mhz18 {
             if !boost_capable {
@@ -2368,77 +2390,95 @@ impl Xtw5Programmer {
                 ));
             } else if !self.read_boost_supported {
                 log("SPI 训练 36 MHz（18 MHz + 读取翻倍）: 跳过（当前固件不支持读取翻倍）".into());
-            } else if reference_offset + SPI_TRAINING_BLOCK_LEN + 1 > chip.size_bytes {
-                log(
-                    "SPI 训练 36 MHz（18 MHz + 读取翻倍）: 跳过（参考段末尾没有额外 1 字节）"
-                        .into(),
-                );
             } else {
-                cancel.checkpoint()?;
-                let mut matched_reads = 0u32;
-                let mut failure: Option<String> = None;
-                if let Err(err) = self.set_read_boost_wire(true) {
-                    failure = Some(format!("开启读取翻倍失败: {err}"));
+                let boost_references: Vec<&TrainingReference> = references
+                    .iter()
+                    .filter(|reference| {
+                        reference
+                            .offset
+                            .saturating_add(reference_len)
+                            .saturating_add(1)
+                            <= chip.size_bytes
+                    })
+                    .collect();
+                if boost_references.is_empty() {
+                    log(
+                        "SPI 训练 36 MHz（18 MHz + 读取翻倍）: 跳过（参考段末尾没有额外 1 字节）"
+                            .into(),
+                    );
                 } else {
-                    let raw_range = ByteRange::new(reference_offset, SPI_TRAINING_BLOCK_LEN + 1);
-                    for read_index in 0..SPI_TRAINING_REPEATS {
-                        cancel.checkpoint()?;
-                        match self.read_range_raw(chip, raw_range, cancel, &mut |_| {}) {
-                            Ok(raw) if raw.len() > SPI_TRAINING_BLOCK_LEN as usize => {
-                                let take = SPI_TRAINING_BLOCK_LEN as usize;
-                                let straight = raw[..take] == reference[..];
-                                let delayed = !straight
-                                    && decode_read_boost_delayed_chunk(&raw[..take + 1], take)
-                                        .map(|decoded| decoded == reference)
-                                        .unwrap_or(false);
-                                if straight || delayed {
-                                    matched_reads += 1;
-                                } else {
+                    cancel.checkpoint()?;
+                    let mut matched_reads = 0u32;
+                    let mut total_reads = 0u32;
+                    let mut failure: Option<String> = None;
+                    if let Err(err) = self.set_read_boost_wire(true) {
+                        failure = Some(format!("开启读取翻倍失败: {err}"));
+                    } else {
+                        let started = self.now();
+                        loop {
+                            cancel.checkpoint()?;
+                            total_reads += 1;
+                            let reference = boost_references
+                                [(total_reads as usize - 1) % boost_references.len()];
+                            let raw_range = ByteRange::new(reference.offset, reference_len + 1);
+                            match self.read_range_raw(chip, raw_range, cancel, &mut |_| {}) {
+                                Ok(raw) if raw.len() > reference_len as usize => {
+                                    let take = reference_len as usize;
+                                    let straight = raw[..take] == reference.data[..];
+                                    let delayed = !straight
+                                        && decode_read_boost_delayed_chunk(&raw[..take + 1], take)
+                                            .map(|decoded| decoded == reference.data)
+                                            .unwrap_or(false);
+                                    if straight || delayed {
+                                        matched_reads += 1;
+                                    } else {
+                                        failure = Some(format!(
+                                            "第 {total_reads} 次 36 MHz 读回与 {} 基准不一致（参考段 0x{:X}）",
+                                            baseline.label(),
+                                            reference.offset
+                                        ));
+                                        break;
+                                    }
+                                }
+                                Ok(raw) => {
                                     failure = Some(format!(
-                                        "第 {} 次 36 MHz 读回与 1.125 MHz 基准不一致",
-                                        read_index + 1
+                                        "第 {total_reads} 次 36 MHz 读回长度 {} 不足 {}",
+                                        raw.len(),
+                                        reference_len + 1
                                     ));
                                     break;
                                 }
+                                Err(err) => {
+                                    failure =
+                                        Some(format!("第 {total_reads} 次 36 MHz 读取失败: {err}"));
+                                    break;
+                                }
                             }
-                            Ok(raw) => {
-                                failure = Some(format!(
-                                    "第 {} 次 36 MHz 读回长度 {} 不足 {}",
-                                    read_index + 1,
-                                    raw.len(),
-                                    SPI_TRAINING_BLOCK_LEN + 1
-                                ));
-                                break;
-                            }
-                            Err(err) => {
-                                failure = Some(format!(
-                                    "第 {} 次 36 MHz 读取失败: {err}",
-                                    read_index + 1
-                                ));
+                            if training_probe_done(self, started, matched_reads, total_reads) {
                                 break;
                             }
                         }
                     }
+                    let passed = failure.is_none() && matched_reads >= HOST_TRAINING_REPEATS;
+                    if passed {
+                        best_read_boost = true;
+                        log(format!(
+                            "SPI 训练 36 MHz（18 MHz + 读取翻倍）: 通过（{matched_reads}/{total_reads} 次读回一致，主机补偿有效）"
+                        ));
+                    } else if let Some(ref error) = failure {
+                        log(format!(
+                            "SPI 训练 36 MHz（18 MHz + 读取翻倍）: 失败（{error}），使用 18 MHz 基础挡位"
+                        ));
+                    }
+                    attempts.push(SpiTrainingAttempt {
+                        speed: SpiSpeed::Mhz18,
+                        read_boost: true,
+                        passed,
+                        matched_reads,
+                        total_reads,
+                        error: failure,
+                    });
                 }
-                let passed = failure.is_none() && matched_reads == SPI_TRAINING_REPEATS;
-                if passed {
-                    best_read_boost = true;
-                    log(format!(
-                        "SPI 训练 36 MHz（18 MHz + 读取翻倍）: 通过（{matched_reads}/{SPI_TRAINING_REPEATS} 次读回一致，主机补偿有效）"
-                    ));
-                } else if let Some(ref error) = failure {
-                    log(format!(
-                        "SPI 训练 36 MHz（18 MHz + 读取翻倍）: 失败（{error}），使用 18 MHz 基础挡位"
-                    ));
-                }
-                attempts.push(SpiTrainingAttempt {
-                    speed: SpiSpeed::Mhz18,
-                    read_boost: true,
-                    passed,
-                    matched_reads,
-                    total_reads: SPI_TRAINING_REPEATS,
-                    error: failure,
-                });
             }
         } else {
             log("SPI 训练 36 MHz（18 MHz + 读取翻倍）: 跳过（18 MHz 基础挡位未通过）".into());
@@ -2463,7 +2503,7 @@ impl Xtw5Programmer {
         }
         Ok(SpiTrainingResult {
             reference_offset,
-            reference_len: SPI_TRAINING_BLOCK_LEN,
+            reference_len,
             reference_crc32,
             best_speed,
             best_read_boost,
