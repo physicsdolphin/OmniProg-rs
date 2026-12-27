@@ -1,0 +1,39 @@
+[package]
+name = "omniprog-workbench"
+description = "Cross-platform OmniProg workbench UI built with Winio native backends"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+omniprog-core = { path = "../omniprog-core" }
+omniprog-engine = { path = "../omniprog-engine" }
+omniprog-platform = { path = "../omniprog-platform" }
+omniprog-transport = { path = "../omniprog-transport" }
+futures-util = "0.3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+winio = { version = "=0.13.0-beta.4", default-features = false, features = ["qt"] }
+
+[build-dependencies]
+cc = "1"
+embed-resource = "3.0.12"
+
+[target.'cfg(target_os = "linux")'.build-dependencies]
+qt-build-utils = "0.10"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+winio = { version = "=0.13.0-beta.4", default-features = false, features = ["winui"] }
+winui3 = { package = "winio-winui3", version = "=0.7.0-alpha.8", features = [
+    "UI_Xaml",
+    "UI_Xaml_Controls",
+    "UI_Xaml_Input",
+] }
+windows-core = "=0.100.0"
+windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+winio = { version = "=0.13.0-beta.4", default-features = false, features = ["app-kit"] }
+objc2 = "0.6"

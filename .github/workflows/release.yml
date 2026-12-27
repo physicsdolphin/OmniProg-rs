@@ -1,9 +1,13 @@
-name: Release
+name: Release (Linux/macOS workbench)
+
+# Windows (WinUI 3/reactor) releases are published from `main` on `vX.Y.Z` tags.
+# This cross-platform branch owns Linux/Qt and macOS/AppKit releases on
+# `vX.Y.Z-cross` tags so the two packaging pipelines stay independent.
 
 on:
   push:
     tags:
-      - "v*"
+      - "v*-cross"
 
 permissions:
   contents: write
@@ -12,8 +16,25 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  release:
-    runs-on: windows-latest
+  build:
+    name: Package (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux x64
+            os: ubuntu-24.04
+            artifact: linux-x64
+          - label: Linux arm64
+            os: ubuntu-24.04-arm
+            artifact: linux-arm64
+          - label: macOS x64
+            os: macos-15-intel
+            artifact: macos-x64
+          - label: macOS arm64
+            os: macos-15
+            artifact: macos-arm64
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -21,44 +42,45 @@ jobs:
         with:
           python-version: "3.x"
 
+      - name: Install Linux Qt 6, dpkg and Xvfb dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            qt6-base-dev qt6-base-dev-tools libqt6widgets6 libqt6gui6 \
+            qt6-qpa-plugins libxcb-cursor0 libgl1 xvfb fonts-noto-cjk dpkg
+
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-pc-windows-msvc
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: v1-rust
-          shared-key: omniprog-windows-stable
+          prefix-key: v2-rust
+          shared-key: omniprog-${{ matrix.os }}-stable
           add-job-id-key: false
           cache-targets: true
 
-      - uses: actions/cache@v4
-        with:
-          path: ~/AppData/Local/windows-reactor-setup/temp/v1
-          key: ${{ runner.os }}-windows-reactor-setup-v1
-          restore-keys: |
-            ${{ runner.os }}-windows-reactor-setup-
-
       - name: Verify tag matches workspace version
-        shell: pwsh
+        shell: bash
         run: |
-          $version = (Select-String -Path Cargo.toml -Pattern '(?m)^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
-          $tag = $env:GITHUB_REF_NAME
-          if ($tag -ne "v$version") {
-            throw "Tag $tag does not match workspace version v$version"
-          }
-          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Host "Releasing OmniProg-rs $version"
-
-      - name: Prefetch Windows App Runtime
-        run: python -I tools/fetch-reactor-runtime.py --workers 24
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
+          tag_version="${GITHUB_REF_NAME%-cross}"
+          if [ "${GITHUB_REF_NAME}" != "v${version}-cross" ] || [ "${tag_version}" != "v${version}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match workspace version v${version}-cross" >&2
+            exit 1
+          fi
+          echo "VERSION=${version}" >> "$GITHUB_ENV"
+          echo "Releasing OmniProg-rs ${version} (Linux/macOS workbench)"
 
       - name: Validate public chip database
         run: python -I tools/build_chip_db.py --check data/chips_imported.tsv
 
       - name: Check dependency licenses
         run: python -I tools/check_licenses.py
+
+      - name: Reject private or firmware files
+        run: python -I tools/check_repo_files.py
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -69,46 +91,88 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
-      - name: Package x64 portable release
-        shell: pwsh
-        run: ./tools/package-release.ps1 -SkipPrefetch -Version $env:VERSION -Arch x64
+      - name: Package Linux release
+        if: runner.os == 'Linux'
+        run: packaging/linux/package.sh
 
-      - name: Package ARM64 portable release
-        shell: pwsh
-        run: ./tools/package-release.ps1 -SkipPrefetch -Version $env:VERSION -Arch arm64
+      - name: Verify Linux release artifacts
+        if: runner.os == 'Linux'
+        run: |
+          python3 -I tools/check_release.py dist/release/*.tar.gz dist/release/*.deb \
+            --exe omniprog-workbench --exe omniprog
+
+      - name: Package macOS release
+        if: runner.os == 'macOS'
+        run: packaging/macos/package.sh
+
+      - name: Verify macOS release artifacts
+        if: runner.os == 'macOS'
+        run: |
+          python3 -I tools/check_release.py dist/release/*.zip \
+            --exe omniprog-workbench --exe omniprog
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.artifact }}
+          path: |
+            dist/release/*.tar.gz
+            dist/release/*.deb
+            dist/release/*.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish draft release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist/release
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Create checksums
+        run: |
+          cd dist/release
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Create draft GitHub Release
-        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $version = $env:VERSION
-          $notes = @"
-          OmniProg-rs $version — Windows x64 and ARM64 portable builds.
+          version="${GITHUB_REF_NAME%-cross}"
+          version="${version#v}"
+          notes="OmniProg-rs v${version} — Linux and macOS workbench builds (x64 and arm64).
 
-          These builds are unsigned; Windows SmartScreen may show a warning.
+          Native Winio GUI backends: Qt 6 on Linux (x86_64 and aarch64), AppKit on macOS
+          (x86_64 and arm64). The CLI uses the same engine on every platform and carries
+          the synced 0.2.0 core/transport feature set (Windows-only USB driver backends
+          are gated on non-Windows hosts).
 
           Assets:
-          - OmniProg-rs-v$version-windows-x64-portable.zip: self-contained WinUI 3 app with runtime files (x64).
-          - OmniProg-rs-v$version-windows-x64-cli.zip: standalone omniprog.exe (x64).
-          - OmniProg-rs-v$version-windows-arm64-portable.zip: self-contained WinUI 3 app with runtime files (Windows on ARM).
-          - OmniProg-rs-v$version-windows-arm64-cli.zip: standalone omniprog.exe (Windows on ARM).
-          - SHA256SUMS.txt: SHA-256 checksums for all architecture archives.
+          - Linux x64: OmniProg-rs-v${version}-linux-x86_64.tar.gz and .deb
+          - Linux arm64: OmniProg-rs-v${version}-linux-aarch64.tar.gz and .deb
+          - macOS x64: OmniProg-rs-v${version}-macos-x86_64.zip
+          - macOS arm64: OmniProg-rs-v${version}-macos-arm64.zip
+          - SHA256SUMS.txt: SHA-256 checksums for all archives
 
-          The ARM64 build runs natively on Windows on ARM; programmer support depends on ARM64-compatible device drivers supplied by the device vendor or Windows.
+          Packages are unsigned (macOS artifacts are ad-hoc signed). Source builds and
+          packages require platform toolchains/dependencies as documented in README.md.
 
-          XTW-5 firmware is not included. Some XTW-5 extended features require compatible device firmware supplied by the user.
+          Linux packages link Qt 6 dynamically and recommend fonts-noto-cjk for Chinese
+          text; install the Qt 6 runtime matching the package architecture. XTW-5
+          firmware is not included. Obtain firmware from the hardware vendor.
 
-          Source code for this release: https://github.com/physicsdolphin/OmniProg-rs/tree/$env:GITHUB_REF_NAME
-          "@
-          $notes | Set-Content -Path release-notes.md -Encoding utf8
-          gh release create $env:GITHUB_REF_NAME `
-            "dist/release/OmniProg-rs-v$version-windows-x64-portable.zip" `
-            "dist/release/OmniProg-rs-v$version-windows-x64-cli.zip" `
-            "dist/release/OmniProg-rs-v$version-windows-arm64-portable.zip" `
-            "dist/release/OmniProg-rs-v$version-windows-arm64-cli.zip" `
-            "dist/release/SHA256SUMS.txt" `
-            --draft `
-            --verify-tag `
-            --title "OmniProg-rs $version" `
+          Windows x64/ARM64 releases (WinUI 3/reactor app) are built separately from
+          the main branch under the v${version} tag.
+
+          Source code for this release: https://github.com/physicsdolphin/OmniProg-rs/tree/${GITHUB_REF_NAME}"
+          printf '%s\n' "$notes" > release-notes.md
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/release/* \
+            --draft \
+            --verify-tag \
+            --title "OmniProg-rs v${version} (Linux/macOS)" \
             --notes-file release-notes.md

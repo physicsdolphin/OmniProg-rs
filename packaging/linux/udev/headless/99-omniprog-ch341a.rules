@@ -1,0 +1,7 @@
+# OmniProg: CH341A / CH341B programmer (QinHeng 1a86:5512) for headless /
+# non-seat systems, where TAG+="uaccess" has no active seat to grant an ACL.
+# Create the group and add the user first:
+#   sudo groupadd --system omniprog
+#   sudo usermod -aG omniprog "$USER"
+# then log out and back in (or use `sg omniprog -c ...`).
+SUBSYSTEM=="usb", ATTR{idVendor}=="1a86", ATTR{idProduct}=="5512", MODE="0660", GROUP="omniprog"

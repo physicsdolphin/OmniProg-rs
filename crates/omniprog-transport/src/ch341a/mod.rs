@@ -11,7 +11,9 @@
 pub mod wire;
 
 mod core;
+#[cfg(windows)]
 mod libusb;
+#[cfg(windows)]
 mod wch;
 mod winusb;
 
@@ -61,12 +63,10 @@ impl DriverBackend {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::WinUsb => "WinUSB",
+            Self::WinUsb | Self::Xtw5 => crate::usb_stack_label(),
             Self::Libusb => "libusb",
             Self::Wch => "WCH 驱动",
-            Self::Xtw5 => "WinUSB",
-            Self::Xtw100 => "libusb",
-            Self::MinproI => "libusb",
+            Self::Xtw100 | Self::MinproI => "libusb",
             Self::Ch347 => "WCH 驱动",
             Self::Xtw3 => "USB 大容量存储",
             Self::Ezp2025 => "HID",
@@ -75,10 +75,30 @@ impl DriverBackend {
 
     pub const fn combo_label(self) -> &'static str {
         match self {
-            Self::WinUsb => "CH341A (WinUSB)",
+            Self::WinUsb => {
+                if cfg!(windows) {
+                    "CH341A (WinUSB)"
+                } else if cfg!(target_os = "linux") {
+                    "CH341A (usbfs)"
+                } else if cfg!(target_os = "macos") {
+                    "CH341A (IOKit)"
+                } else {
+                    "CH341A (USB)"
+                }
+            }
             Self::Libusb => "CH341A (libusb)",
             Self::Wch => "CH341A (WCH 驱动)",
-            Self::Xtw5 => "XTW-5 (WinUSB)",
+            Self::Xtw5 => {
+                if cfg!(windows) {
+                    "XTW-5 (WinUSB)"
+                } else if cfg!(target_os = "linux") {
+                    "XTW-5 (usbfs)"
+                } else if cfg!(target_os = "macos") {
+                    "XTW-5 (IOKit)"
+                } else {
+                    "XTW-5 (USB)"
+                }
+            }
             Self::Xtw100 => "XTW100 (libusb-win32)",
             Self::MinproI => "Minpro-I (libusb-win32)",
             Self::Ch347 => "CH347 (WCH 驱动)",
@@ -120,17 +140,42 @@ pub fn list_devices() -> Result<Vec<DeviceEntry>> {
     list_devices_with(DriverBackend::WinUsb)
 }
 
+#[cfg(not(windows))]
+fn unsupported_backend(backend: DriverBackend) -> Error {
+    Error::Unsupported(format!(
+        "{} backend is only available on Windows",
+        backend.id()
+    ))
+}
+
 pub fn list_devices_with(backend: DriverBackend) -> Result<Vec<DeviceEntry>> {
     match backend {
         DriverBackend::WinUsb => winusb::list_devices(),
+        #[cfg(windows)]
         DriverBackend::Libusb => libusb::list_devices(),
+        #[cfg(not(windows))]
+        DriverBackend::Libusb => Err(unsupported_backend(backend)),
+        #[cfg(windows)]
         DriverBackend::Wch => wch::list_devices(),
+        #[cfg(not(windows))]
+        DriverBackend::Wch => Err(unsupported_backend(backend)),
         DriverBackend::Xtw5 => crate::xtw5::list_devices(),
+        #[cfg(windows)]
         DriverBackend::Xtw100 => crate::xtw100::list_devices(),
+        #[cfg(windows)]
         DriverBackend::MinproI => crate::minproi::list_devices(),
+        #[cfg(windows)]
         DriverBackend::Ch347 => crate::ch347::list_devices(),
+        #[cfg(windows)]
         DriverBackend::Xtw3 => crate::xtw3::list_devices(),
+        #[cfg(windows)]
         DriverBackend::Ezp2025 => crate::ezp2025::list_devices(),
+        #[cfg(not(windows))]
+        DriverBackend::Xtw100
+        | DriverBackend::MinproI
+        | DriverBackend::Ch347
+        | DriverBackend::Xtw3
+        | DriverBackend::Ezp2025 => Err(unsupported_backend(backend)),
     }
 }
 
@@ -146,32 +191,52 @@ pub fn open_with(
     if backend == DriverBackend::Xtw5 {
         return crate::xtw5::open(index);
     }
-    if backend == DriverBackend::Xtw100 {
-        return crate::xtw100::open(index);
+    #[cfg(windows)]
+    {
+        if backend == DriverBackend::Xtw100 {
+            return crate::xtw100::open(index);
+        }
+        if backend == DriverBackend::MinproI {
+            return crate::minproi::open(index);
+        }
+        if backend == DriverBackend::Ch347 {
+            return crate::ch347::open(index);
+        }
+        if backend == DriverBackend::Xtw3 {
+            return crate::xtw3::open(index);
+        }
+        if backend == DriverBackend::Ezp2025 {
+            return crate::ezp2025::open(index);
+        }
     }
-    if backend == DriverBackend::MinproI {
-        return crate::minproi::open(index);
-    }
-    if backend == DriverBackend::Ch347 {
-        return crate::ch347::open(index);
-    }
-    if backend == DriverBackend::Xtw3 {
-        return crate::xtw3::open(index);
-    }
-    if backend == DriverBackend::Ezp2025 {
-        return crate::ezp2025::open(index);
+    #[cfg(not(windows))]
+    if matches!(
+        backend,
+        DriverBackend::Xtw100
+            | DriverBackend::MinproI
+            | DriverBackend::Ch347
+            | DriverBackend::Xtw3
+            | DriverBackend::Ezp2025
+    ) {
+        return Err(unsupported_backend(backend));
     }
     let profile = profile_or_err(profile_id)?;
     match backend {
         DriverBackend::WinUsb => Ok(Box::new(core::ProtocolCore::new(winusb::open_link(
             index, profile,
         )?))),
+        #[cfg(windows)]
         DriverBackend::Libusb => Ok(Box::new(core::ProtocolCore::new(libusb::open_link(
             index, profile,
         )?))),
+        #[cfg(not(windows))]
+        DriverBackend::Libusb => Err(unsupported_backend(backend)),
+        #[cfg(windows)]
         DriverBackend::Wch => Ok(Box::new(core::ProtocolCore::new(wch::open_link(
             index, profile,
         )?))),
+        #[cfg(not(windows))]
+        DriverBackend::Wch => Err(unsupported_backend(backend)),
         DriverBackend::Xtw5
         | DriverBackend::Xtw100
         | DriverBackend::MinproI
@@ -194,6 +259,7 @@ pub fn open_device_with(
     let Some(device_id) = device_id else {
         return open_with(backend, index, profile_id);
     };
+    #[cfg(windows)]
     match backend {
         DriverBackend::Ezp2025 => return crate::ezp2025::open_by_id(device_id),
         DriverBackend::Ch347 => return crate::ch347::open_by_id(device_id),
@@ -204,6 +270,17 @@ pub fn open_device_with(
                 device_id, profile,
             )?)));
         }
+        _ => {}
+    }
+    #[cfg(not(windows))]
+    match backend {
+        DriverBackend::Ezp2025
+        | DriverBackend::Ch347
+        | DriverBackend::Xtw3
+        | DriverBackend::Wch
+        | DriverBackend::Libusb
+        | DriverBackend::Xtw100
+        | DriverBackend::MinproI => return Err(unsupported_backend(backend)),
         _ => {}
     }
     let devices = list_devices_with(backend)?;

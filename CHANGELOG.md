@@ -2,6 +2,39 @@
 
 ## [Unreleased]
 
+- Synced the cross-platform branch core, transport, engine, CLI, testkit and
+  chip database with `main` 0.2.0: new database chip families (25xx/95xx SPI
+  EEPROM, 45xx DataFlash, SWD ARM; operated by the Windows-only XTW-3
+  high-level backend, geometry-aware/read-only on Linux/macOS for now),
+  BIN/Intel HEX/S-record/CAP/EEP image support,
+  byte/word/random fill patterns, DWORD pattern checks, SPI training, new
+  transports (CH347, XTW100, Minpro-I, EZP2025, XTW-3, Yaojie) and new CLI
+  commands (`info`, `read-id`, `sockets`, `spi-train`, `fuse`,
+  `xtw3-onboard-*`, serial-number patching). Windows-only transport modules are
+  compiled under `cfg(windows)` and return a clear unsupported error on
+  Linux/macOS.
+- Split release pipelines: Windows WinUI 3/reactor packages are built from
+  `main` on `vX.Y.Z` tags; this branch builds Linux/Qt and macOS/AppKit packages
+  on `vX.Y.Z-cross` tags, with Linux/macOS-only CI.
+- Release and CI now cover four native architectures: Linux x64 and arm64
+  (`ubuntu-24.04` / `ubuntu-24.04-arm`, producing `linux-x86_64` and
+  `linux-aarch64` tar.gz/.deb) and macOS x64 and arm64 (`macos-15-intel` /
+  `macos-15`, producing `macos-x86_64` and `macos-arm64` zip).
+- Workbench interface selection now covers all 0.2.0 backends on Windows builds,
+  maps each backend to its board profiles and SPI speed steps, and handles the
+  new chip geometry families in the info/details panes.
+- The workbench fill dialog and engine `FillBuffer` command now support the
+  0.2.0 byte, little-endian 16-bit word and random non-`0xFF` fill patterns.
+- Cached bundled-database grouping uses precomputed model-key sets, cutting
+  debug-build startup parsing from ~8.5 s to under 1 s.
+- Added the original application logo (SVG source, multi-size ICO, 256 px PNG
+  and macOS ICNS), embedded Windows icon/version resources in
+  `omniprog-workbench.exe`, set the runtime window icon, and bundled the logo
+  in the Linux and macOS packages.
+- Fixed XTW-5 `0x31` no-chip responses being reported as protocol errors; a
+  generic ACK now clears cached channel detection state and reports that no SPI
+  chip was detected.
+
 ## [0.2.0] - 2026-12-27
 
 - Added native Windows ARM64 (`aarch64-pc-windows-msvc`) portable and CLI

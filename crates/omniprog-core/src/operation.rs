@@ -955,7 +955,6 @@ impl ProgrammerSession {
                         Ok(())
                     })();
                     buffers.invalidate_read(segment);
-                    drop(mapped);
                     segment_result?;
                     completed = completed.saturating_add(segment.len);
                 }

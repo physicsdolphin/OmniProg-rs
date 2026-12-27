@@ -9,9 +9,10 @@ use crate::model::{
     ChipFamily, ChipGeometry, ChipSpec, EraseMap, FourByteStyle, I2cHighAddress, NorAddressing,
     Voltage,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 pub const RECORD_SIZE: usize = 0x44;
 pub const BUNDLED_DB: &[u8] = include_bytes!("../../../data/IMSProg.Dat");
@@ -24,8 +25,29 @@ pub struct ChipDatabase {
     source: String,
 }
 
+static BUNDLED: OnceLock<ChipDatabase> = OnceLock::new();
+static BUNDLED_LOCK: Mutex<()> = Mutex::new(());
+
 impl ChipDatabase {
+    /// Returns the bundled database. Parsing/merging the legacy records and
+    /// public overlay is expensive (especially in debug builds), so the
+    /// immutable result is built once per process and cloned for each caller.
     pub fn bundled() -> Result<Self> {
+        if let Some(db) = BUNDLED.get() {
+            return Ok(db.clone());
+        }
+        let _guard = BUNDLED_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(db) = BUNDLED.get() {
+            return Ok(db.clone());
+        }
+        let db = Self::load_bundled()?;
+        let _ = BUNDLED.set(db.clone());
+        Ok(db)
+    }
+
+    fn load_bundled() -> Result<Self> {
         let mut legacy = Self::parse(BUNDLED_DB, "bundled IMSProg.Dat")?;
         let mut imported = parse_imported(IMPORTED_DB)?;
         apply_corrections(&mut legacy.chips, CORRECTIONS_DB)?;
@@ -44,13 +66,20 @@ impl ChipDatabase {
         }
         // Same JEDEC ID + size + model name with conflicting source voltage:
         // keep one entry (legacy/explicit record wins) and note the conflict.
+        // Precompute the normalized model keys per group and compare sets so
+        // the merge scan does not re-normalize model names in an O(n^2) loop
+        // (which is especially slow in debug builds with the large overlay).
+        let mut group_keys: Vec<HashSet<ModelKey>> =
+            groups.iter().map(|group| group_model_keys(group)).collect();
         let mut left = 0;
         while left < groups.len() {
             let mut right = left + 1;
             while right < groups.len() {
-                if groups_share_model_without_voltage(&groups[left], &groups[right]) {
+                if !group_keys[left].is_disjoint(&group_keys[right]) {
                     let moved = groups.remove(right);
+                    let moved_keys = group_keys.remove(right);
                     groups[left].extend(moved);
+                    group_keys[left].extend(moved_keys);
                 } else {
                     right += 1;
                 }
@@ -553,19 +582,27 @@ fn dedup_key(chip: &ChipSpec) -> DedupKey {
     }
 }
 
-fn groups_share_model_without_voltage(a: &[ChipSpec], b: &[ChipSpec]) -> bool {
-    a.iter().any(|left| {
-        let Some(id) = left.jedec_id else {
-            return false;
-        };
-        let model = normalize_key_part(strip_voltage_annotation(&left.name));
-        b.iter().any(|right| {
-            right.jedec_id == Some(id)
-                && right.family == left.family
-                && right.size_bytes == left.size_bytes
-                && normalize_key_part(strip_voltage_annotation(&right.name)) == model
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ModelKey {
+    family: ChipFamily,
+    jedec_id: [u8; 3],
+    size: u64,
+    model: String,
+}
+
+fn group_model_keys(group: &[ChipSpec]) -> HashSet<ModelKey> {
+    group
+        .iter()
+        .filter_map(|chip| {
+            let jedec_id = chip.jedec_id?;
+            Some(ModelKey {
+                family: chip.family,
+                jedec_id,
+                size: chip.size_bytes,
+                model: normalize_key_part(strip_voltage_annotation(&chip.name)),
+            })
         })
-    })
+        .collect()
 }
 
 const SUPPLEMENTAL_ALIAS_PREFIX: &str = "同 ID 别名补充: ";
@@ -1422,6 +1459,16 @@ mod tests {
         let db = ChipDatabase::bundled().unwrap();
         let w25q = db.search("W25Q", Some(ChipFamily::SpiNor));
         assert!(!w25q.is_empty());
+        let padded = db.search("  w25q  ", Some(ChipFamily::SpiNor));
+        assert_eq!(
+            padded.iter().map(|c| c.id).collect::<Vec<_>>(),
+            w25q.iter().map(|c| c.id).collect::<Vec<_>>(),
+            "query whitespace/case must not change matches"
+        );
+        assert!(
+            db.search("  w25q  ", Some(ChipFamily::I2cEeprom))
+                .is_empty()
+        );
         let hit = db
             .chips()
             .iter()

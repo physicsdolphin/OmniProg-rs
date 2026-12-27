@@ -10,4 +10,6 @@ rust-version.workspace = true
 [dependencies]
 omniprog-core = { path = "../omniprog-core" }
 nusb.workspace = true
+
+[target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

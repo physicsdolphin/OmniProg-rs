@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=OmniProg-rs
+Name[zh_CN]=OmniProg-rs 通用编程器
+Comment=CH341A / XTW-5 chip programmer workbench
+Comment[zh_CN]=CH341A / XTW-5 通用编程器工作台
+Exec=omniprog-workbench
+Icon=omniprog-rs
+Terminal=false
+Categories=Development;Utility;
+Keywords=programmer;flash;SPI;EEPROM;CH341A;XTW-5;
+StartupNotify=true

@@ -61,7 +61,7 @@ struct Cli {
     /// Programmer board profile (for example ch341a_3v3 for CH341A).
     #[arg(long, global = true, default_value = "ch341a_3v3")]
     profile: String,
-    /// Programmer backend: winusb (CH341A/Zadig), libusb (CH341A libusb-win32), wch (CH341A WCH driver), xtw5 (XTW-5 WinUSB), xtw100 (XTW100 libusb-win32), minproi (Minpro-I libusb-win32), ezp2025 (EZP2025 HID), ch347 (CH347 WCH driver) or xtw3 (XTW-3 USB mass-storage mode).
+    /// Programmer backend: winusb (CH341A direct USB), libusb/wch (Windows CH341A drivers), xtw5 (XTW-5 direct USB), xtw100 (XTW100 libusb-win32, Windows), minproi (Minpro-I libusb-win32, Windows), ezp2025 (EZP2025 HID, Windows), ch347 (CH347 WCH driver, Windows) or xtw3 (XTW-3 USB mass-storage mode, Windows).
     #[arg(long, global = true, value_enum, default_value = "winusb")]
     driver: DriverArg,
     /// Zero-based USB device index for the selected backend.
@@ -299,6 +299,11 @@ enum Command {
         #[arg(long, value_parser = parse_num)]
         length: Option<u64>,
     },
+    /// Read-only diagnostics. Never reads, erases or programs a target chip.
+    Diag {
+        #[command(subcommand)]
+        action: DiagAction,
+    },
     /// Read, program, or erase an SPI NOR security register.
     Security {
         #[command(subcommand)]
@@ -331,6 +336,17 @@ enum Command {
         #[arg(long)]
         input: PathBuf,
     },
+}
+
+#[derive(Subcommand, Clone)]
+enum DiagAction {
+    /// Enumerate known USB programmers, usbfs node permissions and kernel
+    /// driver bindings. Does not open the USB device.
+    Usb,
+    /// Open interface 0 of the selected XTW-5/XTW-5F, verify the endpoints and
+    /// query firmware, model and serial strings. Sends no chip, channel,
+    /// speed, voltage or BOOT command.
+    ProbeXtw5,
 }
 
 #[derive(Subcommand, Clone)]
@@ -941,6 +957,7 @@ fn progress_printer() -> impl FnMut(Progress) {
     }
 }
 
+#[cfg(windows)]
 fn require_xtw3_cli(cli: &Cli) -> Result<()> {
     if cli.mock {
         bail!("this command requires a real XTW-3 programmer");
@@ -951,14 +968,198 @@ fn require_xtw3_cli(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn open_xtw3_device(cli: &Cli) -> Result<omniprog_transport::xtw3::Xtw3Programmer> {
     require_xtw3_cli(cli)?;
     Ok(omniprog_transport::xtw3::open_device(cli.device)?)
 }
 
+#[cfg(windows)]
+fn xtw3_onboard_read(cli: &Cli, out: &std::path::Path, length: u64) -> Result<()> {
+    let len =
+        u32::try_from(length).map_err(|_| anyhow!("onboard read length exceeds 32-bit range"))?;
+    if len > omniprog_transport::xtw3::OFFLINE_MAX_BYTES {
+        bail!(
+            "onboard read length 0x{len:X} exceeds {} MiB limit",
+            omniprog_transport::xtw3::OFFLINE_MAX_BYTES / (1024 * 1024)
+        );
+    }
+    let mut device = open_xtw3_device(cli)?;
+    let cancel = CancelToken::new();
+    let mut progress = progress_printer();
+    let data = device.read_offline_image(len, &cancel, &mut progress)?;
+    fs::write(out, &data).with_context(|| format!("write {}", out.display()))?;
+    let crc = crc32(&data);
+    println!(
+        "XTW-3 onboard read 0x{len:X} bytes, CRC32=0x{crc:08X} -> {}",
+        out.display()
+    );
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn xtw3_onboard_read(_cli: &Cli, _out: &std::path::Path, _length: u64) -> Result<()> {
+    bail!("XTW-3 onboard commands are only available on Windows")
+}
+
+#[cfg(windows)]
+fn xtw3_onboard_write(cli: &Cli, input: &std::path::Path) -> Result<()> {
+    let data = fs::read(input).with_context(|| format!("read {}", input.display()))?;
+    let mut device = open_xtw3_device(cli)?;
+    let cancel = CancelToken::new();
+    let mut progress = progress_printer();
+    device.write_offline_image(&data, &cancel, &mut progress)?;
+    println!(
+        "XTW-3 onboard wrote {} bytes from {}",
+        data.len(),
+        input.display()
+    );
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn xtw3_onboard_write(_cli: &Cli, _input: &std::path::Path) -> Result<()> {
+    bail!("XTW-3 onboard commands are only available on Windows")
+}
+
+#[cfg(windows)]
+fn xtw3_onboard_verify(cli: &Cli, input: &std::path::Path) -> Result<()> {
+    let data = fs::read(input).with_context(|| format!("read {}", input.display()))?;
+    let mut device = open_xtw3_device(cli)?;
+    let cancel = CancelToken::new();
+    let mut progress = progress_printer();
+    device.verify_offline_image(&data, &cancel, &mut progress)?;
+    println!(
+        "XTW-3 onboard verify passed: {} bytes match {}",
+        data.len(),
+        input.display()
+    );
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn xtw3_onboard_verify(_cli: &Cli, _input: &std::path::Path) -> Result<()> {
+    bail!("XTW-3 onboard commands are only available on Windows")
+}
+
+#[cfg(windows)]
+fn xtw3_config_upload(cli: &Cli, input: &std::path::Path) -> Result<()> {
+    let data = fs::read(input).with_context(|| format!("read {}", input.display()))?;
+    if data.len() > omniprog_transport::xtw3::OFFLINE_CONFIG_MAX_BYTES {
+        bail!(
+            "configuration blob is {} bytes; XTW-3 command 0x44 accepts at most {} bytes",
+            data.len(),
+            omniprog_transport::xtw3::OFFLINE_CONFIG_MAX_BYTES
+        );
+    }
+    let mut device = open_xtw3_device(cli)?;
+    device.upload_offline_config(&data)?;
+    println!(
+        "XTW-3 offline project configuration uploaded ({} bytes)",
+        data.len()
+    );
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn xtw3_config_upload(_cli: &Cli, _input: &std::path::Path) -> Result<()> {
+    bail!("XTW-3 onboard commands are only available on Windows")
+}
+
 fn run(cli: &Cli) -> Result<()> {
     let db = load_db(cli)?;
     match cli.command.clone() {
+        Command::Diag { action } => match action {
+            DiagAction::Usb => {
+                let devices = omniprog_transport::inspect_usb_devices()?;
+                if devices.is_empty() {
+                    println!("no known QinHeng programmer devices found (1a86:1001 or 1a86:5512)");
+                }
+                for device in &devices {
+                    println!(
+                        "{} ({:04x}:{:04x}) at bus {} address {}",
+                        device.display_name(),
+                        device.vendor_id,
+                        device.product_id,
+                        device.bus,
+                        device.address
+                    );
+                    println!("  type: {}", device.kind);
+                    if let Some(manufacturer) = &device.manufacturer {
+                        println!("  manufacturer: {manufacturer}");
+                    }
+                    if let Some(serial) = &device.serial {
+                        println!("  serial: {serial}");
+                    }
+                    if let Some(speed) = &device.speed {
+                        println!("  speed: {speed}");
+                    }
+                    if let Some(node) = &device.node {
+                        println!(
+                            "  node: {} mode {:04o} uid:{} gid:{} open-rw:{}",
+                            node.path.display(),
+                            node.mode,
+                            node.uid,
+                            node.gid,
+                            if node.can_open_rw { "yes" } else { "no" }
+                        );
+                        if let Some(err) = &node.open_error {
+                            println!("    open error: {err}");
+                        }
+                    } else if let Some(node) = &device.device_node {
+                        println!("  node: {} (missing)", node.display());
+                    }
+                    for iface in &device.interfaces {
+                        println!(
+                            "  interface {}: class {:02x}/{:02x}/{:02x} driver {} endpoints [{}]",
+                            iface.number,
+                            iface.class,
+                            iface.subclass,
+                            iface.protocol,
+                            iface.driver.as_deref().unwrap_or("none"),
+                            iface.endpoints.join(", ")
+                        );
+                    }
+                    for hint in omniprog_transport::device_hints(device) {
+                        println!("  hint: {hint}");
+                    }
+                }
+                Ok(())
+            }
+            DiagAction::ProbeXtw5 => {
+                let probe = omniprog_transport::probe_readonly(cli.device)?;
+                println!(
+                    "{} ({:04x}:{:04x}) at bus {} address {}",
+                    probe.product,
+                    omniprog_transport::diag::VID_QINHENG,
+                    omniprog_transport::diag::PID_XTW5,
+                    probe.bus,
+                    probe.address
+                );
+                if let Some(manufacturer) = &probe.manufacturer {
+                    println!("  manufacturer: {manufacturer}");
+                }
+                if let Some(serial) = &probe.usb_serial {
+                    println!("  usb serial: {serial}");
+                }
+                println!("  firmware: {}", probe.firmware);
+                println!("  model: {}", probe.model);
+                println!("  device serial: {}", probe.device_serial);
+                println!(
+                    "  interface {} claimed; bulk OUT 0x{:02x}, bulk IN 0x{:02x}",
+                    probe.interface_number, probe.endpoint_out, probe.endpoint_in
+                );
+                if probe.boot_mode {
+                    println!("  mode: BOOT firmware detected (no BOOT commands sent)");
+                } else {
+                    println!("  mode: normal application firmware");
+                }
+                println!(
+                    "  note: read-only probe; no chip, channel, speed, voltage or BOOT command was sent"
+                );
+                Ok(())
+            }
+        },
         Command::Devices => {
             let backend: DriverBackend = cli.driver.into();
             let devices = omniprog_transport::list_devices_with(backend)?;
@@ -1566,70 +1767,10 @@ fn run(cli: &Cli) -> Result<()> {
             );
             Ok(())
         }
-        Command::Xtw3OnboardRead { out, length } => {
-            let len = u32::try_from(length)
-                .map_err(|_| anyhow!("onboard read length exceeds 32-bit range"))?;
-            if len > omniprog_transport::xtw3::OFFLINE_MAX_BYTES {
-                bail!(
-                    "onboard read length 0x{len:X} exceeds {} MiB limit",
-                    omniprog_transport::xtw3::OFFLINE_MAX_BYTES / (1024 * 1024)
-                );
-            }
-            let mut device = open_xtw3_device(cli)?;
-            let cancel = CancelToken::new();
-            let mut progress = progress_printer();
-            let data = device.read_offline_image(len, &cancel, &mut progress)?;
-            fs::write(&out, &data).with_context(|| format!("write {}", out.display()))?;
-            let crc = crc32(&data);
-            println!(
-                "XTW-3 onboard read 0x{len:X} bytes, CRC32=0x{crc:08X} -> {}",
-                out.display()
-            );
-            Ok(())
-        }
-        Command::Xtw3OnboardWrite { input } => {
-            let data = fs::read(&input).with_context(|| format!("read {}", input.display()))?;
-            let mut device = open_xtw3_device(cli)?;
-            let cancel = CancelToken::new();
-            let mut progress = progress_printer();
-            device.write_offline_image(&data, &cancel, &mut progress)?;
-            println!(
-                "XTW-3 onboard wrote {} bytes from {}",
-                data.len(),
-                input.display()
-            );
-            Ok(())
-        }
-        Command::Xtw3OnboardVerify { input } => {
-            let data = fs::read(&input).with_context(|| format!("read {}", input.display()))?;
-            let mut device = open_xtw3_device(cli)?;
-            let cancel = CancelToken::new();
-            let mut progress = progress_printer();
-            device.verify_offline_image(&data, &cancel, &mut progress)?;
-            println!(
-                "XTW-3 onboard verify passed: {} bytes match {}",
-                data.len(),
-                input.display()
-            );
-            Ok(())
-        }
-        Command::Xtw3ConfigUpload { input } => {
-            let data = fs::read(&input).with_context(|| format!("read {}", input.display()))?;
-            if data.len() > omniprog_transport::xtw3::OFFLINE_CONFIG_MAX_BYTES {
-                bail!(
-                    "configuration blob is {} bytes; XTW-3 command 0x44 accepts at most {} bytes",
-                    data.len(),
-                    omniprog_transport::xtw3::OFFLINE_CONFIG_MAX_BYTES
-                );
-            }
-            let mut device = open_xtw3_device(cli)?;
-            device.upload_offline_config(&data)?;
-            println!(
-                "XTW-3 offline project configuration uploaded ({} bytes)",
-                data.len()
-            );
-            Ok(())
-        }
+        Command::Xtw3OnboardRead { out, length } => xtw3_onboard_read(cli, &out, length),
+        Command::Xtw3OnboardWrite { input } => xtw3_onboard_write(cli, &input),
+        Command::Xtw3OnboardVerify { input } => xtw3_onboard_verify(cli, &input),
+        Command::Xtw3ConfigUpload { input } => xtw3_config_upload(cli, &input),
         Command::Fuse { action } => {
             let chip = select_chip(cli, &db)?;
             let mut session = open_session(cli, &chip)?;
