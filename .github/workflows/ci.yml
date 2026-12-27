@@ -17,11 +17,19 @@ env:
 
 jobs:
   test:
-    name: Test (${{ matrix.os }})
+    name: Test (${{ matrix.label }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - label: Linux x64
+            os: ubuntu-24.04
+          - label: Linux arm64
+            os: ubuntu-24.04-arm
+          - label: macOS x64
+            os: macos-15-intel
+          - label: macOS arm64
+            os: macos-15
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -45,7 +53,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v2-rust
-          shared-key: omniprog-${{ runner.os }}-stable
+          shared-key: omniprog-${{ matrix.os }}-stable
           add-job-id-key: false
           cache-targets: true
 

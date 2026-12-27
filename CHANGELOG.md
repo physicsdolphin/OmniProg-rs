@@ -16,6 +16,10 @@
 - Split release pipelines: Windows WinUI 3/reactor packages are built from
   `main` on `vX.Y.Z` tags; this branch builds Linux/Qt and macOS/AppKit packages
   on `vX.Y.Z-cross` tags, with Linux/macOS-only CI.
+- Release and CI now cover four native architectures: Linux x64 and arm64
+  (`ubuntu-24.04` / `ubuntu-24.04-arm`, producing `linux-x86_64` and
+  `linux-aarch64` tar.gz/.deb) and macOS x64 and arm64 (`macos-15-intel` /
+  `macos-15`, producing `macos-x86_64` and `macos-arm64` zip).
 - Workbench interface selection now covers all 0.2.0 backends on Windows builds,
   maps each backend to its board profiles and SPI speed steps, and handles the
   new chip geometry families in the info/details panes.

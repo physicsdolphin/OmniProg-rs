@@ -66,9 +66,13 @@ Windows 继续保留 `main` 上成熟的 WinUI 3 / `windows-reactor` 应用与�
 预编译包发布在 [Releases](https://github.com/physicsdolphin/OmniProg-rs/releases) 页面：
 
 - **Linux x64**（标签 `v<version>-cross`）：`OmniProg-rs-v<version>-linux-x86_64.tar.gz` 与
-  `OmniProg-rs-v<version>-linux-x86_64.deb`。运行 `omniprog-workbench`（Qt 6 GUI）
-  或 `omniprog`（CLI）。
-- **macOS**（标签 `v<version>-cross`）：`OmniProg-rs-v<version>-macos-<arch>.zip`，
+  `OmniProg-rs-v<version>-linux-x86_64.deb`（`.deb` 架构 `amd64`）。
+- **Linux arm64**（标签 `v<version>-cross`）：`OmniProg-rs-v<version>-linux-aarch64.tar.gz` 与
+  `OmniProg-rs-v<version>-linux-aarch64.deb`（`.deb` 架构 `arm64`）。
+  运行 `omniprog-workbench`（Qt 6 GUI）或 `omniprog`（CLI）。
+- **macOS x64**（标签 `v<version>-cross`）：`OmniProg-rs-v<version>-macos-x86_64.zip`，
+  包含 `OmniProg-rs.app` 与 `omniprog` CLI。
+- **macOS arm64**（标签 `v<version>-cross`）：`OmniProg-rs-v<version>-macos-arm64.zip`，
   包含 `OmniProg-rs.app` 与 `omniprog` CLI。
 - **Windows x64 / ARM64**：由 `main` 使用 `v<version>` 标签发布（WinUI 3 桌面应用与 CLI ZIP）。
 
@@ -86,8 +90,8 @@ sudo udevadm trigger --subsystem-match=usb --attr-match=idVendor=1a86
 ```
 
 无桌面会话的专用组方案见 [packaging/linux/udev/README.md](packaging/linux/udev/README.md)。
-`.deb` 会安装桌面会话规则并在安装时重载 udev。运行需要 Qt 6 Widgets 运行库，建议安装
-Noto Sans CJK 字体（`fonts-noto-cjk`）。
+`.deb` 会安装桌面会话规则并在安装时重载 udev。运行需要与包架构匹配的 Qt 6 Widgets 运行库，
+建议安装 Noto Sans CJK 字体（`fonts-noto-cjk`）。
 
 ### macOS 说明
 
@@ -140,8 +144,8 @@ python -I tools/check_repo_files.py
 ```
 
 自动测试使用 Mock 编程器与内存芯片模拟器；真实 USB 路径、时序和具体芯片行为仍需在硬件上确认。
-CI 在 Ubuntu 与 macOS 原生构建与测试，Linux 还用模拟器在 Xvfb 下对 GUI 做冒烟启动；
-Windows 构建由 `main` 的 CI 覆盖。
+CI 在 Linux（x64/arm64）与 macOS（x64/arm64）原生构建与测试，Linux 还用模拟器在
+Xvfb 下对 GUI 做冒烟启动；Windows 构建由 `main` 的 CI 覆盖。
 
 ## 芯片数据库
 

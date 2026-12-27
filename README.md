@@ -99,10 +99,16 @@ Prebuilt packages are published on the
 
 - **Linux x64** (tag `v<version>-cross`):
   `OmniProg-rs-v<version>-linux-x86_64.tar.gz` and
-  `OmniProg-rs-v<version>-linux-x86_64.deb`. Run `omniprog-workbench` for the
-  Qt 6 GUI or `omniprog` for the CLI.
-- **macOS** (tag `v<version>-cross`):
-  `OmniProg-rs-v<version>-macos-<arch>.zip` containing `OmniProg-rs.app` and
+  `OmniProg-rs-v<version>-linux-x86_64.deb` (`.deb` architecture `amd64`).
+- **Linux arm64** (tag `v<version>-cross`):
+  `OmniProg-rs-v<version>-linux-aarch64.tar.gz` and
+  `OmniProg-rs-v<version>-linux-aarch64.deb` (`.deb` architecture `arm64`).
+  Run `omniprog-workbench` for the Qt 6 GUI or `omniprog` for the CLI.
+- **macOS x64** (tag `v<version>-cross`):
+  `OmniProg-rs-v<version>-macos-x86_64.zip` containing `OmniProg-rs.app` and
+  the `omniprog` CLI.
+- **macOS arm64** (tag `v<version>-cross`):
+  `OmniProg-rs-v<version>-macos-arm64.zip` containing `OmniProg-rs.app` and
   the `omniprog` CLI.
 - **Windows x64 / ARM64** are published from `main` under tag `v<version>`
   (WinUI 3 desktop app and CLI ZIPs).
@@ -124,8 +130,8 @@ sudo udevadm trigger --subsystem-match=usb --attr-match=idVendor=1a86
 
 See [packaging/linux/udev/README.md](packaging/linux/udev/README.md) for the
 headless-session group rules. The `.deb` installs the desktop-seat rules and
-reloads udev on install. Qt 6 Widgets runtime and Noto Sans CJK fonts are
-recommended (`fonts-noto-cjk`).
+reloads udev on install. Install the Qt 6 Widgets runtime matching the package
+architecture and Noto Sans CJK fonts are recommended (`fonts-noto-cjk`).
 
 ### macOS notes
 
@@ -182,8 +188,9 @@ python -I tools/check_repo_files.py
 
 Automated tests use the Mock programmer and in-memory chip simulators. Real USB
 paths, timing and chip-specific behavior must be confirmed on hardware. CI
-builds and tests natively on Ubuntu and macOS; Linux also smoke-tests the GUI
-under Xvfb with the simulator. Windows builds are covered by `main` CI.
+builds and tests natively on Linux (x64/arm64) and macOS (x64/arm64); Linux
+also smoke-tests the GUI under Xvfb with the simulator. Windows builds are
+covered by `main` CI.
 
 ## Chip database
 

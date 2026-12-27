@@ -162,19 +162,23 @@ paths.
 - Workspace version is inherited from root `Cargo.toml`; `rust-toolchain.toml`
   tracks stable Rust with `rustfmt` and `clippy`.
 - **Linux**: `packaging/linux/package.sh` builds `omniprog-workbench` and
-  `omniprog`, then produces a portable tar.gz and a `.deb` with desktop entry,
-  SVG icon, udev rules, licenses and notices. It requires Qt 6 Widgets runtime
-  (`libqt6widgets6`, `libqt6gui6`, Qt core) and recommends `fonts-noto-cjk`.
+  `omniprog` natively for `x86_64` or `aarch64`, then produces a portable tar.gz
+  (`OmniProg-rs-v<version>-linux-x86_64` / `-linux-aarch64`) and a `.deb`
+  (`amd64` / `arm64`) with desktop entry, SVG icon, udev rules, licenses and
+  notices. It requires Qt 6 Widgets runtime (`libqt6widgets6`, `libqt6gui6`, Qt
+  core) and recommends `fonts-noto-cjk`.
 - **Windows**: built and packaged from `main` with the WinUI 3/reactor
   application (`vX.Y.Z` tags); this branch does not ship Windows binaries.
 - **macOS**: `packaging/macos/package.sh` builds a non-sandboxed `.app` bundle
-  (AppKit), optional CLI, licenses and zip; it supports optional Developer ID
-  signing via `MACOS_SIGN_IDENTITY`.
+  (AppKit), optional CLI, licenses and zip for `x86_64` or `arm64`; it supports
+  optional Developer ID signing via `MACOS_SIGN_IDENTITY`.
 - `tools/check_release.py` validates directories and ZIP/tar.gz/.deb archives
   for required binaries/licenses and forbidden firmware or private paths.
 - GitHub Actions on this branch runs formatting, clippy, tests, database and
-  license checks, native Linux/macOS release builds, the Linux Xvfb GUI smoke
-  test, and Linux/macOS release packaging on `vX.Y.Z-cross` tags.
+  license checks on native Linux x64/arm64 and macOS x64/arm64 runners
+  (`ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15-intel`, `macos-15`), native
+  Linux/macOS release builds, the Linux Xvfb GUI smoke test, and all four
+  architecture packages on `vX.Y.Z-cross` tags.
 
 ## Licensing
 

@@ -17,11 +17,23 @@ env:
 
 jobs:
   build:
-    name: Package (${{ matrix.os }})
+    name: Package (${{ matrix.label }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - label: Linux x64
+            os: ubuntu-24.04
+            artifact: linux-x64
+          - label: Linux arm64
+            os: ubuntu-24.04-arm
+            artifact: linux-arm64
+          - label: macOS x64
+            os: macos-15-intel
+            artifact: macos-x64
+          - label: macOS arm64
+            os: macos-15
+            artifact: macos-arm64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -45,7 +57,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v2-rust
-          shared-key: omniprog-${{ runner.os }}-stable
+          shared-key: omniprog-${{ matrix.os }}-stable
           add-job-id-key: false
           cache-targets: true
 
@@ -102,7 +114,7 @@ jobs:
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.os }}
+          name: release-${{ matrix.artifact }}
           path: |
             dist/release/*.tar.gz
             dist/release/*.deb
@@ -132,20 +144,29 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME%-cross}"
           version="${version#v}"
-          notes="OmniProg-rs v${version} — Linux and macOS workbench builds.
+          notes="OmniProg-rs v${version} — Linux and macOS workbench builds (x64 and arm64).
 
-          Native Winio GUI backends: Qt 6 on Linux, AppKit on macOS. The CLI uses the
-          same engine on every platform and carries the synced 0.2.0 core/transport
-          feature set (Windows-only USB driver backends are gated on non-Windows hosts).
+          Native Winio GUI backends: Qt 6 on Linux (x86_64 and aarch64), AppKit on macOS
+          (x86_64 and arm64). The CLI uses the same engine on every platform and carries
+          the synced 0.2.0 core/transport feature set (Windows-only USB driver backends
+          are gated on non-Windows hosts).
 
-          Windows x64/ARM64 releases (WinUI 3/reactor app) are built separately from
-          the main branch under the v${version} tag.
+          Assets:
+          - Linux x64: OmniProg-rs-v${version}-linux-x86_64.tar.gz and .deb
+          - Linux arm64: OmniProg-rs-v${version}-linux-aarch64.tar.gz and .deb
+          - macOS x64: OmniProg-rs-v${version}-macos-x86_64.zip
+          - macOS arm64: OmniProg-rs-v${version}-macos-arm64.zip
+          - SHA256SUMS.txt: SHA-256 checksums for all archives
 
           Packages are unsigned (macOS artifacts are ad-hoc signed). Source builds and
           packages require platform toolchains/dependencies as documented in README.md.
 
           Linux packages link Qt 6 dynamically and recommend fonts-noto-cjk for Chinese
-          text. XTW-5 firmware is not included. Obtain firmware from the hardware vendor.
+          text; install the Qt 6 runtime matching the package architecture. XTW-5
+          firmware is not included. Obtain firmware from the hardware vendor.
+
+          Windows x64/ARM64 releases (WinUI 3/reactor app) are built separately from
+          the main branch under the v${version} tag.
 
           Source code for this release: https://github.com/physicsdolphin/OmniProg-rs/tree/${GITHUB_REF_NAME}"
           printf '%s\n' "$notes" > release-notes.md
