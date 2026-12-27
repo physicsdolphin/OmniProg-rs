@@ -111,7 +111,7 @@ Prebuilt packages are published on the
   `OmniProg-rs-v<version>-macos-arm64.zip` containing `OmniProg-rs.app` and
   the `omniprog` CLI.
 - **Windows x64 / ARM64** are published from `main` under tag `v<version>`
-  (WinUI 3 desktop app and CLI ZIPs).
+  (WinUI 3 desktop app; the portable ZIP includes the CLI executable).
 
 Builds are not code-signed apart from macOS ad-hoc signing. macOS Gatekeeper
 may show a warning.

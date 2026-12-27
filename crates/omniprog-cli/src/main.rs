@@ -4,10 +4,9 @@ use clap::{Parser, Subcommand};
 use omniprog_core::image::ImageLayout;
 use omniprog_core::plan::PlanMode;
 use omniprog_core::{
-    BufferVerifyStatus, ByteRange, CancelToken, ChipDatabase, ChipFamily, ChipSpec,
-    DifferentialMode, DualBuffer, MemoryPattern, OperationOptions, OperationReport,
-    ProgrammerSession, Progress, SocketMode, SpiChannelSetting, SpiSpeed, SpiVcc, WriteMode, crc32,
-    spi_channel_label,
+    BufferVerifyStatus, ByteRange, ChipDatabase, ChipFamily, ChipSpec, DifferentialMode,
+    DualBuffer, MemoryPattern, OperationOptions, OperationReport, ProgrammerSession, Progress,
+    SocketMode, SpiChannelSetting, SpiSpeed, SpiVcc, WriteMode, crc32, spi_channel_label,
 };
 use omniprog_testkit::MockProgrammer;
 use omniprog_testkit::samples::{i2c_chip, microwire_chip, spi_nand_chip, spi_nor_chip};
@@ -985,7 +984,7 @@ fn xtw3_onboard_read(cli: &Cli, out: &std::path::Path, length: u64) -> Result<()
         );
     }
     let mut device = open_xtw3_device(cli)?;
-    let cancel = CancelToken::new();
+    let cancel = omniprog_core::CancelToken::new();
     let mut progress = progress_printer();
     let data = device.read_offline_image(len, &cancel, &mut progress)?;
     fs::write(out, &data).with_context(|| format!("write {}", out.display()))?;
@@ -1006,7 +1005,7 @@ fn xtw3_onboard_read(_cli: &Cli, _out: &std::path::Path, _length: u64) -> Result
 fn xtw3_onboard_write(cli: &Cli, input: &std::path::Path) -> Result<()> {
     let data = fs::read(input).with_context(|| format!("read {}", input.display()))?;
     let mut device = open_xtw3_device(cli)?;
-    let cancel = CancelToken::new();
+    let cancel = omniprog_core::CancelToken::new();
     let mut progress = progress_printer();
     device.write_offline_image(&data, &cancel, &mut progress)?;
     println!(
@@ -1026,7 +1025,7 @@ fn xtw3_onboard_write(_cli: &Cli, _input: &std::path::Path) -> Result<()> {
 fn xtw3_onboard_verify(cli: &Cli, input: &std::path::Path) -> Result<()> {
     let data = fs::read(input).with_context(|| format!("read {}", input.display()))?;
     let mut device = open_xtw3_device(cli)?;
-    let cancel = CancelToken::new();
+    let cancel = omniprog_core::CancelToken::new();
     let mut progress = progress_printer();
     device.verify_offline_image(&data, &cancel, &mut progress)?;
     println!(

@@ -74,7 +74,7 @@ Windows 继续保留 `main` 上成熟的 WinUI 3 / `windows-reactor` 应用与�
   包含 `OmniProg-rs.app` 与 `omniprog` CLI。
 - **macOS arm64**（标签 `v<version>-cross`）：`OmniProg-rs-v<version>-macos-arm64.zip`，
   包含 `OmniProg-rs.app` 与 `omniprog` CLI。
-- **Windows x64 / ARM64**：由 `main` 使用 `v<version>` 标签发布（WinUI 3 桌面应用与 CLI ZIP）。
+- **Windows x64 / ARM64**：由 `main` 使用 `v<version>` 标签发布（WinUI 3 桌面应用；便携 ZIP 内包含 CLI）。
 
 除 macOS 的 ad-hoc 签名外，构建尚未签名；macOS Gatekeeper 可能提示警告。
 
