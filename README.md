@@ -171,9 +171,12 @@ without hardware.
 ## Downloads
 
 Prebuilt Windows packages are published on the
-[Releases](https://github.com/physicsdolphin/OmniProg-rs/releases) page. Extract a
-portable ZIP and run `omniprog-app.exe`; the package is self-contained and needs
-no installer. The CLI is available as `omniprog.exe`.
+[Releases](https://github.com/physicsdolphin/OmniProg-rs/releases) page for both
+`windows-x64` and `windows-arm64`. Extract the portable ZIP matching your system
+and run `omniprog-app.exe`; the package is self-contained and needs no installer.
+The CLI is available as `omniprog.exe`. The ARM64 build runs natively on Windows
+on ARM; programmer support depends on whether the device driver is available for
+ARM64.
 
 The builds are not Authenticode-signed, so Windows SmartScreen may show a
 warning. Device drivers are not bundled:
@@ -201,9 +204,9 @@ a multimeter. A 5 V programmer can damage 3.3 V or 1.8 V parts.
 
 ## Quick start from source
 
-Requirements: Windows x64, Rust 1.95+ with the MSVC toolchain, and the Windows
-App SDK build prerequisites. The repository `rust-toolchain.toml` follows the
-latest stable Rust toolchain and includes `rustfmt` and `clippy`.
+Requirements: Windows x64 or ARM64, Rust 1.95+ with the MSVC toolchain, and the
+Windows App SDK build prerequisites. The repository `rust-toolchain.toml`
+follows the latest stable Rust toolchain and includes `rustfmt` and `clippy`.
 
 ```powershell
 # Run the CLI without hardware

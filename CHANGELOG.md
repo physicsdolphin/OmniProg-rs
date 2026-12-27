@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-27
+
+- Added native Windows ARM64 (`aarch64-pc-windows-msvc`) portable and CLI
+  release archives alongside Windows x64. The ARM64 portable package includes
+  the matching self-contained Windows App Runtime and WebView2 files; USB
+  programmer support depends on ARM64-compatible device drivers.
 - Bottom status bar now groups fixed two-row metrics (`已用时间`/`预计时间` in
   `MM:SS`, read/write rates, green activity dots, large status word), labeled
   `总进度：`/`分进度：` bars aligned to both rows (overall green, local blue),

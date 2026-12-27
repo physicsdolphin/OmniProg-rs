@@ -111,8 +111,11 @@ XTW-3（USB 大容量存储邮箱协议）以及无需硬件的 Mock 模拟器�
 
 ## 下载与运行
 
-预编译 Windows 包发布在 [Releases](https://github.com/physicsdolphin/OmniProg-rs/releases) 页面。
-解压便携 ZIP 后直接运行 `omniprog-app.exe`，无需安装；CLI 为 `omniprog.exe`。
+预编译 Windows 包（`windows-x64` 与 `windows-arm64`）发布在
+[Releases](https://github.com/physicsdolphin/OmniProg-rs/releases) 页面。
+选择与系统架构匹配的便携 ZIP，解压后直接运行 `omniprog-app.exe`，无需安装；CLI 为
+`omniprog.exe`。ARM64 包在 Windows on ARM 上原生运行，编程器支持取决于对应设备驱动是否提供
+ARM64 版本。
 
 构建未做 Authenticode 签名，Windows SmartScreen 可能提示警告。驱动不随包分发：
 
@@ -133,7 +136,7 @@ XTW-3（USB 大容量存储邮箱协议）以及无需硬件的 Mock 模拟器�
 
 ## 从源码开始
 
-环境：Windows x64、Rust 1.95+（MSVC 工具链）及 Windows App SDK 构建前置条件。仓库中的
+环境：Windows x64 或 ARM64、Rust 1.95+（MSVC 工具链）及 Windows App SDK 构建前置条件。仓库中的
 `rust-toolchain.toml` 跟随最新 stable，并包含 `rustfmt` 和 `clippy`。
 
 ```powershell

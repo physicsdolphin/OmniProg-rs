@@ -24,6 +24,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
+          targets: aarch64-pc-windows-msvc
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
@@ -69,3 +70,6 @@ jobs:
 
       - name: Build release binaries
         run: cargo build --locked --release -p omniprog-app -p omniprog-cli
+
+      - name: Build ARM64 release binaries
+        run: cargo build --locked --release -p omniprog-app -p omniprog-cli --target aarch64-pc-windows-msvc

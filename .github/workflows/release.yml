@@ -23,6 +23,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
+          targets: aarch64-pc-windows-msvc
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
@@ -68,9 +69,13 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
-      - name: Package portable release
+      - name: Package x64 portable release
         shell: pwsh
-        run: ./tools/package-release.ps1 -SkipPrefetch -Version $env:VERSION
+        run: ./tools/package-release.ps1 -SkipPrefetch -Version $env:VERSION -Arch x64
+
+      - name: Package ARM64 portable release
+        shell: pwsh
+        run: ./tools/package-release.ps1 -SkipPrefetch -Version $env:VERSION -Arch arm64
 
       - name: Create draft GitHub Release
         shell: pwsh
@@ -79,14 +84,18 @@ jobs:
         run: |
           $version = $env:VERSION
           $notes = @"
-          OmniProg-rs $version — Windows x64 portable builds.
+          OmniProg-rs $version — Windows x64 and ARM64 portable builds.
 
           These builds are unsigned; Windows SmartScreen may show a warning.
 
           Assets:
-          - OmniProg-rs-v$version-windows-x64-portable.zip: self-contained WinUI 3 app with runtime files.
-          - OmniProg-rs-v$version-windows-x64-cli.zip: standalone omniprog.exe.
-          - SHA256SUMS.txt: SHA-256 checksums.
+          - OmniProg-rs-v$version-windows-x64-portable.zip: self-contained WinUI 3 app with runtime files (x64).
+          - OmniProg-rs-v$version-windows-x64-cli.zip: standalone omniprog.exe (x64).
+          - OmniProg-rs-v$version-windows-arm64-portable.zip: self-contained WinUI 3 app with runtime files (Windows on ARM).
+          - OmniProg-rs-v$version-windows-arm64-cli.zip: standalone omniprog.exe (Windows on ARM).
+          - SHA256SUMS.txt: SHA-256 checksums for all architecture archives.
+
+          The ARM64 build runs natively on Windows on ARM; programmer support depends on ARM64-compatible device drivers supplied by the device vendor or Windows.
 
           XTW-5 firmware is not included. Some XTW-5 extended features require compatible device firmware supplied by the user.
 
@@ -96,6 +105,8 @@ jobs:
           gh release create $env:GITHUB_REF_NAME `
             "dist/release/OmniProg-rs-v$version-windows-x64-portable.zip" `
             "dist/release/OmniProg-rs-v$version-windows-x64-cli.zip" `
+            "dist/release/OmniProg-rs-v$version-windows-arm64-portable.zip" `
+            "dist/release/OmniProg-rs-v$version-windows-arm64-cli.zip" `
             "dist/release/SHA256SUMS.txt" `
             --draft `
             --verify-tag `

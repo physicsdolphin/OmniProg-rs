@@ -434,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "omniprog-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "embed-resource",
  "omniprog-core",
@@ -448,7 +448,7 @@ dependencies = [
 
 [[package]]
 name = "omniprog-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -459,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "omniprog-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proptest",
  "serde",
@@ -469,7 +469,7 @@ dependencies = [
 
 [[package]]
 name = "omniprog-testkit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "omniprog-core",
  "proptest",
@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "omniprog-transport"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nusb",
  "omniprog-core",

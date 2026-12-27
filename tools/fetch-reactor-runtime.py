@@ -170,13 +170,18 @@ def main() -> int:
         args.workers,
     )
     ensure_msix_extracted(runtime, "x64")
-    stage_package(
+    ensure_msix_extracted(runtime, "arm64")
+    webview2 = stage_package(
         root,
         WEBVIEW2_PKG,
         WEBVIEW2_VER,
         Path("win-x64") / "native_uap" / "Microsoft.Web.WebView2.Core.dll",
         args.workers,
     )
+    for arch in ("x64", "arm64"):
+        required = Path(f"win-{arch}") / "native_uap" / "Microsoft.Web.WebView2.Core.dll"
+        if not (webview2 / required).is_file():
+            raise RuntimeError(f"WebView2 package is missing {required}")
     print("All Reactor runtime caches are populated.")
     return 0
 
