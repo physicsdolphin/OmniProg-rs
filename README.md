@@ -174,9 +174,10 @@ Prebuilt Windows packages are published on the
 [Releases](https://github.com/physicsdolphin/OmniProg-rs/releases) page for both
 `windows-x64` and `windows-arm64`. Extract the portable ZIP matching your system
 and run `omniprog-app.exe`; the package is self-contained and needs no installer.
-The CLI is available as `omniprog.exe`. The ARM64 build runs natively on Windows
-on ARM; programmer support depends on whether the device driver is available for
-ARM64.
+The same portable ZIP also includes the CLI as `omniprog.exe` beside
+`omniprog-app.exe` (no separate CLI ZIP is published). The ARM64 build runs
+natively on Windows on ARM; programmer support depends on whether the device
+driver is available for ARM64.
 
 The builds are not Authenticode-signed, so Windows SmartScreen may show a
 warning. Device drivers are not bundled:

@@ -3,8 +3,9 @@
 Build and package the OmniProg-rs Windows portable release artifacts.
 
 .DESCRIPTION
-Builds the GUI and CLI, stages a self-contained app directory, adds license and
-notice files, verifies the staged tree and ZIPs, and writes SHA256SUMS.txt.
+Builds the GUI and CLI, stages a self-contained app directory with the CLI
+executable included, adds license and notice files, verifies the staged tree and
+ZIP, and writes SHA256SUMS.txt.
 
 .PARAMETER Version
 Release version without a leading "v". Defaults to the workspace Cargo.toml version.
@@ -85,14 +86,13 @@ if (-not (Test-Path $cliExe)) { throw "Missing CLI build output: $cliExe" }
 $outDir = Join-Path $root 'dist\release'
 $stageRoot = Join-Path $outDir "stage-$Arch"
 $appStage = Join-Path $stageRoot 'portable'
-$cliStage = Join-Path $stageRoot 'cli'
 if (Test-Path $stageRoot) {
     Remove-Item $stageRoot -Recurse -Force
 }
-New-Item -ItemType Directory -Force -Path $appStage, $cliStage | Out-Null
+New-Item -ItemType Directory -Force -Path $appStage | Out-Null
 
 Copy-Item (Join-Path $appDist '*') $appStage -Recurse -Force
-Copy-Item $cliExe (Join-Path $cliStage 'omniprog.exe') -Force
+Copy-Item $cliExe (Join-Path $appStage 'omniprog.exe') -Force
 
 $docs = @(
     'LICENSE',
@@ -102,17 +102,15 @@ $docs = @(
     'README.zh-CN.md',
     'CHANGELOG.md'
 )
-foreach ($stage in @($appStage, $cliStage)) {
-    foreach ($doc in $docs) {
-        Copy-Item (Join-Path $root $doc) (Join-Path $stage $doc) -Force
-    }
-    Copy-Item (Join-Path $root 'licenses') (Join-Path $stage 'licenses') -Recurse -Force
+foreach ($doc in $docs) {
+    Copy-Item (Join-Path $root $doc) (Join-Path $appStage $doc) -Force
 }
+Copy-Item (Join-Path $root 'licenses') (Join-Path $appStage 'licenses') -Recurse -Force
 
 python -I tools/check_release.py --exe omniprog-app.exe $appStage
-if ($LASTEXITCODE -ne 0) { throw 'Staged portable tree failed release validation.' }
-python -I tools/check_release.py --exe omniprog.exe $cliStage
-if ($LASTEXITCODE -ne 0) { throw 'Staged CLI tree failed release validation.' }
+if ($LASTEXITCODE -ne 0) { throw 'Staged portable tree (GUI) failed release validation.' }
+python -I tools/check_release.py --exe omniprog.exe $appStage
+if ($LASTEXITCODE -ne 0) { throw 'Staged portable tree (CLI) failed release validation.' }
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 function New-ReleaseZip {
@@ -127,21 +125,17 @@ function New-ReleaseZip {
 }
 
 $appZip = Join-Path $outDir "OmniProg-rs-v$Version-windows-$Arch-portable.zip"
-$cliZip = Join-Path $outDir "OmniProg-rs-v$Version-windows-$Arch-cli.zip"
 New-ReleaseZip -SourceDir $appStage -ZipPath $appZip
-New-ReleaseZip -SourceDir $cliStage -ZipPath $cliZip
 
 python -I tools/check_release.py --exe omniprog-app.exe $appZip
-if ($LASTEXITCODE -ne 0) { throw 'Portable ZIP failed release validation.' }
-python -I tools/check_release.py --exe omniprog.exe $cliZip
-if ($LASTEXITCODE -ne 0) { throw 'CLI ZIP failed release validation.' }
+if ($LASTEXITCODE -ne 0) { throw 'Portable ZIP (GUI) failed release validation.' }
+python -I tools/check_release.py --exe omniprog.exe $appZip
+if ($LASTEXITCODE -ne 0) { throw 'Portable ZIP (CLI) failed release validation.' }
 
 $hashLines = @()
 $allZipNames = @(
     "OmniProg-rs-v$Version-windows-x64-portable.zip",
-    "OmniProg-rs-v$Version-windows-x64-cli.zip",
-    "OmniProg-rs-v$Version-windows-arm64-portable.zip",
-    "OmniProg-rs-v$Version-windows-arm64-cli.zip"
+    "OmniProg-rs-v$Version-windows-arm64-portable.zip"
 )
 foreach ($zipName in $allZipNames) {
     $zipPath = Join-Path $outDir $zipName
@@ -154,5 +148,4 @@ Set-Content -Path $checksums -Value $hashLines -Encoding ASCII
 
 Write-Host "Created:"
 Write-Host "  $appZip"
-Write-Host "  $cliZip"
 Write-Host "  $checksums"

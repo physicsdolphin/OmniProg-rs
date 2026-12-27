@@ -89,11 +89,11 @@ jobs:
           These builds are unsigned; Windows SmartScreen may show a warning.
 
           Assets:
-          - OmniProg-rs-v$version-windows-x64-portable.zip: self-contained WinUI 3 app with runtime files (x64).
-          - OmniProg-rs-v$version-windows-x64-cli.zip: standalone omniprog.exe (x64).
-          - OmniProg-rs-v$version-windows-arm64-portable.zip: self-contained WinUI 3 app with runtime files (Windows on ARM).
-          - OmniProg-rs-v$version-windows-arm64-cli.zip: standalone omniprog.exe (Windows on ARM).
+          - OmniProg-rs-v$version-windows-x64-portable.zip: self-contained WinUI 3 app with runtime files and CLI (omniprog.exe, x64).
+          - OmniProg-rs-v$version-windows-arm64-portable.zip: self-contained WinUI 3 app with runtime files and CLI (omniprog.exe, Windows on ARM).
           - SHA256SUMS.txt: SHA-256 checksums for all architecture archives.
+
+          The CLI is bundled inside each portable ZIP next to omniprog-app.exe; no separate CLI-only archives are published.
 
           The ARM64 build runs natively on Windows on ARM; programmer support depends on ARM64-compatible device drivers supplied by the device vendor or Windows.
 
@@ -104,9 +104,7 @@ jobs:
           $notes | Set-Content -Path release-notes.md -Encoding utf8
           gh release create $env:GITHUB_REF_NAME `
             "dist/release/OmniProg-rs-v$version-windows-x64-portable.zip" `
-            "dist/release/OmniProg-rs-v$version-windows-x64-cli.zip" `
             "dist/release/OmniProg-rs-v$version-windows-arm64-portable.zip" `
-            "dist/release/OmniProg-rs-v$version-windows-arm64-cli.zip" `
             "dist/release/SHA256SUMS.txt" `
             --draft `
             --verify-tag `

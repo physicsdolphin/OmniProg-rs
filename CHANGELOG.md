@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- Windows portable ZIPs now include the CLI executable (`omniprog.exe`) beside
+  `omniprog-app.exe`; separate `windows-*-cli.zip` archives are no longer
+  published, and `SHA256SUMS.txt` covers the portable ZIPs.
+
 ## [0.2.0] - 2026-12-27
 
 - Added native Windows ARM64 (`aarch64-pc-windows-msvc`) portable and CLI
