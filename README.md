@@ -37,6 +37,10 @@ without hardware.
   no automatic blank check is performed; skip-blank still runs directly and the
   log reminds the user to confirm blankness first (for example via an explicit
   blank check or erase).
+  The Erase button's right-click menu also offers `跳空擦除` / Skip Blank Erase
+  (CLI `erase --skip-blank`): affected SPI NOR erase units are read first and
+  only units containing non-`0xFF` target data are erased; blank units are
+  skipped, and partial ranges preserve outside bytes via RMW.
 - **Chip families**: SPI NOR (including SFDP, 3/4-byte addressing and security
   registers), 24xx I2C EEPROM, 93xx Microwire, 25xx/95xx SPI EEPROM, 45xx
   DataFlash, SWD ARM targets (through the XTW-3 high-level memory engine) and
@@ -45,8 +49,24 @@ without hardware.
 - **CH341A transport**: transaction-level wire protocol, queued IN transfers and
   three driver backends. The SPI clock is fixed by CH341A hardware.
 - **CH347 transport**: direct WCH `CH341WDM` driver transport for CH347T/CH347F
-  with raw SPI block read/write, I2C streams, eight SPI clock steps from
-  60 MHz down to 468.75 kHz and host-side SPI speed auto-training.
+  with raw SPI block read/write, I2C streams, seven selectable SPI clock steps
+  from 30 MHz down to 468.75 kHz, host-side SPI speed auto-training and explicit
+  target SPI mode selection (Mode 0–3 via the GUI `SPI模式` dropdown or CLI
+  `--spi-mode`, default Mode 0; Mode 3 shows a warning dialog because CH347T
+  can corrupt writes whose final byte has LSB=1). Short commands use the
+  `0xC2` full-duplex path with auto-releasing chip select and a 350 µs initial
+  status-poll delay. CH347T 60 MHz reads can show sparse 0→1 sampling errors
+  (Mode 3 and Fast Read did not help; 30 MHz reads were clean), so the
+  selectable base clock is capped at 30 MHz and the CH347 band provides Read
+  Boost and Write Boost checkboxes like XTW-5: Read Boost doubles data-read
+  transactions (30→60 MHz) with a risk confirmation dialog for the 30 MHz +
+  Read Boost combination, while Write Boost doubles the program/erase phase
+  and leaves readback verification at the base clock. Training probes all
+  eight equal partitions with multiple reference blocks and a sustained 200 ms
+  read check, then optionally validates the 30 MHz + Read Boost (60 MHz) stage
+  by comparing a boosted 1 MiB readback against a 30 MHz snapshot; it normally
+  selects 30 MHz on W25Q256FV. CLI adds `--read-boost` and
+  `--write-boost`.
 - **XTW-5 transport**: separate WinUSB protocol backend with SPI speed selection,
   VCC override, channel selection, per-channel `0x38` presence detection,
   hardware-version reporting from `0x11`, optional read/write boost, host-side
@@ -90,9 +110,11 @@ without hardware.
   auto-probe and HID hotplug notifications, and the CLI accepts
   `--driver ezp2025`. The EZP2025 parameter band exposes the vendor eight-step
   speed selector (12 MHz down to 95 kHz; its first `Auto train` entry and the
-  green `自动训练` button use the same host-side training as XTW-5/XTW100/CH347,
-  starting at 95 kHz and climbing the vendor indices until the first failing
-  rate), explicit read-ID, Extend settings and batch burn-on-insert controls.
+  green `自动训练` button use the same host-side training as XTW-5/XTW100/CH347:
+  the slowest 95 kHz index is the safe baseline, candidates are tested
+  fastest-first from 12 MHz with sustained multi-block reference probes, and
+  the first passing index is selected), explicit read-ID, Extend settings and
+  batch burn-on-insert controls.
   Host functionality aligned with the vendor app
   includes the raw chip-ID command `0x01`, raw fuse/lock byte read/write
   (`0x03`/`0x04`/`0x06`, up to 43 bytes), 32-bit little-endian serial-number
