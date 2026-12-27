@@ -5284,49 +5284,88 @@ fn progress_unit_scale(chip: &ChipSpec) -> f64 {
     }
 }
 
-fn progress_callback(sink: EventSink, chip: &ChipSpec) -> impl FnMut(Progress) {
-    let unit_scale = progress_unit_scale(chip);
-    let chip_size = chip.size_bytes;
-    let started = Instant::now();
-    let mut phase_started = started;
-    let mut last_phase = String::new();
-    let mut last_pct: Option<u64> = None;
-    let mut last_at = started;
-    let mut last_done = 0u64;
-    move |p: Progress| {
-        let now = Instant::now();
+struct ProgressSample {
+    phase: String,
+    elapsed_ms: u64,
+    eta_ms: Option<u64>,
+    rate_bytes_per_sec: Option<f64>,
+}
+
+/// Tracks phase boundaries and sub-operation resets so even a phase that
+/// reports only one final progress event (for example CH347's single 64 KiB
+/// SPI read chunk during differential RMW) still gets a meaningful rate
+/// instead of leaving the UI read/write rate blank.
+struct ProgressTracker {
+    unit_scale: f64,
+    started: Instant,
+    phase_started: Instant,
+    last_phase: String,
+    last_pct: Option<u64>,
+    last_at: Instant,
+    last_done: u64,
+    last_segment: Option<ByteRange>,
+    last_event_at: Instant,
+}
+
+impl ProgressTracker {
+    fn new(unit_scale: f64, started: Instant) -> Self {
+        Self {
+            unit_scale,
+            started,
+            phase_started: started,
+            last_phase: String::new(),
+            last_pct: None,
+            last_at: started,
+            last_done: 0,
+            last_segment: None,
+            last_event_at: started,
+        }
+    }
+
+    fn sample(&mut self, p: &Progress, now: Instant) -> Option<ProgressSample> {
         let pct = (p.done.min(p.total) * 100)
             .checked_div(p.total)
             .unwrap_or(0);
         let phase = p.phase.label().to_string();
         let finished = p.total > 0 && p.done >= p.total;
-        let phase_changed = phase != last_phase;
+        let phase_changed = phase != self.last_phase;
+        let segment_changed = p.segment != self.last_segment;
+        let progress_reset = p.done < self.last_done;
+        let boundary = phase_changed || segment_changed || progress_reset;
         // Also refresh at least every 250 ms when the percentage stays fixed
         // (for example during the erase busy poll), so the UI elapsed clock
         // keeps moving even though the device reports no fine-grained progress.
-        let periodic = now.duration_since(last_at) >= Duration::from_millis(250);
+        let periodic = now.saturating_duration_since(self.last_at) >= Duration::from_millis(250);
         let due = finished
-            || phase_changed
-            || last_pct.is_none()
-            || (last_pct != Some(pct) && now.duration_since(last_at) >= Duration::from_millis(50))
+            || boundary
+            || self.last_pct.is_none()
+            || (self.last_pct != Some(pct)
+                && now.saturating_duration_since(self.last_at) >= Duration::from_millis(50))
             || periodic;
         if !due {
-            return;
+            self.last_event_at = now;
+            return None;
         }
-        if phase_changed {
-            phase_started = now;
-            last_done = 0;
-            last_at = now;
+        if boundary {
+            // A phase/sub-operation's only event can be its final one, so
+            // approximate the new phase start from the previous event rather
+            // than from this event; otherwise the elapsed time is zero and
+            // the rate is discarded.
+            self.phase_started = self.last_event_at;
+            self.last_done = 0;
+            self.last_at = self.last_event_at;
         }
-        let elapsed_ms = now.duration_since(started).as_millis() as u64;
-        let phase_elapsed = now.duration_since(phase_started).as_secs_f64();
-        let sample_dt = now.duration_since(last_at).as_secs_f64();
+        let elapsed_ms = now.saturating_duration_since(self.started).as_millis() as u64;
+        let phase_elapsed = now
+            .saturating_duration_since(self.phase_started)
+            .as_secs_f64();
+        let sample_dt = now.saturating_duration_since(self.last_at).as_secs_f64();
         let rate_bytes_per_sec = if p.total > 1 {
-            let delta_bytes = p.done.saturating_sub(last_done) as f64 * unit_scale;
+            let delta_bytes = p.done.saturating_sub(self.last_done) as f64 * self.unit_scale;
             if delta_bytes > 0.0 && sample_dt >= 0.001 {
                 Some(delta_bytes / sample_dt)
             } else if p.done > 0 && phase_elapsed >= 0.001 {
-                Some(p.done as f64 * unit_scale / phase_elapsed)
+                Some(p.done as f64 * self.unit_scale / phase_elapsed)
             } else {
                 None
             }
@@ -5335,24 +5374,42 @@ fn progress_callback(sink: EventSink, chip: &ChipSpec) -> impl FnMut(Progress) {
         };
         let eta_ms = rate_bytes_per_sec.and_then(|rate| {
             if rate > 0.0 && p.total > p.done {
-                let remaining_bytes = (p.total - p.done) as f64 * unit_scale;
+                let remaining_bytes = (p.total - p.done) as f64 * self.unit_scale;
                 Some((remaining_bytes / rate * 1000.0).round() as u64)
             } else {
                 None
             }
         });
-        last_phase = phase.clone();
-        last_pct = Some(pct);
-        last_at = now;
-        last_done = p.done;
-        sink(Event::Progress {
+        self.last_phase = phase.clone();
+        self.last_pct = Some(pct);
+        self.last_at = now;
+        self.last_done = p.done;
+        self.last_segment = p.segment;
+        self.last_event_at = now;
+        Some(ProgressSample {
             phase,
-            done: p.done,
-            total: p.total,
-            message: p.message.unwrap_or_default(),
             elapsed_ms,
             eta_ms,
             rate_bytes_per_sec,
+        })
+    }
+}
+
+fn progress_callback(sink: EventSink, chip: &ChipSpec) -> impl FnMut(Progress) {
+    let mut tracker = ProgressTracker::new(progress_unit_scale(chip), Instant::now());
+    let chip_size = chip.size_bytes;
+    move |p: Progress| {
+        let Some(sample) = tracker.sample(&p, Instant::now()) else {
+            return;
+        };
+        sink(Event::Progress {
+            phase: sample.phase,
+            done: p.done,
+            total: p.total,
+            message: p.message.unwrap_or_default(),
+            elapsed_ms: sample.elapsed_ms,
+            eta_ms: sample.eta_ms,
+            rate_bytes_per_sec: sample.rate_bytes_per_sec,
             offset: p.offset,
             segment: p.segment,
             chip_size,
@@ -5632,7 +5689,113 @@ fn format_sfdp(sfdp: &Sfdp) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use omniprog_core::control::Phase;
     use omniprog_testkit::samples::spi_nor_chip;
+
+    fn progress_with_segment(
+        phase: Phase,
+        done: u64,
+        total: u64,
+        segment: Option<ByteRange>,
+    ) -> Progress {
+        Progress {
+            phase,
+            done,
+            total,
+            message: None,
+            offset: None,
+            segment,
+        }
+    }
+
+    #[test]
+    fn progress_rate_is_computed_for_single_event_read_phase() {
+        let started = Instant::now();
+        let mut tracker = ProgressTracker::new(1.0, started);
+        let read = progress_with_segment(Phase::Reading, 65536, 65536, None);
+        let sample = tracker
+            .sample(&read, started + Duration::from_millis(18))
+            .expect("first phase event must be emitted");
+        assert_eq!(sample.phase, "reading");
+        let rate = sample.rate_bytes_per_sec.expect("single-event read rate");
+        let expected = 65536.0 / 0.018;
+        assert!(
+            (rate - expected).abs() < 1.0,
+            "rate {rate} should match {expected}"
+        );
+        assert_eq!(sample.eta_ms, None);
+    }
+
+    #[test]
+    fn progress_rate_tracks_ch347_differential_rmw_phases() {
+        let started = Instant::now();
+        let mut tracker = ProgressTracker::new(1.0, started);
+        let t = |ms| started + Duration::from_millis(ms);
+        let segment = Some(ByteRange::new(0, 65536));
+
+        let read = progress_with_segment(Phase::Reading, 65536, 65536, segment);
+        let sample = tracker.sample(&read, t(18)).unwrap();
+        let read_rate = sample.rate_bytes_per_sec.unwrap();
+        assert!(
+            (read_rate - 65536.0 / 0.018).abs() < 1.0,
+            "baseline read rate {read_rate}"
+        );
+
+        let erase = progress_with_segment(Phase::Erasing, 65536, 65536, segment);
+        let sample = tracker.sample(&erase, t(238)).unwrap();
+        let erase_rate = sample.rate_bytes_per_sec.unwrap();
+        assert!(
+            (erase_rate - 65536.0 / 0.220).abs() < 1.0,
+            "erase rate {erase_rate}"
+        );
+
+        let first_page = progress_with_segment(Phase::Programming, 256, 65536, segment);
+        let sample = tracker.sample(&first_page, t(239)).unwrap();
+        let first_write_rate = sample.rate_bytes_per_sec.unwrap();
+        assert!(
+            (first_write_rate - 256.0 / 0.001).abs() < 1.0,
+            "first page write rate {first_write_rate}"
+        );
+
+        let mid_pages = progress_with_segment(Phase::Programming, 12800, 65536, segment);
+        let sample = tracker.sample(&mid_pages, t(289)).unwrap();
+        let mid_write_rate = sample.rate_bytes_per_sec.unwrap();
+        let expected_mid = (12800.0 - 256.0) / 0.050;
+        assert!(
+            (mid_write_rate - expected_mid).abs() < 1.0,
+            "mid write rate {mid_write_rate} should match {expected_mid}"
+        );
+
+        let verify = progress_with_segment(Phase::Verifying, 65536, 65536, segment);
+        let sample = tracker.sample(&verify, t(307)).unwrap();
+        let verify_rate = sample.rate_bytes_per_sec.unwrap();
+        assert!(
+            (verify_rate - 65536.0 / 0.018).abs() < 1.0,
+            "verify read rate {verify_rate}"
+        );
+    }
+
+    #[test]
+    fn progress_rate_resets_between_same_phase_segments() {
+        let started = Instant::now();
+        let mut tracker = ProgressTracker::new(1.0, started);
+        let t = |ms| started + Duration::from_millis(ms);
+        let segment_a = Some(ByteRange::new(0, 4096));
+        let segment_b = Some(ByteRange::new(4096, 4096));
+
+        let first = progress_with_segment(Phase::Reading, 4096, 4096, segment_a);
+        let sample = tracker.sample(&first, t(2)).unwrap();
+        let first_rate = sample.rate_bytes_per_sec.unwrap();
+        assert!((first_rate - 4096.0 / 0.002).abs() < 1.0);
+
+        let second = progress_with_segment(Phase::Reading, 4096, 4096, segment_b);
+        let sample = tracker.sample(&second, t(4)).unwrap();
+        let second_rate = sample.rate_bytes_per_sec.unwrap();
+        assert!(
+            (second_rate - 4096.0 / 0.002).abs() < 1.0,
+            "second same-phase segment rate {second_rate} must not average with the first"
+        );
+    }
 
     fn worker_with_mock(id: Option<[u8; 3]>) -> (Worker, Arc<Mutex<Vec<Event>>>) {
         let events = Arc::new(Mutex::new(Vec::new()));

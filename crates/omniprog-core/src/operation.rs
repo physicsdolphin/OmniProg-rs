@@ -649,6 +649,11 @@ impl ProgrammerSession {
         if modified && result.is_err() {
             report.partial = true;
         }
+        if result.is_err() {
+            // A failed segmented write may have verified an earlier cluster;
+            // never report that partial verification as an overall success.
+            report.verified = false;
+        }
         report.stats = self.programmer.stats().delta(stats_before);
         report.elapsed_ms = started.elapsed().as_millis() as u64;
         OperationOutcome { report, result }
