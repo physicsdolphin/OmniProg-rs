@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# Avoid piling up superseded CI runs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
