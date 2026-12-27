@@ -7,7 +7,7 @@ operations go through one typed command/event boundary.
 ## Layers
 
 ```
-omniprog-workbench   Winio native UI (WinUI 3 / Qt 6 / AppKit)
+omniprog-workbench   Winio native UI (Qt 6 / AppKit; WinUI 3 backend also in crate)
     |  typed Command / Event + MessageId + Params
     v
 omniprog-engine      sessions, one-time prepare/execute tokens, revisioned buffers,
@@ -15,11 +15,16 @@ omniprog-engine      sessions, one-time prepare/execute tokens, revisioned buffe
     v
 omniprog-core        models, chip database, images, planning, protocols, operations
     ^  Programmer trait (transaction-level bus)
-omniprog-transport   CH341A backends + XTW-5 native USB transport (nusb/Windows drivers)
+omniprog-transport   USB transports (CH341A/XTW-5 on all hosts; 0.2.0 Windows-only backends gated)
 omniprog-testkit     MockProgrammer, chip simulators, fault injection
 omniprog-platform    hotplug notifications, sleep inhibition, permission diagnostics
 omniprog-cli         CLI and hardware probe commands over the same core/engine
 ```
+
+Windows releases keep the separate WinUI 3 / `windows-reactor` application on
+`main`; this branch owns the Linux/Qt 6 and macOS/AppKit Winio workbench while
+sharing the synced core, transport, CLI and chip database with 0.2.0 and
+exposing them through the workbench engine.
 
 `omniprog-core`, `omniprog-transport` and `omniprog-engine` do not depend on a
 UI toolkit. Engine events use stable message IDs plus typed parameters; the
@@ -44,9 +49,11 @@ state. It exposes typed `Command`s and `Event`s:
 - **Semantic classification**: raw SPI, security-register writes/erases, OTP and
   cross-channel copy are classified as writes regardless of USB command number.
 - **Explicit simulator**: Mock is never a silent fallback from a physical device.
-  Auto-probe walks CH341A backends (WinUSB, libusb, WCH) and XTW-5 once in
-  order, stops at the first device that connects, and only falls back to the
-  clearly labelled Mock simulator when no physical target is available.
+  Auto-probe walks the platform's available backends once in order (Linux/macOS:
+  CH341A usbfs/IOKit and XTW-5; Windows builds also include libusb, WCH, XTW100,
+  Minpro-I, CH347, XTW-3 and EZP2025), stops at the first device that connects,
+  and only falls back to the clearly labelled Mock simulator when no physical
+  target is available.
 - **Revisioned, paged buffers**: read and write buffers are exposed through
   page-level revisions so HEX edits send incremental changes instead of whole
   images.
@@ -68,8 +75,12 @@ Records are grouped by family + JEDEC ID + size + voltage. Groups merge into one
 conflicts. `data/chip_corrections.tsv` contains datasheet-verified corrections
 applied before grouping. `ChipGeometry` describes only host-needed geometry:
 SPI NOR erase map/page/addressing, I2C address bytes and page size, Microwire
-organization, and SPI NAND page/OOB/block geometry with ECC flags. Families
-without an implemented protocol remain read-only `Unsupported` entries.
+organization, 25xx/95xx SPI EEPROM, 45xx DataFlash, SWD ARM, and SPI NAND
+page/OOB/block geometry with ECC flags. The 25xx/95xx, 45xx and SWD families
+are carried by the XTW-3 high-level memory backend (Windows builds); the
+cross-platform CH341A/XTW-5 raw protocol paths cover SPI NOR, I2C EEPROM,
+Microwire and SPI NAND. Families without an available protocol remain read-only
+`Unsupported` entries.
 
 ## Operations and buffers
 
@@ -90,9 +101,10 @@ without an implemented protocol remain read-only `Unsupported` entries.
   buffers and reports explicit per-buffer status and first mismatch. Fast
   device-side verification is used only when supported and not disabled by the
   force-full-verify option.
-- Images support raw binary, Intel HEX and NAND main/spare layouts. Erase-unit
-  planning works for arbitrary ranges and reports whole-chip and active-segment
-  progress.
+- Images support raw binary, Intel HEX, Motorola S-record, ASUS CAP, EEP and
+  NAND main/spare layouts; buffer fills support byte, little-endian 16-bit word
+  and random non-`0xFF` patterns. Erase-unit planning works for arbitrary ranges
+  and reports whole-chip and active-segment progress.
 
 ## Transports
 
@@ -106,6 +118,14 @@ without an implemented protocol remain read-only `Unsupported` entries.
   higher SPI clocks, channel selection, VCC override, device-side CRC/blank
   checks, automatic SPI training and raw transfers. Capabilities come from the
   connected device firmware; no XTW-5 firmware is included or distributed.
+- **Synced 0.2.0 backends (Windows builds)**: CH347 over the WCH driver,
+  XTW100/XTW100PRO and Minpro-I over libusb-win32, EZP2025 over its HID
+  interface, and XTW-3 over its USB mass-storage mailbox protocol. Their modules
+  are compiled under `cfg(windows)`; selecting them on Linux/macOS returns a
+  clear unsupported error instead of failing at compile time. Backend-specific
+  0.2.0 operations (EZP2025 speed index/fuse/lock, XTW-3 sockets/onboard/config)
+  are available through the CLI and transport/core APIs; the workbench engine
+  covers the shared operations and all backend selections/board profiles.
 - **Mock**: in-memory chips with deterministic contents and optional fault
   injection for tests and hardware-free runs.
 
@@ -145,18 +165,16 @@ paths.
   `omniprog`, then produces a portable tar.gz and a `.deb` with desktop entry,
   SVG icon, udev rules, licenses and notices. It requires Qt 6 Widgets runtime
   (`libqt6widgets6`, `libqt6gui6`, Qt core) and recommends `fonts-noto-cjk`.
-- **Windows**: `tools/package-windows.ps1` builds `omniprog-workbench.exe` and
-  `omniprog.exe` and produces portable GUI and CLI ZIPs. The GUI requires
-  Windows App Runtime; a runtime installer can be bundled with
-  `-RuntimeInstaller` or installed from Microsoft's download page.
+- **Windows**: built and packaged from `main` with the WinUI 3/reactor
+  application (`vX.Y.Z` tags); this branch does not ship Windows binaries.
 - **macOS**: `packaging/macos/package.sh` builds a non-sandboxed `.app` bundle
   (AppKit), optional CLI, licenses and zip; it supports optional Developer ID
   signing via `MACOS_SIGN_IDENTITY`.
 - `tools/check_release.py` validates directories and ZIP/tar.gz/.deb archives
   for required binaries/licenses and forbidden firmware or private paths.
-- GitHub Actions runs formatting, clippy, tests, database and license checks,
-  native release builds, the Linux Xvfb GUI smoke test, and multi-platform
-  release packaging.
+- GitHub Actions on this branch runs formatting, clippy, tests, database and
+  license checks, native Linux/macOS release builds, the Linux Xvfb GUI smoke
+  test, and Linux/macOS release packaging on `vX.Y.Z-cross` tags.
 
 ## Licensing
 

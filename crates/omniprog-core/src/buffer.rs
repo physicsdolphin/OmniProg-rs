@@ -16,7 +16,7 @@
 //! erase units/pages/words/blocks.
 
 use crate::error::{Error, Result};
-use crate::image::{Image, ImageLayout};
+use crate::image::{FilePlacement, FillPattern, Image, ImageLayout, fill_pattern_bytes};
 use crate::range::ByteRange;
 use std::path::Path;
 
@@ -76,6 +76,16 @@ macro_rules! impl_image_views {
 
             pub fn save_file(&self, path: &Path, range: ByteRange, hex: bool) -> Result<()> {
                 self.image.save_file(path, range, hex)
+            }
+
+            pub fn save_file_padded(
+                &self,
+                path: &Path,
+                range: ByteRange,
+                hex: bool,
+                fill: u8,
+            ) -> Result<()> {
+                self.image.save_file_padded(path, range, hex, fill)
             }
 
             pub fn default_save_range(&self) -> ByteRange {
@@ -208,9 +218,35 @@ impl WriteBuffer {
 
     /// Fill a main range with a byte and mark it as edited.
     pub fn fill(&mut self, range: ByteRange, value: u8) -> Result<()> {
-        self.image.fill(range, value)?;
-        self.mark_written(range);
+        self.fill_pattern(range, FillPattern::Byte(value), 0)?;
         Ok(())
+    }
+
+    /// Fill a main range using byte, little-endian word or random non-`0xFF`
+    /// mode and mark the actually modified span as edited.
+    pub fn fill_pattern(
+        &mut self,
+        range: ByteRange,
+        pattern: FillPattern,
+        seed: u64,
+    ) -> Result<ByteRange> {
+        let filled = self.image.fill_pattern(range, pattern, seed)?;
+        self.mark_written(filled);
+        Ok(filled)
+    }
+
+    /// Fill a spare/OOB range using the same pattern modes.
+    pub fn fill_spare_pattern(
+        &mut self,
+        range: ByteRange,
+        pattern: FillPattern,
+        seed: u64,
+    ) -> Result<ByteRange> {
+        let filled = fill_pattern_bytes(self.image.spare_mut(), range, pattern, seed)?;
+        if filled.len != 0 {
+            self.spare_edited = true;
+        }
+        Ok(filled)
     }
 
     pub fn load_bin_file(&mut self, path: &Path, offset: u64) -> Result<ByteRange> {
@@ -226,6 +262,21 @@ impl WriteBuffer {
             self.mark_written(*range);
         }
         Ok(ranges)
+    }
+
+    /// Load a file at an explicit offset, either overwriting or inserting
+    /// (shifting the remaining bytes right and truncating at the buffer end).
+    pub fn load_file_at(
+        &mut self,
+        path: &Path,
+        offset: u64,
+        insert: bool,
+    ) -> Result<FilePlacement> {
+        let placement = self.image.load_file_at(path, offset, insert)?;
+        for range in &placement.ranges {
+            self.mark_written(*range);
+        }
+        Ok(placement)
     }
 
     /// Reset the write buffer to the erased state (all 0xFF) and drop its
@@ -276,6 +327,39 @@ impl DualBuffer {
 
     pub fn layout(&self) -> ImageLayout {
         self.layout
+    }
+
+    /// True when neither plane contains recorded reads, file loads or edits,
+    /// so changing the layout cannot lose user-visible data.
+    pub fn is_pristine(&self) -> bool {
+        self.read.segments().is_empty() && self.write.written.is_empty() && !self.write.spare_edited
+    }
+
+    /// Change the shared layout while preserving the leading bytes of both
+    /// buffers. Grown regions are filled with 0xFF; truncated parts and their
+    /// tracked read/edit ranges are dropped.
+    pub fn resize_preserve_prefix(&mut self, layout: ImageLayout) -> Result<()> {
+        self.read.image.resize_preserve_prefix(layout)?;
+        self.write.image.resize_preserve_prefix(layout)?;
+        let mut written = Vec::with_capacity(self.write.written.len());
+        for range in &self.write.written {
+            let Some(end) = range.end() else {
+                continue;
+            };
+            if range.offset >= layout.main_size {
+                continue;
+            }
+            let end = end.min(layout.main_size);
+            if end > range.offset {
+                written.push(ByteRange::new(range.offset, end - range.offset));
+            }
+        }
+        self.write.written = ByteRange::merge(written);
+        if layout.spare_size() == 0 {
+            self.write.spare_edited = false;
+        }
+        self.layout = layout;
+        Ok(())
     }
 
     /// Immutable access to the chip-read buffer.
@@ -611,5 +695,59 @@ mod tests {
         buffers.copy_read_to_write();
         assert!(buffers.write_buffer().written_ranges().is_empty());
         assert!(buffers.write_buffer().main().iter().all(|b| *b == 0x55));
+    }
+
+    #[test]
+    fn resize_preserve_prefix_keeps_prefix_pads_tail_and_clips_ranges() {
+        let small = ImageLayout::with_nand(64, 16, 4).unwrap();
+        let mut buffers = DualBuffer::new(small).unwrap();
+        buffers
+            .apply_read(ByteRange::new(0, 64), &[0xAB; 64], Some((0, &[0xCD; 16])))
+            .unwrap();
+        buffers
+            .write_buffer_mut()
+            .write_range(40, &[1, 2, 3, 4])
+            .unwrap();
+        buffers.write_buffer_mut().write_spare(4, &[9, 9]).unwrap();
+        assert!(!buffers.is_pristine());
+
+        let big = ImageLayout::with_nand(128, 16, 8).unwrap();
+        buffers.resize_preserve_prefix(big).unwrap();
+        assert_eq!(buffers.layout(), big);
+        assert_eq!(buffers.read_buffer().main().len(), 128);
+        assert_eq!(&buffers.read_buffer().main()[..64], &[0xAB; 64]);
+        assert!(
+            buffers.read_buffer().main()[64..]
+                .iter()
+                .all(|b| *b == 0xFF)
+        );
+        assert_eq!(&buffers.read_buffer().spare()[..16], &[0xCD; 16]);
+        assert!(
+            buffers.read_buffer().spare()[16..]
+                .iter()
+                .all(|b| *b == 0xFF)
+        );
+        assert_eq!(
+            buffers.read_buffer().segments(),
+            &[ByteRange::new(0, 64)],
+            "read segments stay within the preserved prefix"
+        );
+        assert_eq!(buffers.write_buffer().get(40, 4).unwrap(), &[1, 2, 3, 4]);
+        assert_eq!(buffers.write_buffer().get_spare(4, 2).unwrap(), &[9, 9]);
+        assert_eq!(
+            buffers.write_buffer().written_ranges(),
+            &[ByteRange::new(40, 4)]
+        );
+
+        // Shrinking drops the tail, clips tracked ranges and removes the spare plane.
+        let shrunk = ImageLayout::flat(32);
+        buffers.resize_preserve_prefix(shrunk).unwrap();
+        assert_eq!(buffers.layout(), shrunk);
+        assert_eq!(buffers.read_buffer().main(), &[0xAB; 32]);
+        assert!(buffers.read_buffer().spare().is_empty());
+        assert_eq!(buffers.read_buffer().segments(), &[ByteRange::new(0, 32)]);
+        assert!(buffers.write_buffer().written_ranges().is_empty());
+        assert!(!buffers.write_buffer().spare_edited());
+        assert!(buffers.write_buffer().main().iter().all(|b| *b == 0xFF));
     }
 }

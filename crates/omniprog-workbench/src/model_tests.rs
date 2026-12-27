@@ -28,6 +28,7 @@ use crate::hex::{HexSide, Nibble, Selection};
 use crate::i18n::{DetectionOutcomeKind, Lang, LogMsg, ResultMsg, Severity};
 use crate::messages;
 use crate::model::*;
+use omniprog_core::image::FillPattern;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -670,6 +671,13 @@ fn auto_probe_walks_backends_sequentially_with_legacy_skip_lines() {
     }
     expected_calls.push("list:xtw5".to_string());
     expected_calls.push("open:xtw5:None:ch341a_3v3".to_string());
+    if cfg!(windows) {
+        expected_calls.extend(
+            ["xtw100", "minproi", "ch347", "xtw3", "ezp2025"]
+                .iter()
+                .map(|id| format!("list:{id}")),
+        );
+    }
     // Fallback connects the explicitly selected Mock profile.
     expected_calls.push("open:mock".to_string());
     assert_eq!(*calls.lock().unwrap(), expected_calls);
@@ -684,11 +692,16 @@ fn auto_probe_walks_backends_sequentially_with_legacy_skip_lines() {
         .expect("fallback line");
     let expected_logs: Vec<&str> = if cfg!(windows) {
         vec![
-            "自动探测: 依次尝试 CH341A (WinUSB) / CH341A (libusb) / CH341A (WCH 驱动) / XTW-5 (WinUSB) 并连接一次",
+            "自动探测: 依次尝试 CH341A (WinUSB) / CH341A (libusb) / CH341A (WCH 驱动) / XTW-5 (WinUSB) / XTW100 (libusb-win32) / Minpro-I (libusb-win32) / CH347 (WCH 驱动) / XTW-3 (U盘模式) / EZP2025 (HID) 并连接一次",
             "自动探测 CH341A (WinUSB): 跳过（驱动未就绪）",
             "自动探测 CH341A (libusb): 跳过（USB 访问受阻）",
             "自动探测 CH341A (WCH 驱动): 未找到设备",
             "自动探测 XTW-5 (WinUSB): 跳过（未找到设备）",
+            "自动探测 XTW100 (libusb-win32): 未找到设备",
+            "自动探测 Minpro-I (libusb-win32): 未找到设备",
+            "自动探测 CH347 (WCH 驱动): 未找到设备",
+            "自动探测 XTW-3 (U盘模式): 未找到设备",
+            "自动探测 EZP2025 (HID): 未找到设备",
             "自动探测: 未找到可用实机设备，回退到 Mock 模拟器",
         ]
     } else {
@@ -740,6 +753,13 @@ fn auto_probe_all_empty_lists_report_no_device_and_fallback_english() {
         expected_calls.push("list:wch".to_string());
     }
     expected_calls.push("list:xtw5".to_string());
+    if cfg!(windows) {
+        expected_calls.extend(
+            ["xtw100", "minproi", "ch347", "xtw3", "ezp2025"]
+                .iter()
+                .map(|id| format!("list:{id}")),
+        );
+    }
     expected_calls.push("open:mock".to_string());
     assert_eq!(*calls.lock().unwrap(), expected_calls);
     let logs = log_texts(&state);
@@ -755,11 +775,16 @@ fn auto_probe_all_empty_lists_report_no_device_and_fallback_english() {
         .expect("fallback line");
     let expected_logs: Vec<&str> = if cfg!(windows) {
         vec![
-            "Auto detect: try CH341A (WinUSB) / CH341A (libusb) / CH341A (WCH) / XTW-5 (WinUSB) once",
+            "Auto detect: try CH341A (WinUSB) / CH341A (libusb) / CH341A (WCH) / XTW-5 (WinUSB) / XTW100 (libusb-win32) / Minpro-I (libusb-win32) / CH347 (WCH) / XTW-3 (USB drive) / EZP2025 (HID) once",
             "Auto Detect CH341A (WinUSB): no device found",
             "Auto Detect CH341A (libusb): no device found",
             "Auto Detect CH341A (WCH): no device found",
             "Auto Detect XTW-5 (WinUSB): no device found",
+            "Auto Detect XTW100 (libusb-win32): no device found",
+            "Auto Detect Minpro-I (libusb-win32): no device found",
+            "Auto Detect CH347 (WCH): no device found",
+            "Auto Detect XTW-3 (USB drive): no device found",
+            "Auto Detect EZP2025 (HID): no device found",
             "Auto detect: no physical device found; falling back to Mock simulator",
         ]
     } else {
@@ -907,7 +932,7 @@ fn auto_probe_failed_open_skips_reason_and_connects_next_backend() {
         .unwrap();
     let expected = if cfg!(windows) {
         vec![
-            "自动探测: 依次尝试 CH341A (WinUSB) / CH341A (libusb) / CH341A (WCH 驱动) / XTW-5 (WinUSB) 并连接一次",
+            "自动探测: 依次尝试 CH341A (WinUSB) / CH341A (libusb) / CH341A (WCH 驱动) / XTW-5 (WinUSB) / XTW100 (libusb-win32) / Minpro-I (libusb-win32) / CH347 (WCH 驱动) / XTW-3 (U盘模式) / EZP2025 (HID) 并连接一次",
             "自动探测 CH341A (WinUSB): 跳过（未找到设备）",
             "自动探测 CH341A (libusb): 连接成功",
         ]
@@ -1535,7 +1560,9 @@ fn edit_paste_fill_copy_and_clear_sync_engine_buffers() {
     );
     assert!(matches!(
         state.buffer.write_source,
-        omniprog_engine::WriteBufferSource::Fill { value: 0xFF }
+        omniprog_engine::WriteBufferSource::Fill {
+            pattern: omniprog_core::image::FillPattern::Byte(0xFF)
+        }
     ));
 
     // Read into the chip-readout buffer, then copy it into the write buffer.
@@ -2243,6 +2270,76 @@ fn fill_dialog_matches_legacy_validation_messages_and_apply() {
             .iter()
             .all(|b| *b == 0x0A)
     );
+
+    // Word fill aligns an odd range start down and writes little-endian words.
+    state.hex.selection = [None, None];
+    state.hex.cursor = [None, None];
+    state.range_mode = RangeMode::OffsetLength;
+    state.set_offset_text("0x21".into());
+    state.set_length_text("0x4".into());
+    assert!(state.open_fill_dialog());
+    assert!(state.fill_dialog_toggle_fill_mode());
+    let Overlay::Fill(dialog) = &state.overlay else {
+        panic!("fill dialog did not open");
+    };
+    assert_eq!(dialog.fill_mode, FillMode::Word);
+    assert!(state.fill_dialog_set_field(FillField::Value, "1234".into()));
+    assert_eq!(
+        state.fill_dialog_target(),
+        Some((
+            FillTarget::MAIN,
+            ByteRange::new(0x20, 4),
+            FillPattern::Word(0x1234)
+        ))
+    );
+    let rev = state.buffer.revision;
+    assert!(state.fill_dialog_apply());
+    pump(&mut state, |s| s.buffer.revision > rev);
+    settle(&mut state);
+    assert_eq!(
+        &state.hex.buffer(HexSide::Write).bytes[0x20..0x24],
+        &[0x34, 0x12, 0x34, 0x12]
+    );
+    assert!(matches!(
+        state.buffer.write_source,
+        omniprog_engine::WriteBufferSource::Fill {
+            pattern: FillPattern::Word(0x1234)
+        }
+    ));
+
+    // Random fill writes no 0xFF bytes and is selected by the third mode.
+    state.hex.selection = [None, None];
+    state.hex.cursor = [None, None];
+    state.set_offset_text("0x30".into());
+    state.set_length_text("0x10".into());
+    assert!(state.open_fill_dialog());
+    assert!(state.fill_dialog_toggle_fill_mode());
+    assert!(state.fill_dialog_toggle_fill_mode());
+    let Overlay::Fill(dialog) = &state.overlay else {
+        panic!("fill dialog did not open");
+    };
+    assert_eq!(dialog.fill_mode, FillMode::Random);
+    assert_eq!(
+        state
+            .fill_dialog_target()
+            .map(|(_, range, pattern)| (range, pattern)),
+        Some((ByteRange::new(0x30, 0x10), FillPattern::Random))
+    );
+    let rev = state.buffer.revision;
+    assert!(state.fill_dialog_apply());
+    pump(&mut state, |s| s.buffer.revision > rev);
+    settle(&mut state);
+    assert!(
+        state.hex.buffer(HexSide::Write).bytes[0x30..0x40]
+            .iter()
+            .all(|b| *b != 0xFF)
+    );
+    assert!(matches!(
+        state.buffer.write_source,
+        omniprog_engine::WriteBufferSource::Fill {
+            pattern: FillPattern::Random
+        }
+    ));
 
     cleanup(&[path]);
 }
@@ -3509,6 +3606,11 @@ fn platform_interface_menu_hides_unsupported_backends_and_labels_usb_stack() {
                 "CH341A (libusb)".to_string(),
                 "CH341A (WCH 驱动)".to_string(),
                 "XTW-5 (WinUSB)".to_string(),
+                "XTW100 (libusb-win32)".to_string(),
+                "Minpro-I (libusb-win32)".to_string(),
+                "CH347 (WCH 驱动)".to_string(),
+                "XTW-3 (U盘模式)".to_string(),
+                "EZP2025 (HID)".to_string(),
             ]
         );
     } else {
@@ -3581,6 +3683,13 @@ fn startup_enumeration_skips_backends_unavailable_on_this_platform() {
         expected.push("list:wch".to_string());
     }
     expected.push("list:xtw5".to_string());
+    if cfg!(windows) {
+        expected.extend(
+            ["xtw100", "minproi", "ch347", "xtw3", "ezp2025"]
+                .iter()
+                .map(|id| format!("list:{id}")),
+        );
+    }
     assert_eq!(*calls.lock().unwrap(), expected);
     assert_eq!(state.interface_index, TransportChoice::Xtw5.index());
 }

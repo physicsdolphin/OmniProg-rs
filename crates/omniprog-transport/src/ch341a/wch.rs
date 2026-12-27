@@ -28,6 +28,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::core::GUID;
 
+/// Stable device-id prefix for SetupDi WCH interface paths.
+const DEVICE_ID_PREFIX: &str = "wch:";
+
 /// WCH CH341 device interface GUID (`{5446F048-98B4-4EF0-96E8-27994BAC0D00}`).
 const WCH_INTERFACE_GUID: GUID = GUID {
     data1: 0x5446_F048,
@@ -158,12 +161,23 @@ fn enumerate_paths() -> Result<Vec<String>> {
             let bytes = &buf.0[4..];
             let len = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
             if len > 0 {
-                paths.push(String::from_utf8_lossy(&bytes[..len]).into_owned());
+                let path = String::from_utf8_lossy(&bytes[..len]).into_owned();
+                if is_ch341a_path(&path) {
+                    paths.push(path);
+                }
             }
         }
         SetupDiDestroyDeviceInfoList(set);
     }
+    paths.sort();
     Ok(paths)
+}
+
+/// The WCH interface GUID is shared by CH341A and CH347 devices; the device
+/// path carries the USB hardware ID (`...&pid_5512...` for CH341A/CH341B).
+fn is_ch341a_path(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    path.contains("vid_1a86&pid_5512") || path.contains("vid_4348&pid_5512")
 }
 
 pub(super) fn list_devices() -> Result<Vec<DeviceEntry>> {
@@ -173,24 +187,16 @@ pub(super) fn list_devices() -> Result<Vec<DeviceEntry>> {
         .enumerate()
         .map(|(index, path)| DeviceEntry {
             index,
-            id: format!("wch:{index}"),
+            id: format!("{DEVICE_ID_PREFIX}{path}"),
             name: "CH341A".into(),
             detail: format!("WCH 驱动 · {path}"),
         })
         .collect())
 }
 
-pub(super) fn open_link(index: Option<usize>, profile: &ProgrammerProfile) -> Result<WchLink> {
-    let wanted = index.unwrap_or(0);
-    let paths = enumerate_paths()?;
-    let Some(path) = paths.get(wanted) else {
-        return Err(Error::DriverUnavailable {
-            device: "CH341A".into(),
-            hint: "未找到 WCH 驱动下的 CH341A 设备接口。请安装 WCH CH341 驱动（CH341PAR/WDM），或改用 WinUSB/libusb 后端。".into(),
-        });
-    };
-    let cpath = CString::new(path.as_str())
-        .map_err(|_| Error::Internal("WCH device path contains NUL".into()))?;
+fn open_link_path(path: &str, profile: &ProgrammerProfile) -> Result<WchLink> {
+    let cpath =
+        CString::new(path).map_err(|_| Error::Internal("WCH device path contains NUL".into()))?;
     let handle = unsafe {
         CreateFileA(
             cpath.as_ptr().cast(),
@@ -224,6 +230,31 @@ pub(super) fn open_link(index: Option<usize>, profile: &ProgrammerProfile) -> Re
     // Failure here is non-fatal, as in the vendor DLL.
     let _ = link.set_timeout(WCH_DEFAULT_TIMEOUT_MS, WCH_DEFAULT_TIMEOUT_MS);
     Ok(link)
+}
+
+pub(super) fn open_link(index: Option<usize>, profile: &ProgrammerProfile) -> Result<WchLink> {
+    let wanted = index.unwrap_or(0);
+    let paths = enumerate_paths()?;
+    let Some(path) = paths.get(wanted) else {
+        return Err(Error::DriverUnavailable {
+            device: "CH341A".into(),
+            hint: "未找到 WCH 驱动下的 CH341A 设备接口。请安装 WCH CH341 驱动（CH341PAR/WDM），或改用 WinUSB/libusb 后端。".into(),
+        });
+    };
+    open_link_path(path, profile)
+}
+
+pub(super) fn open_link_by_id(id: &str, profile: &ProgrammerProfile) -> Result<WchLink> {
+    let path = id
+        .strip_prefix(DEVICE_ID_PREFIX)
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| Error::InvalidArgument(format!("无效的 WCH CH341 设备标识: {id}")))?;
+    if !is_ch341a_path(path) {
+        return Err(Error::InvalidArgument(format!(
+            "设备路径不是 CH341A 接口: {path}"
+        )));
+    }
+    open_link_path(path, profile)
 }
 
 pub(super) struct WchLink {

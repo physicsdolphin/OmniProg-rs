@@ -7,6 +7,7 @@
 //! [`omniprog_core::bus::Programmer`] instead of raw SPI/I2C transactions.
 
 use crate::ch341a::DeviceEntry;
+use crate::iap::{ensure_iap_extension, extract_iap_payload};
 use nusb::transfer::{Bulk, In, Out, TransferError};
 use nusb::{Endpoint, Interface, MaybeFuture};
 use omniprog_core::bus::{
@@ -29,6 +30,8 @@ const EP_OUT: u8 = 0x02;
 const EP_IN: u8 = 0x81;
 
 const CMD_GET_FIRMWARE: u8 = 0x10;
+/// Hardware-version string (`HardVer` factory key, NUL-terminated).
+const CMD_GET_HARDWARE: u8 = 0x11;
 const CMD_GET_SERIAL: u8 = 0x12;
 const CMD_GET_MODEL: u8 = 0x13;
 const CMD_FLOW_CONTROL: u8 = 0x20;
@@ -36,6 +39,9 @@ const CMD_DETECT_ID: u8 = 0x31;
 const CMD_ERASE_STATUS: u8 = 0x32;
 const CMD_READ: u8 = 0x34;
 const CMD_WRITE: u8 = 0x35;
+/// Explicit per-channel presence query: payload `[chipType]`, response two
+/// bytes `[CH1, CH2]` (`0x00` = present, `0xFF` = absent), or a generic ACK.
+const CMD_CHANNEL_PRESENCE: u8 = 0x38;
 const CMD_CONFIGURE: u8 = 0x39;
 const CMD_SET_SPI_SPEED: u8 = 0x3A;
 /// v14 firmware extension: payload `[0|1]` enables/disables one-step
@@ -474,6 +480,8 @@ fn validate_command_response(cmd: u8, response: &Response) -> Result<()> {
                 CMD_CONFIGURE
                     | CMD_FLOW_CONTROL
                     | CMD_DETECT_ID
+                    | CMD_GET_HARDWARE
+                    | CMD_CHANNEL_PRESENCE
                     | CMD_SET_WRITE_BOOST
                     | CMD_SET_READ_BOOST
             )
@@ -566,6 +574,16 @@ impl Xtw5ChipParams {
                 return Err(Error::Unsupported(format!(
                     "{}: XTW-5 兼容层暂不支持 SPI NAND",
                     chip.name
+                )));
+            }
+            ChipGeometry::SpiEeprom25 { .. }
+            | ChipGeometry::SpiEeprom95 { .. }
+            | ChipGeometry::DataFlash45 { .. }
+            | ChipGeometry::SwdArm { .. } => {
+                return Err(Error::Unsupported(format!(
+                    "{}: XTW-5 兼容层暂不支持 {}",
+                    chip.name,
+                    chip.family.label()
                 )));
             }
             ChipGeometry::Unsupported { reason } => {
@@ -840,6 +858,7 @@ pub fn open(index: Option<usize>) -> Result<Box<dyn Programmer>> {
     programmer.write_status_supported = firmware_supports_write_status(&firmware);
     programmer.raw_spi_supported = firmware_supports_raw_spi(&firmware);
     programmer.raw_spi_large = firmware_supports_raw_spi_large(&firmware);
+    programmer.low_spi_speed_supported = firmware_supports_low_spi_speed(&firmware);
     programmer.info.capabilities.spi = programmer.raw_spi_supported;
     if firmware.starts_with("BOOT") {
         return Err(Error::DriverUnavailable {
@@ -860,6 +879,7 @@ pub fn open(index: Option<usize>) -> Result<Box<dyn Programmer>> {
         let _ = programmer.set_read_boost_wire(false);
     }
     programmer.read_boost_active = false;
+    let hardware = programmer.query_text(CMD_GET_HARDWARE).unwrap_or_default();
     let serial = programmer.query_text(CMD_GET_SERIAL).unwrap_or_default();
     let model = programmer.query_text(CMD_GET_MODEL).unwrap_or_default();
     let mut detail = format!(
@@ -867,6 +887,9 @@ pub fn open(index: Option<usize>) -> Result<Box<dyn Programmer>> {
         programmer.info.name,
         crate::usb_stack_label()
     );
+    if !hardware.is_empty() {
+        detail.push_str(&format!(" · 硬件 {hardware}"));
+    }
     if !model.is_empty() {
         detail.push_str(&format!(" · 型号 {model}"));
     }
@@ -902,7 +925,7 @@ pub struct FirmwareFlashProgress {
     pub total: u64,
 }
 
-fn md5(data: &[u8]) -> [u8; 16] {
+pub(crate) fn md5(data: &[u8]) -> [u8; 16] {
     const S: [u32; 64] = [
         7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
         9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
@@ -971,58 +994,6 @@ fn md5(data: &[u8]) -> [u8; 16] {
     out[8..12].copy_from_slice(&c0.to_le_bytes());
     out[12..16].copy_from_slice(&d0.to_le_bytes());
     out
-}
-
-/// Extract the raw application image from an XTW-5 `.iap` container.
-///
-/// The vendor updater parses the 0x80-byte header and 32-byte directory
-/// entries, then uploads only the `iap.bin` entry (padded with 0xFF to
-/// 1024-byte blocks). The bootloader writes this stream directly to the
-/// application flash base; the container header and `ver.bin` are not
-/// uploaded.
-fn extract_iap_payload(container: &[u8]) -> Result<Vec<u8>> {
-    if container.len() < 0x80 || container[0] != 0x03 || container[1] != 0x69 {
-        return Err(Error::InvalidArgument(
-            "不是有效的 XTW-5 .iap 固件包（文件头无效）".into(),
-        ));
-    }
-    let entries = usize::from(container[6]);
-    let max_header = usize::from(container[7]) << 11;
-    for i in 0..entries {
-        let entry = 0x80 + i * 32;
-        if entry + 32 > container.len() || entry >= max_header {
-            break;
-        }
-        let name = &container[entry..entry + 16];
-        let name_len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-        if &name[..name_len] != b"iap.bin" {
-            continue;
-        }
-        let offset = (usize::from(container[entry + 26]) << 16)
-            | (usize::from(container[entry + 27]) << 8)
-            | usize::from(container[entry + 28]);
-        let len = (usize::from(container[entry + 29]) << 16)
-            | (usize::from(container[entry + 30]) << 8)
-            | usize::from(container[entry + 31]);
-        let Some(end) = offset.checked_add(len) else {
-            return Err(Error::InvalidArgument(
-                "XTW-5 .iap 包中的 iap.bin 范围溢出".into(),
-            ));
-        };
-        if len == 0 || end > container.len() {
-            return Err(Error::InvalidArgument(format!(
-                "XTW-5 .iap 包中的 iap.bin 范围越界（偏移 0x{offset:X}，长度 0x{len:X}）"
-            )));
-        }
-        let mut data = container[offset..end].to_vec();
-        while !data.len().is_multiple_of(1024) {
-            data.push(0xFF);
-        }
-        return Ok(data);
-    }
-    Err(Error::InvalidArgument(
-        "XTW-5 .iap 固件包中未找到 iap.bin 条目".into(),
-    ))
 }
 
 struct RawXtw5 {
@@ -1221,6 +1192,7 @@ pub fn flash_firmware_file(
     path: &Path,
     progress: &mut dyn FnMut(FirmwareFlashProgress),
 ) -> Result<String> {
+    ensure_iap_extension(path)?;
     let container = std::fs::read(path).map_err(|err| {
         Error::Io(std::io::Error::new(
             err.kind(),
@@ -1340,6 +1312,7 @@ pub fn flash_firmware_file(
 fn firmware_spi_read_chunk(firmware: &str) -> usize {
     if firmware.ends_with(".8K")
         || firmware.ends_with(".8N")
+        || firmware.ends_with(".8L")
         || firmware.ends_with(".8X")
         || firmware.ends_with(".8P")
         || firmware.ends_with(".8W")
@@ -1363,6 +1336,7 @@ fn firmware_spi_read_chunk(firmware: &str) -> usize {
 fn firmware_spi_write_chunk(firmware: &str) -> usize {
     if firmware.ends_with(".8K")
         || firmware.ends_with(".8N")
+        || firmware.ends_with(".8L")
         || firmware.ends_with(".8X")
         || firmware.ends_with(".8P")
         || firmware.ends_with(".8W")
@@ -1382,6 +1356,7 @@ fn firmware_spi_write_chunk(firmware: &str) -> usize {
 fn firmware_supports_write_boost(firmware: &str) -> bool {
     firmware.ends_with(".8B")
         || firmware.ends_with(".8N")
+        || firmware.ends_with(".8L")
         || firmware.ends_with(".8X")
         || firmware.ends_with(".8S")
         || firmware.ends_with(".8R")
@@ -1395,6 +1370,7 @@ fn firmware_supports_write_boost(firmware: &str) -> bool {
 fn firmware_supports_sector_erase(firmware: &str) -> bool {
     firmware.ends_with(".8S")
         || firmware.ends_with(".8N")
+        || firmware.ends_with(".8L")
         || firmware.ends_with(".8X")
         || firmware.ends_with(".8R")
         || firmware.ends_with(".8C")
@@ -1407,6 +1383,7 @@ fn firmware_supports_sector_erase(firmware: &str) -> bool {
 fn firmware_supports_read_boost(firmware: &str) -> bool {
     firmware.ends_with(".8R")
         || firmware.ends_with(".8N")
+        || firmware.ends_with(".8L")
         || firmware.ends_with(".8X")
         || firmware.ends_with(".8C")
         || firmware.ends_with(".8K")
@@ -1419,6 +1396,7 @@ fn firmware_supports_fast_verify(firmware: &str) -> bool {
     firmware.ends_with(".8C")
         || firmware.ends_with(".8K")
         || firmware.ends_with(".8N")
+        || firmware.ends_with(".8L")
         || firmware.ends_with(".8X")
         || firmware.ends_with(".8P")
 }
@@ -1428,6 +1406,7 @@ fn firmware_supports_fast_verify(firmware: &str) -> bool {
 fn firmware_supports_fast_blank_check(firmware: &str) -> bool {
     firmware.ends_with(".8K")
         || firmware.ends_with(".8N")
+        || firmware.ends_with(".8L")
         || firmware.ends_with(".8X")
         || firmware.ends_with(".8P")
 }
@@ -1435,30 +1414,84 @@ fn firmware_supports_fast_blank_check(firmware: &str) -> bool {
 /// v19 `.8P` firmware accepts an explicit channel byte in 0x3C/0x3E/0x3F and
 /// supports channel 1 (SPI2) on every command including sector erase.
 fn firmware_supports_channel_extensions(firmware: &str) -> bool {
-    firmware.ends_with(".8P") || firmware.ends_with(".8X") || firmware.ends_with(".8N")
+    firmware.ends_with(".8P")
+        || firmware.ends_with(".8X")
+        || firmware.ends_with(".8N")
+        || firmware.ends_with(".8L")
 }
 
 /// v19 `.8P` firmware generalizes 0x3F to byte/DWORD patterns and reports
 /// chip status-register faults through the operation response.
 fn firmware_supports_fast_pattern_check(firmware: &str) -> bool {
-    firmware.ends_with(".8P") || firmware.ends_with(".8X") || firmware.ends_with(".8N")
+    firmware.ends_with(".8P")
+        || firmware.ends_with(".8X")
+        || firmware.ends_with(".8N")
+        || firmware.ends_with(".8L")
 }
 
 /// v19 `.8P` firmware exposes the internal write error latch via command 0x40.
 fn firmware_supports_write_status(firmware: &str) -> bool {
-    firmware.ends_with(".8P") || firmware.ends_with(".8X") || firmware.ends_with(".8N")
+    firmware.ends_with(".8P")
+        || firmware.ends_with(".8X")
+        || firmware.ends_with(".8N")
+        || firmware.ends_with(".8L")
 }
 
 /// v20 `.8X` firmware implements custom command 0x41 for raw SPI transfers
 /// (used by SPI NOR security-register read/program/erase).
 fn firmware_supports_raw_spi(firmware: &str) -> bool {
-    firmware.ends_with(".8X") || firmware.ends_with(".8N")
+    firmware.ends_with(".8X") || firmware.ends_with(".8N") || firmware.ends_with(".8L")
 }
 
 /// v21 `.8N` firmware extends raw SPI command 0x41 with large TX/RX transfers
 /// (NAND page main+spare data) prepared through command 0x42.
 fn firmware_supports_raw_spi_large(firmware: &str) -> bool {
-    firmware.ends_with(".8N")
+    firmware.ends_with(".8N") || firmware.ends_with(".8L")
+}
+
+/// Firmware whose 0x3A handler really takes speed codes 6 and 7 (562.5 kHz
+/// and 281.25 kHz). Stock `XTW5F-1.1.3.R0` and custom `.8B`..`.8N` images
+/// range-check the code to 1..=5 (dispatcher `0x0800BC26`: `cmp r5,#6`
+/// rejects the store and the prescaler update) and the SPI1/SPI2 prescaler
+/// switches have no case for 6/7, so the device only echoes the unchanged
+/// code. The v22 `.8L` image widens the range check to 1..=7, maps SPI1
+/// `BR=code` (6 -> /128 = 562.5 kHz, 7 -> /256 = 281.25 kHz) and SPI2
+/// `BR=code-1` (6 -> /64 = 562.5 kHz, 7 -> /128 = 281.25 kHz on APB1) and
+/// lifts the init/reconfigure clamps so codes 6/7 persist. Add the marker of
+/// any further qualifying build to `LOW_SPEED_MARKERS`.
+fn firmware_supports_low_spi_speed(firmware: &str) -> bool {
+    const LOW_SPEED_MARKERS: [&str; 1] = ["8L"];
+    firmware
+        .rsplit('.')
+        .next()
+        .is_some_and(|marker| LOW_SPEED_MARKERS.contains(&marker))
+}
+
+/// XTW-5 clock steps offered on a programmer whose firmware does (`true`)
+/// or does not (`false`) take 0x3A codes 6/7. The supported steps are always
+/// a prefix of [`SpiSpeed::ALL`], so a step keeps its `SpiSpeed::ALL` index
+/// whether or not the low pair is offered.
+fn spi_speed_steps_for(low_speed_supported: bool) -> &'static [SpiSpeed] {
+    if low_speed_supported {
+        &SpiSpeed::ALL
+    } else {
+        &SpiSpeed::ALL[..SpiSpeed::XTW5_UNIVERSAL_STEPS]
+    }
+}
+
+/// 0x3A code to send for `speed`, or an error when the firmware would drop
+/// it: rejecting here keeps a firmware that ignores the code from being
+/// mistaken for one that applied it (and gives a clearer message than the
+/// echo mismatch).
+fn spi_speed_code_for(speed: SpiSpeed, low_speed_supported: bool) -> Result<u8> {
+    if !spi_speed_steps_for(low_speed_supported).contains(&speed) {
+        return Err(Error::Unsupported(format!(
+            "当前 XTW-5 固件不接受 {}（0x3A 速率码 {}）：原厂及 .8B~.8N 固件仅支持 1..5，562.5/281.25 kHz 需要 .8L 扩展固件",
+            speed.label(),
+            speed.code()
+        )));
+    }
+    Ok(speed.code())
 }
 
 /// Decode a raw 36 MHz boosted read chunk that has the deterministic one-bit
@@ -1514,6 +1547,8 @@ struct Xtw5Programmer {
     write_status_supported: bool,
     raw_spi_supported: bool,
     raw_spi_large: bool,
+    /// Connected firmware takes 0x3A speed codes 6/7 (562.5/281.25 kHz).
+    low_spi_speed_supported: bool,
     spi_channel_setting: SpiChannelSetting,
     spi_channel: Option<u8>,
     available_channels: Vec<u8>,
@@ -1557,6 +1592,7 @@ impl Xtw5Programmer {
             write_status_supported: false,
             raw_spi_supported: false,
             raw_spi_large: false,
+            low_spi_speed_supported: false,
             spi_channel_setting: SpiChannelSetting::Auto,
             spi_channel: None,
             available_channels: Vec::new(),
@@ -1630,6 +1666,40 @@ impl Xtw5Programmer {
             SpiChannelSetting::Fixed(channel) => channel,
             SpiChannelSetting::Auto => self.spi_channel.unwrap_or(0),
         }
+    }
+
+    fn query_channel_presence(
+        &mut self,
+        chip: Option<&ChipSpec>,
+    ) -> Result<Option<SpiChannelState>> {
+        let chip_type = match chip.map(|chip| &chip.geometry) {
+            Some(ChipGeometry::I2cEeprom { .. }) => 2,
+            Some(ChipGeometry::SpiEeprom25 { .. }) => 3,
+            Some(ChipGeometry::SpiEeprom95 { .. }) => 6,
+            _ => 1,
+        };
+        let response = self.command(CMD_CHANNEL_PRESENCE, &[chip_type])?;
+        if response.kind == 0 && response.payload.is_empty() {
+            return Ok(None);
+        }
+        if response.payload.len() != 2 {
+            return Err(Error::Protocol(format!(
+                "XTW-5 channel presence query returned {} payload bytes, expected 2",
+                response.payload.len()
+            )));
+        }
+        let flags = [response.payload[0] == 0x00, response.payload[1] == 0x00];
+        let mut available = Vec::new();
+        if flags[0] {
+            available.push(0);
+        }
+        if flags[1] {
+            available.push(1);
+        }
+        let previous = self.spi_channel;
+        self.spi_channel = resolve_active_channel(self.spi_channel_setting, previous, &available);
+        self.available_channels = available;
+        Ok(Some(self.spi_channel_state_inner()))
     }
 
     fn ensure_channel(&mut self) -> Result<u8> {
@@ -2028,7 +2098,7 @@ impl Xtw5Programmer {
         let mut state = 0xFFFF_FFFFu32;
         progress(Progress::new(Phase::Verifying, 0, total));
         while done < total {
-            cancel.check()?;
+            cancel.checkpoint()?;
             let chunk = (total - done).min(FAST_INTERNAL_HOST_CHUNK);
             let chunk_len = u32::try_from(chunk)
                 .map_err(|_| Error::InvalidArgument("XTW-5 fast verify chunk overflows".into()))?;
@@ -2102,7 +2172,7 @@ impl Xtw5Programmer {
         let mut done = 0u64;
         progress(Progress::new(Phase::BlankChecking, 0, total));
         while done < total {
-            cancel.check()?;
+            cancel.checkpoint()?;
             let chunk = (total - done).min(FAST_INTERNAL_HOST_CHUNK);
             let chunk_len = u32::try_from(chunk)
                 .map_err(|_| Error::InvalidArgument("XTW-5 blank check chunk overflows".into()))?;
@@ -2192,7 +2262,7 @@ impl Xtw5Programmer {
         let mut done = 0u64;
         progress(Progress::new(Phase::BlankChecking, 0, total));
         while done < total {
-            cancel.check()?;
+            cancel.checkpoint()?;
             let chunk = (total - done).min(FAST_INTERNAL_HOST_CHUNK);
             let chunk_len = u32::try_from(chunk).map_err(|_| {
                 Error::InvalidArgument("XTW-5 pattern check chunk overflows".into())
@@ -2267,7 +2337,7 @@ impl Xtw5Programmer {
             (chip.size_bytes / SPI_TRAINING_BLOCK_LEN).clamp(1, SPI_TRAINING_SCAN_BLOCKS);
         let mut found: Option<(u64, Vec<u8>)> = None;
         for block in 0..max_blocks {
-            cancel.check()?;
+            cancel.checkpoint()?;
             let offset = block * SPI_TRAINING_BLOCK_LEN;
             let range = ByteRange::new(offset, SPI_TRAINING_BLOCK_LEN);
             let data = self.read_range_raw(chip, range, cancel, &mut |_| {})?;
@@ -2300,14 +2370,14 @@ impl Xtw5Programmer {
         let mut best_speed = SpiSpeed::Mhz1_125;
         let mut attempts = Vec::new();
         for speed in SPI_TRAINING_CANDIDATES {
-            cancel.check()?;
+            cancel.checkpoint()?;
             let mut matched_reads = 0u32;
             let mut failure: Option<String> = None;
             if let Err(err) = self.set_spi_speed(speed) {
                 failure = Some(format!("切换速率失败: {err}"));
             } else {
                 for read_index in 0..SPI_TRAINING_REPEATS {
-                    cancel.check()?;
+                    cancel.checkpoint()?;
                     match self.read_range_raw(chip, reference_range, cancel, &mut |_| {}) {
                         Ok(data) if data == reference => matched_reads += 1,
                         Ok(_) => {
@@ -2370,7 +2440,7 @@ impl Xtw5Programmer {
                         .into(),
                 );
             } else {
-                cancel.check()?;
+                cancel.checkpoint()?;
                 let mut matched_reads = 0u32;
                 let mut failure: Option<String> = None;
                 if let Err(err) = self.set_read_boost_wire(true) {
@@ -2378,7 +2448,7 @@ impl Xtw5Programmer {
                 } else {
                     let raw_range = ByteRange::new(reference_offset, SPI_TRAINING_BLOCK_LEN + 1);
                     for read_index in 0..SPI_TRAINING_REPEATS {
-                        cancel.check()?;
+                        cancel.checkpoint()?;
                         match self.read_range_raw(chip, raw_range, cancel, &mut |_| {}) {
                             Ok(raw) if raw.len() > SPI_TRAINING_BLOCK_LEN as usize => {
                                 let take = SPI_TRAINING_BLOCK_LEN as usize;
@@ -2604,7 +2674,7 @@ impl Xtw5Programmer {
             let mut done = 0u64;
             progress(Progress::new(Phase::Erasing, 0, total));
             for (addr, len) in plan {
-                cancel.check()?;
+                cancel.checkpoint()?;
                 self.erase_sector_unit(addr, len)?;
                 done += len;
                 progress(Progress::new(Phase::Erasing, done, total));
@@ -2680,6 +2750,14 @@ impl Xtw5Programmer {
                 "{}: XTW-5 兼容层暂不支持 SPI NAND",
                 chip.name
             ))),
+            ChipGeometry::SpiEeprom25 { .. }
+            | ChipGeometry::SpiEeprom95 { .. }
+            | ChipGeometry::DataFlash45 { .. }
+            | ChipGeometry::SwdArm { .. } => Err(Error::Unsupported(format!(
+                "{}: XTW-5 兼容层暂不支持 {}",
+                chip.name,
+                chip.family.label()
+            ))),
             ChipGeometry::Unsupported { reason } => Err(Error::Unsupported(reason.clone())),
         }
     }
@@ -2695,6 +2773,14 @@ impl Xtw5Programmer {
             ChipGeometry::SpiNand { .. } => Err(Error::Unsupported(format!(
                 "{}: XTW-5 兼容层暂不支持 SPI NAND",
                 chip.name
+            ))),
+            ChipGeometry::SpiEeprom25 { .. }
+            | ChipGeometry::SpiEeprom95 { .. }
+            | ChipGeometry::DataFlash45 { .. }
+            | ChipGeometry::SwdArm { .. } => Err(Error::Unsupported(format!(
+                "{}: XTW-5 兼容层暂不支持 {}",
+                chip.name,
+                chip.family.label()
             ))),
             ChipGeometry::Unsupported { reason } => Err(Error::Unsupported(reason.clone())),
         }
@@ -2840,7 +2926,7 @@ impl Xtw5Programmer {
             let mut out = Vec::with_capacity(len as usize);
             let mut done = 0u64;
             while done < len {
-                cancel.check()?;
+                cancel.checkpoint()?;
                 let chunk = (len - done).min(chunk_max as u64) as u16;
                 let addr = start
                     .checked_add(done as u32)
@@ -3024,7 +3110,7 @@ impl Xtw5Programmer {
                 self.control(1)?;
                 let result = (|| -> Result<()> {
                     while addr < boosted_end {
-                        cancel.check()?;
+                        cancel.checkpoint()?;
                         let remaining = boosted_end - addr;
                         let take = remaining.min(step as u64) as usize;
                         let raw_len = take + 1;
@@ -3201,7 +3287,7 @@ impl Xtw5Programmer {
         } else if aligned_range == range {
             data.to_vec()
         } else {
-            cancel.check()?;
+            cancel.checkpoint()?;
             let mut existing = self.read_range(chip, aligned_range, cancel, &mut |_progress| {})?;
             let dst = (range.offset - aligned_start) as usize;
             existing[dst..dst + data.len()].copy_from_slice(data);
@@ -3215,7 +3301,7 @@ impl Xtw5Programmer {
         let result = (|| -> Result<()> {
             let mut done = 0u64;
             while done < aligned_len {
-                cancel.check()?;
+                cancel.checkpoint()?;
                 let chunk_len = (aligned_len - done).min(chunk_max) as u16;
                 let addr = start.checked_add(done as u32).ok_or_else(|| {
                     Error::InvalidArgument("XTW-5 write address overflows".into())
@@ -3389,7 +3475,7 @@ impl Programmer for Xtw5Programmer {
     fn spi_transfer(&mut self, write: &[u8], read_len: usize) -> Result<Vec<u8>> {
         if !self.raw_spi_supported {
             return Err(Error::Unsupported(
-                "当前 XTW-5 固件不支持原始 SPI 操作（读取/写入安全寄存器需要带 .8X/.8N 标记的 v20+ 固件，SPI NAND 需要 .8N 固件）"
+                "当前 XTW-5 固件不支持原始 SPI 操作（读取/写入安全寄存器需要带 .8X/.8N/.8L 标记的 v20+ 固件，SPI NAND 需要 .8N/.8L 固件）"
                     .into(),
             ));
         }
@@ -3419,7 +3505,12 @@ impl Programmer for Xtw5Programmer {
         true
     }
 
+    fn spi_speed_steps(&self) -> &'static [SpiSpeed] {
+        spi_speed_steps_for(self.low_spi_speed_supported)
+    }
+
     fn set_spi_speed(&mut self, speed: SpiSpeed) -> Result<()> {
+        spi_speed_code_for(speed, self.low_spi_speed_supported)?;
         Xtw5Programmer::set_spi_speed(self, speed)
     }
 
@@ -3433,6 +3524,13 @@ impl Programmer for Xtw5Programmer {
 
     fn set_spi_channel(&mut self, setting: SpiChannelSetting) -> Result<()> {
         self.set_spi_channel_impl(setting)
+    }
+
+    fn refresh_spi_channel_presence(
+        &mut self,
+        chip: Option<&ChipSpec>,
+    ) -> Result<Option<SpiChannelState>> {
+        self.query_channel_presence(chip)
     }
 
     fn supports_vcc_override(&self) -> bool {
@@ -3784,11 +3882,76 @@ mod tests {
     }
 
     #[test]
+    fn low_speed_steps_need_a_firmware_that_takes_codes_6_and_7() {
+        // No known marker qualifies, including the newest custom build.
+        for firmware in [
+            "XTW5F-1.1.3.R0",
+            "XTW5F-1.1.3.8B",
+            "XTW5F-1.1.3.8S",
+            "XTW5F-1.1.3.8R",
+            "XTW5F-1.1.3.8C",
+            "XTW5F-1.1.3.8K",
+            "XTW5F-1.1.3.8P",
+            "XTW5F-1.1.3.8X",
+            "XTW5F-1.1.3.8N",
+            "BOOT-1.0",
+        ] {
+            assert!(!firmware_supports_low_spi_speed(firmware), "{firmware}");
+        }
+        assert!(firmware_supports_low_spi_speed("XTW5F-1.1.3.8L"));
+
+        let steps = spi_speed_steps_for(false);
+        assert_eq!(steps.len(), SpiSpeed::XTW5_UNIVERSAL_STEPS);
+        assert_eq!(steps, &SpiSpeed::ALL[..5]);
+        assert_eq!(spi_speed_steps_for(true), &SpiSpeed::ALL[..]);
+
+        // Codes 1..=5 always go out; 6/7 are refused before touching the bus.
+        assert_eq!(spi_speed_code_for(SpiSpeed::Mhz18, false).unwrap(), 1);
+        assert_eq!(spi_speed_code_for(SpiSpeed::Mhz1_125, false).unwrap(), 5);
+        assert!(matches!(
+            spi_speed_code_for(SpiSpeed::Khz562_5, false),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(spi_speed_code_for(SpiSpeed::Khz281_25, false).is_err());
+        assert_eq!(spi_speed_code_for(SpiSpeed::Khz562_5, true).unwrap(), 6);
+        assert_eq!(spi_speed_code_for(SpiSpeed::Khz281_25, true).unwrap(), 7);
+
+        // The frame for the low steps carries the new codes.
+        let frame = encode_frame(CMD_SET_SPI_SPEED, &[SpiSpeed::Khz562_5.code()]).unwrap();
+        assert_eq!(&frame[..7], &[0x02, 0x3A, 0x00, 0x01, 0x00, 0x01, 0x06]);
+        let frame = encode_frame(CMD_SET_SPI_SPEED, &[SpiSpeed::Khz281_25.code()]).unwrap();
+        assert_eq!(&frame[..7], &[0x02, 0x3A, 0x00, 0x01, 0x00, 0x01, 0x07]);
+
+        // Even on a qualifying firmware the echo check still rejects a device
+        // that keeps the previous code instead of silently using the wrong clock.
+        let stale = Response {
+            kind: CMD_SET_SPI_SPEED,
+            payload: vec![5],
+        };
+        assert!(validate_spi_speed_response(SpiSpeed::Khz562_5, &stale).is_err());
+        let echoed = Response {
+            kind: CMD_SET_SPI_SPEED,
+            payload: vec![6],
+        };
+        assert!(validate_spi_speed_response(SpiSpeed::Khz562_5, &echoed).is_ok());
+        assert!(validate_spi_speed_response(SpiSpeed::Khz281_25, &echoed).is_err());
+    }
+
+    #[test]
     fn raw_spi_payload_and_response_validation() {
         assert!(firmware_supports_raw_spi("XTW5F-1.1.3.8X"));
         assert!(firmware_supports_raw_spi("XTW5F-1.1.3.8N"));
+        assert!(firmware_supports_raw_spi("XTW5F-1.1.3.8L"));
         assert!(!firmware_supports_raw_spi("XTW5F-1.1.3.8P"));
         assert!(firmware_supports_raw_spi_large("XTW5F-1.1.3.8N"));
+        assert!(firmware_supports_raw_spi_large("XTW5F-1.1.3.8L"));
+        assert_eq!(firmware_spi_read_chunk("XTW5F-1.1.3.8L"), 8192);
+        assert_eq!(firmware_spi_write_chunk("XTW5F-1.1.3.8L"), 7936);
+        assert!(firmware_supports_write_boost("XTW5F-1.1.3.8L"));
+        assert!(firmware_supports_sector_erase("XTW5F-1.1.3.8L"));
+        assert!(firmware_supports_read_boost("XTW5F-1.1.3.8L"));
+        assert!(firmware_supports_fast_blank_check("XTW5F-1.1.3.8L"));
+        assert!(firmware_supports_fast_pattern_check("XTW5F-1.1.3.8L"));
         assert!(!firmware_supports_raw_spi_large("XTW5F-1.1.3.8X"));
         assert!(firmware_supports_channel_extensions("XTW5F-1.1.3.8X"));
         assert!(firmware_supports_channel_extensions("XTW5F-1.1.3.8N"));
@@ -4105,6 +4268,8 @@ mod tests {
         assert!(validate_command_response(CMD_FLOW_CONTROL, &ack).is_ok());
         assert!(validate_command_response(CMD_ERASE_STATUS, &ack).is_err());
         assert!(validate_command_response(CMD_DETECT_ID, &ack).is_ok());
+        assert!(validate_command_response(CMD_GET_HARDWARE, &ack).is_ok());
+        assert!(validate_command_response(CMD_CHANNEL_PRESENCE, &ack).is_ok());
 
         let wrong = Response {
             kind: 0x32,
@@ -4310,7 +4475,7 @@ mod tests {
 
     #[test]
     fn extracts_iap_bin_from_container_and_pads_blocks() {
-        let data_offset = 0x400usize;
+        let data_offset = 0x800usize;
         let data_len = 0x401usize;
         let mut container = vec![0u8; data_offset + data_len];
         container[0] = 0x03;
@@ -4318,7 +4483,7 @@ mod tests {
         container[6] = 2;
         container[7] = 1;
         container[0x80..0x87].copy_from_slice(b"iap.bin");
-        container[0x80 + 26..0x80 + 29].copy_from_slice(&[0x00, 0x04, 0x00]);
+        container[0x80 + 26..0x80 + 29].copy_from_slice(&[0x00, 0x08, 0x00]);
         container[0x80 + 29..0x80 + 32].copy_from_slice(&[0x00, 0x04, 0x01]);
         for (i, byte) in container[data_offset..].iter_mut().enumerate() {
             *byte = (i & 0xff) as u8;

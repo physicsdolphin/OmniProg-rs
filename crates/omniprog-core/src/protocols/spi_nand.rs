@@ -172,7 +172,7 @@ impl<'a> SpiNand<'a> {
     fn load_page(&mut self, page: u64, cancel: &CancelToken) -> Result<u8> {
         let row = self.page_row(page)?;
         let rb = Self::row_bytes(row);
-        cancel.check()?;
+        cancel.checkpoint()?;
         self.prog
             .spi_transfer(&[CMD_PAGE_READ, rb[0], rb[1], rb[2]], 0)?;
         self.wait_ready_status(Phase::Reading, PAGE_TIMEOUT, cancel)
@@ -231,7 +231,7 @@ impl<'a> SpiNand<'a> {
         }
         let row = self.page_row(page)?;
         let rb = Self::row_bytes(row);
-        cancel.check()?;
+        cancel.checkpoint()?;
         self.write_enable()?;
         let mut cmd = Vec::with_capacity(4 + main.len() + spare.len());
         cmd.extend_from_slice(&[CMD_PROGRAM_LOAD, 0x00, 0x00, 0x00]);
@@ -278,7 +278,7 @@ impl<'a> SpiNand<'a> {
     pub fn erase_block(&mut self, block: u64, cancel: &CancelToken) -> Result<()> {
         let row = self.block_row(block)?;
         let rb = Self::row_bytes(row);
-        cancel.check()?;
+        cancel.checkpoint()?;
         self.write_enable()?;
         self.prog
             .spi_transfer(&[CMD_BLOCK_ERASE, rb[0], rb[1], rb[2]], 0)?;
@@ -296,7 +296,7 @@ impl<'a> SpiNand<'a> {
     pub fn scan_bad_blocks(&mut self, cancel: &CancelToken) -> Result<Vec<u64>> {
         let mut bad = Vec::new();
         for block in 0..self.geom.block_count {
-            cancel.check()?;
+            cancel.checkpoint()?;
             if self.is_bad_block(block, cancel)? {
                 bad.push(block);
             }

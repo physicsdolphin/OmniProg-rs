@@ -55,7 +55,9 @@ def license_from_file(package: dict) -> str | None:
 
 def main() -> int:
     raw = subprocess.check_output(
-        ["cargo", "metadata", "--format-version", "1", "--locked"], text=True
+        ["cargo", "metadata", "--format-version", "1", "--locked"],
+        text=True,
+        encoding="utf-8",
     )
     packages = json.loads(raw)["packages"]
     failures = []

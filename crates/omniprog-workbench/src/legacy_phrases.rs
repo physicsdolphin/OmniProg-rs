@@ -368,7 +368,20 @@ const ENTRIES: &[(&str, &str)] = &[
     (" · 安全寄存器 {}", " · Security Register {}"),
     (" · 已修改（未写入）", " · Modified (not written)"),
     (" · 序列号 {serial}", " · Serial {serial}"),
+    (" · 硬件 {hardware}", " · Hardware {hardware}"),
     (" · 高半字节 {high:X}_", " · high nibble {high:X}_"),
+    (
+        ".iap 包中的 iap.bin 范围溢出",
+        "iap.bin range overflow in .iap package",
+    ),
+    (
+        ".iap 包中的 iap.bin 范围越界（偏移 0x{offset:X}，长度 0x{len:X}）",
+        "iap.bin range out of bounds in .iap package (offset 0x{offset:X}, length 0x{len:X})",
+    ),
+    (
+        ".iap 固件包中未找到 iap.bin 条目",
+        "iap.bin entry not found in .iap package",
+    ),
     ("1 条", "1 entry"),
     (
         "1-2 位十六进制，例如 FF / AA",
@@ -378,6 +391,15 @@ const ENTRIES: &[(&str, &str)] = &[
         "1-8 位十六进制，例如 12345678（内存字节 78 56 34 12）",
         "1-8 hex digits, e.g. 12345678 (bytes 78 56 34 12)",
     ),
+    ("1.8V 适配器警告", "1.8 V adapter warning"),
+    (
+        "10 秒内未能安全暂停，已自动继续执行任务",
+        "Could not pause safely within 10 seconds; the operation continued",
+    ),
+    (
+        "16 位字按小端写入（如 1234 写入 34 12）；长度向下取偶数",
+        "16-bit words are written little-endian (e.g. 1234 writes 34 12); length is rounded down to whole words",
+    ),
     ("3 字节", "3 bytes"),
     ("36 MHz（{} + 读取翻倍）", "36 MHz ({} + Read Boost)"),
     ("4 字节 ({:?})", "4 bytes ({:?})"),
@@ -385,6 +407,7 @@ const ENTRIES: &[(&str, &str)] = &[
     ("CH341A 1.8V 适配器", "CH341A 1.8V Adapter"),
     ("CH341A 3.3V 配置", "CH341A 3.3V Profile"),
     ("CH341A 5V 配置", "CH341A 5V Profile"),
+    ("CH347 (WCH 驱动)", "CH347 (WCH driver)"),
     (
         "DWORD 图案值不能超过 8 位十六进制",
         "DWORD pattern must be at most 8 hex digits",
@@ -394,7 +417,27 @@ const ENTRIES: &[(&str, &str)] = &[
         "DWORD 检查要求范围长度为 4 的倍数。",
         "DWORD check requires a length divisible by 4.",
     ),
+    ("DataFlash 45xx", "DataFlash 45xx"),
     ("ECC 已纠正页数: {}", "ECC corrected pages: {}"),
+    ("EZP2025 1.8V 适配器", "EZP2025 1.8V Adapter"),
+    ("EZP2025 3.3V 配置", "EZP2025 3.3V Profile"),
+    ("EZP2025 参数", "EZP2025 Parameters"),
+    (
+        "EZP2025 扩展功能：序列号写入/自动递增、按地址加载文件、熔丝与加密位读写",
+        "EZP2025 extensions: serial number write/auto increment, load file at address, fuse and lock byte read/write",
+    ),
+    (
+        "EZP2025 扩展功能：序列号写入、按地址加载文件、熔丝与加密位原始字节读写。",
+        "EZP2025 extensions: serial number write, load file at address, raw fuse and lock byte read/write.",
+    ),
+    ("EZP2025 扩展设置", "EZP2025 Extensions"),
+    (
+        "EZP2025 编程速度（厂商 0x09 配置包速率档位，最高 12MHz，最低 95KHz；Auto train 为主机侧实测最高稳定档位）",
+        "EZP2025 programming speed (vendor 0x09 configure speed index: 12MHz down to 95KHz; Auto train measures the highest stable index host-side)",
+    ),
+    ("EZP2025扩展设置", "EZP2025 Extensions"),
+    ("EZP2025速率", "EZP2025 Speed"),
+    ("EZP批量自动烧录", "EZP Batch Auto Burn"),
     ("I2C 探测", "I2C Probe"),
     ("I2C 探测失败", "I2C probe failed"),
     ("ID 校验", "ID Check"),
@@ -440,6 +483,8 @@ const ENTRIES: &[(&str, &str)] = &[
     ("SFDP 版本", "SFDP version"),
     ("SFDP 版本: {}.{}", "SFDP version: {}.{}"),
     ("SFDP 读取失败", "SFDP read failed"),
+    ("SPI EEPROM 25xx", "SPI EEPROM 25xx"),
+    ("SPI EEPROM 95xx", "SPI EEPROM 95xx"),
     (
         "SPI NAND ID 不在数据库中；NAND 还需要明确的几何参数，不能自动写入",
         "SPI NAND ID is not in the database; NAND also requires explicit geometry and cannot be written automatically",
@@ -533,10 +578,12 @@ const ENTRIES: &[(&str, &str)] = &[
     ("SPI自动训练", "SPI Auto Train"),
     ("SPI训练失败", "SPI training failed"),
     ("SPI训练完成", "SPI training complete"),
+    ("SWD ARM", "SWD ARM"),
     (
         "USB 传输: {} 次   OUT {} B   IN {} B   延时 {} ms",
         "USB transfers: {}   OUT {} B   IN {} B   delay {} ms",
     ),
+    ("USB 大容量存储", "USB mass storage"),
     ("USB 访问受阻", "USB access blocked"),
     (
         "WCH CH341 驱动 IOCTL 0x{WCH_IOCTL:08X} 失败（Win32 错误 {err}）",
@@ -552,18 +599,76 @@ const ENTRIES: &[(&str, &str)] = &[
         "WinUSB 打开失败：{e}。请确认 XTW-5 接口 0 已由 WinUSB 驱动接管，且未被其他程序占用。",
         "WinUSB open failed: {e}. Confirm XTW-5 interface 0 is bound to WinUSB and not in use by another program.",
     ),
+    ("XTW-3 (USB 大容量存储)", "XTW-3 (USB mass storage)"),
+    ("XTW-3 (U盘模式)", "XTW-3 (USB Drive)"),
+    ("XTW-3 U盘", "XTW-3 USB"),
     (
-        "XTW-5 .iap 包中的 iap.bin 范围溢出",
-        "Range overflow for iap.bin in XTW-5 .iap package",
+        "XTW-3 写入地址超出 32 位",
+        "XTW-3 write address exceeds 32-bit range",
+    ),
+    ("XTW-3 写入范围溢出", "XTW-3 write range overflow"),
+    (
+        "XTW-3 写入长度超出 32 位",
+        "XTW-3 write length exceeds 32-bit range",
+    ),
+    ("XTW-3 参数", "XTW-3 Params"),
+    ("XTW-3 固件包", "XTW-3 Firmware"),
+    ("XTW-3 固件更新", "XTW-3 Firmware Update"),
+    ("XTW-3 固件更新: {}", "XTW-3 firmware update: {}"),
+    (
+        "XTW-3 固件更新后已重新连接",
+        "XTW-3 reconnected after firmware update",
+    ),
+    ("XTW-3 固件更新失败", "XTW-3 firmware update failed"),
+    (
+        "XTW-3 固件更新失败: {message}",
+        "XTW-3 firmware update failed: {message}",
+    ),
+    ("XTW-3 固件更新成功", "XTW-3 firmware update succeeded"),
+    (
+        "XTW-3 固件更新成功，设备已重启：{}",
+        "XTW-3 firmware update succeeded; device rebooted: {}",
     ),
     (
-        "XTW-5 .iap 包中的 iap.bin 范围越界（偏移 0x{offset:X}，长度 0x{len:X}）",
-        "Range out of bounds for iap.bin in XTW-5 .iap package (offset 0x{offset:X}, length 0x{len:X})",
+        "XTW-3 固件更新进行中，不能取消；请等待完成",
+        "XTW-3 firmware update in progress; cannot cancel, please wait",
     ),
     (
-        "XTW-5 .iap 固件包中未找到 iap.bin 条目",
-        "iap.bin entry not found in XTW-5 .iap package",
+        "XTW-3 固件更新：选择 .iap 固件包，确认后进入 BOOT 模式刷写（仅 XTW-3 可用）",
+        "XTW-3 firmware update: select an .iap package and flash via BOOT after confirmation (XTW-3 only)",
     ),
+    ("XTW-3 已断开连接", "XTW-3 disconnected"),
+    ("XTW-3 擦除范围溢出", "XTW-3 erase range overflow"),
+    (
+        "XTW-3 烧录模式已切换为 {}（一拖二模式对 CH1/CH2 发送同一通道广播，普通模式使用 CH1）",
+        "XTW-3 socket mode switched to {} (Dual broadcasts the same channel to CH1/CH2; Normal uses CH1)",
+    ),
+    (
+        "XTW-3 烧录模式：普通模式（CH1）/ 一拖二模式（CH1 与 CH2 同步写入/擦除）",
+        "XTW-3 socket mode: Normal (CH1) / Dual (CH1 and CH2 programmed and erased together)",
+    ),
+    (
+        "XTW-3 读取结束地址超出 32 位",
+        "XTW-3 read end address exceeds 32-bit range",
+    ),
+    ("XTW-3 读取范围溢出", "XTW-3 read range overflow"),
+    (
+        "XTW-3 读取起始地址超出 32 位",
+        "XTW-3 read start address exceeds 32-bit range",
+    ),
+    (
+        "XTW-3 通道检测: 设备未返回 0x38 双通道状态（可能未放入芯片或固件不返回该查询）；当前模式 {}",
+        "XTW-3 channel check: device did not return a 0x38 dual-channel status (no chip or firmware does not implement it); current mode {}",
+    ),
+    (
+        "XTW-3 通道检测（{}，芯片类型按所选型号或默认 25 FLASH）: CH1 {}，CH2 {}",
+        "XTW-3 channel check ({}; chip type from selection or default 25 FLASH): CH1 {}, CH2 {}",
+    ),
+    (
+        "XTW-3 邮箱文件已打开，但设备未响应信息查询命令（0x13/0x10）。请关闭占用该盘符的官方上位机并重新插拔设备后重试。",
+        "XTW-3 mailbox files are open, but the device did not answer the info queries (0x13/0x10). Close the vendor app using the drive and replug the device before retrying.",
+    ),
+    ("XTW-3烧录模式", "XTW-3 Socket Mode"),
     (
         "XTW-5 Auto train 仅支持 SPI NOR 芯片",
         "XTW-5 Auto Train supports SPI NOR chips only",
@@ -637,6 +742,7 @@ const ENTRIES: &[(&str, &str)] = &[
         "XTW-5 准备原始 SPI 命令缓冲区失败（响应类型 0x{:02X}，{} 字节）",
         "XTW-5 failed to prepare raw SPI command buffer (response type 0x{:02X}, {} bytes)",
     ),
+    ("XTW-5 参数", "XTW-5 Settings"),
     (
         "XTW-5 双 SPI 通道：自动按 0x31 检测标志选择；通道 0 (SPI1) 最高 36 MHz 并支持读写翻倍；通道 1 (SPI2) 固定最高 18 MHz，不支持翻倍",
         "XTW-5 dual SPI channels: selected from 0x31 flags; channel 0 (SPI1) supports up to 36 MHz with boost, channel 1 (SPI2) is limited to 18 MHz",
@@ -884,6 +990,7 @@ const ENTRIES: &[(&str, &str)] = &[
         "。请确认 CH341A 已绑定 libusb-win32 驱动（libusb0.sys），且未被其他程序占用。",
         ". Confirm CH341A is bound to the libusb-win32 driver (libusb0.sys) and not in use by another program.",
     ),
+    ("一拖二模式", "Dual"),
     (
         "一致（比较 {checked_bytes} B）",
         "Match (checked {checked_bytes} B)",
@@ -902,8 +1009,12 @@ const ENTRIES: &[(&str, &str)] = &[
     ("不支持", "Unsupported"),
     ("不支持的几何: {reason}", "Unsupported geometry: {reason}"),
     (
-        "不是有效的 XTW-5 .iap 固件包（文件头无效）",
-        "Not a valid XTW-5 .iap firmware package (invalid header)",
+        "不是有效的 .iap 固件包（头部长度无效）",
+        "Not a valid .iap firmware package (invalid header length)",
+    ),
+    (
+        "不是有效的 .iap 固件包（文件头无效）",
+        "Not a valid .iap firmware package (invalid header)",
     ),
     ("中止", "aborted"),
     ("主存储区", "Main"),
@@ -915,11 +1026,14 @@ const ENTRIES: &[(&str, &str)] = &[
     ),
     ("保存", "Save"),
     ("保存备份失败", "Backup save failed"),
+    ("保存指定offset段", "Save at Offset Range"),
     ("保存文件失败", "Save file failed"),
     ("保存选区", "Save"),
     ("保存选区到文件", "Save range to file"),
+    ("保留前半部分", "Keep First Part"),
     ("修改SPI速率失败", "Failed to change SPI speed"),
     ("偏移", "Offset"),
+    ("偏移 + 文件长度溢出", "Offset + file length overflow"),
     ("偏移 + 长度溢出", "Offset + length overflow"),
     ("偏移 / 长度 ⇄", "Offset / Length ⇄"),
     (
@@ -933,6 +1047,7 @@ const ENTRIES: &[(&str, &str)] = &[
     ("偏移格式无效", "Invalid offset format"),
     ("偏移超出缓冲区范围", "Offset out of buffer range"),
     ("停止", "Stop"),
+    ("停止烧录", "Stop Burn"),
     ("全选", "Select All"),
     ("全部类型", "All Types"),
     (
@@ -961,10 +1076,14 @@ const ENTRIES: &[(&str, &str)] = &[
     ),
     ("公开芯片资料", "public chip data"),
     ("关闭", "Off"),
+    ("关闭窗口", "Close"),
     ("写入", "Write"),
     ("写入中", "Writing"),
     ("写入前芯片仍处于忙状态", "Chip is still busy before write"),
     ("写入剪贴板失败", "Failed to write clipboard"),
+    ("写入加密位", "Write Lock"),
+    ("写入加密位失败", "Write lock failed"),
+    ("写入加密位完成", "Write lock complete"),
     ("写入后校验", "Post-write verify"),
     (
         "写入后校验{status}: 读回范围 0x{:X} - 0x{:X}, 读回长度 0x{:X}, CRC32=0x{crc:08X}",
@@ -986,6 +1105,10 @@ const ENTRIES: &[(&str, &str)] = &[
     ("写入安全寄存器 {}", "Write Security Register {}"),
     ("写入安全寄存器失败", "Write security register failed"),
     ("写入完成", "Write complete"),
+    ("写入序列号", "Write Serial"),
+    ("写入序列号到缓冲", "Write Serial to Buffer"),
+    ("写入序列号失败", "Write serial failed"),
+    ("写入序列号完成", "Write serial complete"),
     (
         "写入模式: 全量差分写入（复用完整读出基线，整段比较后仅修改差异单元）",
         "Write mode: full-range differential (reuse the complete read baseline, compare once, modify only differing units)",
@@ -1002,6 +1125,11 @@ const ENTRIES: &[(&str, &str)] = &[
         "写入模式: 跳空写入（同时勾选了差分写入，但不会自动查空；跳空路径直接编程非全 FF 页，不执行差分 RMW）",
         "Write mode: Skip Blank (Differential is also checked, but no automatic blank check runs; non-FF pages are programmed directly without differential RMW)",
     ),
+    ("写入熔丝", "Write Fuse"),
+    ("写入熔丝/加密位失败", "Write fuse/lock failed"),
+    ("写入熔丝/加密位完成", "Write fuse/lock complete"),
+    ("写入熔丝失败", "Write fuse failed"),
+    ("写入熔丝完成", "Write fuse complete"),
     ("写入缓冲", "Write Buffer"),
     ("写入缓冲 · spare / OOB", "Write Buffer · Spare / OOB"),
     ("写入缓冲 · 主存储区", "Write Buffer · Main"),
@@ -1010,7 +1138,9 @@ const ENTRIES: &[(&str, &str)] = &[
         "写入缓冲 · 可编辑（待写入）",
         "Write Buffer · Editable (pending)",
     ),
+    ("写入缓冲不可用", "Write buffer unavailable"),
     ("写入翻倍", "Write Boost"),
+    ("写入速率", "Write rate"),
     ("写后校验", "Verify"),
     (
         "写后校验失败: 写入操作未完成，分段校验未覆盖全部写入范围",
@@ -1029,11 +1159,13 @@ const ENTRIES: &[(&str, &str)] = &[
         "Segments: {} (range 0x{:X}..0x{:X})",
     ),
     ("分进度", "Operation progress"),
+    ("分进度：", "Local:"),
     ("分配剪贴板内存失败", "Failed to allocate clipboard memory"),
     (
         "切换XTW-5 SPI通道失败",
         "Failed to switch XTW-5 SPI channel",
     ),
+    ("切换保存范围模式", "Toggle save range mode"),
     ("切换到中文", "Switch to Chinese"),
     ("切换到英文", "Switch to English"),
     ("切换填充范围模式", "Toggle fill range mode"),
@@ -1049,6 +1181,8 @@ const ENTRIES: &[(&str, &str)] = &[
     ("剪贴板中没有文本内容", "Clipboard contains no text"),
     ("剪贴板内容为空", "Clipboard is empty"),
     ("剪贴板文本过大", "Clipboard text is too large"),
+    ("加密位数据 (HEX)", "Lock Data (HEX)"),
+    ("加载", "Load"),
     ("加载文件", "Load"),
     ("加载文件到写入缓冲", "Load file into write buffer"),
     ("加载文件失败", "Load file failed"),
@@ -1057,6 +1191,7 @@ const ENTRIES: &[(&str, &str)] = &[
         "单个字节，默认 FF，例如 0A",
         "Single byte, default FF, e.g. 0A",
     ),
+    ("单字节", "Byte"),
     ("占用接口 0 失败", "Failed to claim interface 0"),
     (
         "即将切换到 SPI 速率 18 MHz；当前已勾选“读取翻倍” → 读数据阶段 36 MHz。",
@@ -1088,6 +1223,7 @@ const ENTRIES: &[(&str, &str)] = &[
     ("发现 {} 个坏块: {}", "Found {} bad block(s): {}"),
     ("发现设备", "Devices found"),
     ("取消", "Cancel"),
+    ("取消中", "Cancelling"),
     (
         "受影响单元: {}   写回: {}   校验: {}",
         "Affected units: {}   Writeback: {}   Verify: {}",
@@ -1118,6 +1254,10 @@ const ENTRIES: &[(&str, &str)] = &[
     ("固件拒绝了擦除请求", "Firmware rejected the erase request"),
     ("固件文件: {}", "Firmware file: {}"),
     ("固件更新", "Firmware"),
+    (
+        "固件更新文件必须使用 .iap 扩展名: {}",
+        "Firmware update file must use the .iap extension: {}",
+    ),
     ("图案值 (HEX)", "Pattern (HEX)"),
     (
         "图案值必须为 1-2 位十六进制字节（如 FF 或 AA）",
@@ -1140,6 +1280,7 @@ const ENTRIES: &[(&str, &str)] = &[
     ),
     ("图案检查通过（全为 {}）", "Pattern check passed (all {})"),
     ("地址", "Address"),
+    ("地址 (HEX)", "Address (HEX)"),
     (
         "地址: 0x{address:04X}\n大小: {} B\n耗时: {elapsed_ms} ms\n安全寄存器 {number} {action}，数据已显示在 HEX 预览的“安全寄存器 {number}”页签。",
         "Address: 0x{address:04X}\nSize: {} B\nTime: {elapsed_ms} ms\nSecurity Register {number} {action}; data is shown in the Security Register {number} tab.",
@@ -1166,6 +1307,7 @@ const ENTRIES: &[(&str, &str)] = &[
     ("填充{second_label}", "Fill {second_label}"),
     ("填充写入缓冲", "Fill Write Buffer"),
     ("填充失败", "Fill failed"),
+    ("填充字 (HEX)", "Fill Word (HEX)"),
     ("填充字节", "Fill Byte"),
     ("填充字节 (HEX)", "Fill Byte (HEX)"),
     ("填充字节为空", "Fill byte is empty"),
@@ -1174,9 +1316,11 @@ const ENTRIES: &[(&str, &str)] = &[
         "Fill byte must be a single hex byte (e.g. FF or 0A)",
     ),
     ("填充字节无效", "Invalid fill byte"),
+    ("填充模式", "Fill Mode"),
     ("填充范围", "Fill Range"),
     ("填充范围不能为空", "Fill range cannot be empty"),
     ("填充长度不能为 0", "Fill length cannot be 0"),
+    ("处理中", "Processing"),
     ("复制", "Copy"),
     ("复制中", "Copying"),
     (
@@ -1221,6 +1365,7 @@ const ENTRIES: &[(&str, &str)] = &[
         "Byte pattern must be 1-2 hex digits",
     ),
     ("字节图案值无效", "Invalid byte pattern"),
+    ("字（16 位小端）", "Word (16-bit LE)"),
     (
         "存在（当前版本未解析）",
         "Present (not parsed in this version)",
@@ -1278,6 +1423,10 @@ const ENTRIES: &[(&str, &str)] = &[
     ),
     ("完成", "complete"),
     (
+        "完整缓冲长度（范围外填充 FF）",
+        "Full buffer length (fill outside range with FF)",
+    ),
+    (
         "实时差分按擦除单元分段完成；各段均无差异，未修改芯片；读出缓冲已更新",
         "Realtime differential complete; no differences in any segment, chip not modified; read buffer updated",
     ),
@@ -1300,6 +1449,10 @@ const ENTRIES: &[(&str, &str)] = &[
     (
         "对 XTW-5 执行 SPI 速率自动训练",
         "Run XTW-5 SPI speed auto-training",
+    ),
+    (
+        "对当前编程器执行 SPI 速率自动训练（主机侧实测）",
+        "Run host-side SPI speed auto-training on the current programmer",
     ),
     (
         "对芯片执行只读吞吐测试并显示速率",
@@ -1327,6 +1480,14 @@ const ENTRIES: &[(&str, &str)] = &[
         "Check that every byte in 0x{:X}..0x{:X} ({} bytes) equals 0x{value:02X}.",
     ),
     (
+        "将熔丝数据重置为指定长度的全 FF（原厂默认值来自其私有数据库，本项目不附带，使用 FF 默认值）",
+        "Reset fuse data to the selected length of FF bytes (vendor defaults come from its proprietary database; OmniProg uses FF defaults)",
+    ),
+    (
+        "将通过 XTW-3 BOOT 模式刷写固件包：\n\n{}\n\n刷写期间请勿断电或拔出 USB；否则烧录器可能无法恢复。完成后设备会自动重启并重新连接。\n只有点击“开始刷写”才会进入 BOOT 模式并写入；点击“取消”不会发送任何命令或写入设备。",
+        "The XTW-3 BOOT flow will flash the firmware package:\n\n{}\n\nDo not cut power or unplug USB during flashing; the programmer may become unrecoverable. The device will reboot and reconnect automatically when finished.\nOnly clicking Flash enters BOOT mode and writes; clicking Cancel sends no command and writes nothing.",
+    ),
+    (
         "将通过 XTW-5 BOOT 模式刷写固件包：\n\n{}\n\n刷写期间请勿断电或拔出 USB；完成后设备会自动重启并重新连接。\n若刷写中断或设备停留在 BOOT 模式，可再次点击“XTW固件更新”选择官方 .iap 固件包恢复。",
         "The XTW-5 BOOT flow will flash the firmware package:\n\n{}\n\nDo not cut power or unplug USB during flashing; the device will reboot and reconnect automatically.\nIf flashing is interrupted or the device stays in BOOT mode, click XTW-5 Firmware Update again and select an official .iap package to recover.",
     ),
@@ -1346,6 +1507,18 @@ const ENTRIES: &[(&str, &str)] = &[
     ),
     ("尚未选择芯片", "No chip selected"),
     ("就绪", "Ready"),
+    (
+        "左键保存选区到文件；右键保存指定offset段",
+        "Left-click save range to file; right-click save specified offset range",
+    ),
+    (
+        "左键加载文件到写入缓冲；右键打开到指定offset",
+        "Left-click load file into write buffer; right-click open at offset",
+    ),
+    (
+        "左键执行校验；右键打开图案检查",
+        "Left-click to verify; right-click opens Pattern Check",
+    ),
     (
         "差分: {} 字节不同 / {} 段",
         "Diff: {} bytes differ / {} runs",
@@ -1375,6 +1548,7 @@ const ENTRIES: &[(&str, &str)] = &[
         "Loaded {} into write buffer: {}, {} bytes, {} segment(s), write CRC32=0x{:08X}",
     ),
     ("已取消", "cancelled"),
+    ("已取消 XTW-3 固件更新", "XTW-3 firmware update cancelled"),
     ("已取消 XTW-5 固件更新", "XTW-5 firmware update cancelled"),
     ("已取消保存文件", "Save cancelled"),
     (
@@ -1393,6 +1567,10 @@ const ENTRIES: &[(&str, &str)] = &[
     ),
     ("已取消操作", "Operation cancelled"),
     (
+        "已取消选择 XTW-3 固件包",
+        "XTW-3 firmware selection cancelled",
+    ),
+    (
         "已取消选择 XTW-5 固件包",
         "XTW-5 firmware selection cancelled",
     ),
@@ -1406,6 +1584,7 @@ const ENTRIES: &[(&str, &str)] = &[
         "已复制选区 0x{:X}..0x{:X}（{} 字节）到剪贴板",
         "Copied selection 0x{:X}..0x{:X} ({} bytes) to clipboard",
     ),
+    ("已安装，继续", "Installed, continue"),
     (
         "已将 SFDP 参数应用到当前芯片描述。",
         "Applied SFDP parameters to the current chip description.",
@@ -1425,6 +1604,8 @@ const ENTRIES: &[(&str, &str)] = &[
     ),
     ("已擦除", "Erased"),
     ("已断开编程器", "Disconnected from programmer"),
+    ("已暂停", "Paused"),
+    ("已用时间", "Elapsed"),
     ("已读取", "Read"),
     (
         "已跳过坏块中的 {skipped} 字节（读为 0xFF）",
@@ -1432,6 +1613,10 @@ const ENTRIES: &[(&str, &str)] = &[
     ),
     ("已连接", "Connected"),
     ("已连接 {summary}", "Connected: {summary}"),
+    (
+        "已选择 XTW-3 烧录模式 {}，连接后应用",
+        "Selected XTW-3 socket mode {}; it will be applied on connect",
+    ),
     (
         "已选择 XTW-5 SPI VCC 自动（跟随芯片元数据），连接后应用",
         "Selected automatic XTW-5 SPI VCC (follow chip metadata); it will be applied on connect",
@@ -1461,6 +1646,13 @@ const ENTRIES: &[(&str, &str)] = &[
         "Selected {} · capacity {} · dual buffers {}",
     ),
     ("并校验", "and verify"),
+    ("序列号", "Serial"),
+    ("序列号写入完成", "Serial write complete"),
+    (
+        "序列号按 32 位小端写入；自动流程勾选“序列号”时，每轮成功后按模式递增或递减。.cap 文件自动跳过前 2048 字节头。",
+        "Serial numbers are written as 32-bit little-endian; with Serial enabled in the auto sequence each successful run increments or decrements it. .cap files skip the leading 2048-byte header.",
+    ),
+    ("序列号设置无效", "Invalid serial settings"),
     ("开启", "On"),
     (
         "开启读取翻倍失败: {err}",
@@ -1562,7 +1754,15 @@ const ENTRIES: &[(&str, &str)] = &[
         "当前编程器不支持修改 SPI 速率",
         "Current programmer does not support SPI speed changes",
     ),
+    (
+        "当前编程器不支持熔丝/加密位操作",
+        "The current programmer does not support fuse/lock operations",
+    ),
     ("当前芯片不可写", "Chip is not writable"),
+    (
+        "当前芯片为只读/不支持写入，无法启动批量烧录",
+        "The selected chip is read-only or unsupported for writing; batch burn cannot start",
+    ),
     (
         "当前芯片为只读/不支持的协议，禁止擦除或写入",
         "Chip is read-only/unsupported; erase and write are disabled",
@@ -1581,16 +1781,20 @@ const ENTRIES: &[(&str, &str)] = &[
         "The current connection does not support XTW-5 SPI VCC override (XTW-5 backend only)",
     ),
     (
+        "当前连接的编程器不支持 SPI 自动训练（仅 XTW-5 / XTW100 / CH347 / EZP2025）",
+        "Connected programmer does not support SPI Auto Train (XTW-5 / XTW100 / CH347 / EZP2025 only)",
+    ),
+    (
+        "当前连接的编程器不是 XTW-3，无法执行 XTW-3 固件更新",
+        "Connected programmer is not an XTW-3; XTW-3 firmware update is unavailable",
+    ),
+    (
         "当前连接的编程器不是 XTW-5",
         "Connected programmer is not an XTW-5",
     ),
     (
         "当前连接的编程器不是 XTW-5，无法执行 XTW-5 固件更新",
         "Connected programmer is not an XTW-5; XTW-5 firmware update is unavailable",
-    ),
-    (
-        "当前连接的编程器不是支持 SPI 自动训练的 XTW-5",
-        "Connected programmer is not an XTW-5 with SPI Auto Train",
     ),
     (
         "当前连接的编程器已不在线，已断开连接",
@@ -1644,6 +1848,7 @@ const ENTRIES: &[(&str, &str)] = &[
         "Overall {overall_pct:.1}% · 0x{overall_offset:X} / 0x{overall_chip_size:X}",
     ),
     ("总进度信息", "Overall progress"),
+    ("总进度：", "Overall:"),
     (
         "恢复写入翻倍失败: {err}",
         "Failed to restore write boost: {err}",
@@ -1674,17 +1879,74 @@ const ENTRIES: &[(&str, &str)] = &[
         "打开 WCH CH341 设备失败（Win32 错误 {}）。请确认已安装 WCH CH341 驱动且设备未被其他程序占用。",
         "Failed to open WCH CH341 device (Win32 error {}). Confirm the WCH CH341 driver is installed and the device is not in use.",
     ),
+    ("打开到指定offset", "Open at Offset"),
     ("执行写入", "Run Write"),
     ("执行差分写入", "Run Differential Write"),
     ("执行擦除", "Run Erase"),
     ("执行跳空+差分写入", "Run Skip Blank + Differential"),
     ("执行跳空写入", "Run Skip Blank Write"),
+    ("扩展设置", "Extensions"),
     ("扫描坏块", "Scan Bad Blocks"),
+    (
+        "扫描并识别所有已连接的编程器设备：单台设备连接当前标签页，多台设备按顺序自动分配到标签页 1–4；无实机时回退到 Mock 模拟器",
+        "Scan and identify all connected programmer devices: one device connects to the current tab, multiple devices are assigned to tabs 1–4 in order; fall back to Mock when none is found",
+    ),
+    ("批量烧录", "Batch Burn"),
+    (
+        "批量烧录: 未匹配到芯片型号，等待取出并更换芯片",
+        "Batch burn: no matching chip model, remove and replace the chip",
+    ),
+    (
+        "批量烧录: 未选择芯片，等待取出并更换芯片",
+        "Batch burn: no chip selected, remove and replace the chip",
+    ),
+    (
+        "批量烧录: 本轮失败，等待取出并更换芯片",
+        "Batch burn: this cycle failed, remove and replace the chip",
+    ),
+    (
+        "批量烧录: 本轮烧录完成，等待取出并更换芯片",
+        "Batch burn: cycle completed, remove and replace the chip",
+    ),
+    (
+        "批量烧录: 检测到芯片，开始执行自动序列",
+        "Batch burn: chip detected, starting auto sequence",
+    ),
+    (
+        "批量烧录: 缓冲区不可用，等待取出并更换芯片",
+        "Batch burn: buffer unavailable, remove and replace the chip",
+    ),
+    (
+        "批量烧录: 自动流程未启动，等待取出并更换芯片",
+        "Batch burn: auto sequence did not start, remove and replace the chip",
+    ),
+    (
+        "批量烧录: 芯片容量变化需要确认",
+        "chip capacity changed and needs confirmation",
+    ),
+    (
+        "批量烧录: 芯片已移除，等待放入下一颗芯片",
+        "Batch burn: chip removed, waiting for the next chip",
+    ),
+    ("批量烧录已停止", "Batch burn stopped"),
+    (
+        "批量烧录已启动：等待放入芯片，检测到后按当前所选芯片执行自动序列；取出芯片后可放入下一颗",
+        "Batch burn started: insert a chip; the selected chip model will run the auto sequence automatically; remove it and insert the next chip",
+    ),
+    (
+        "批量烧录（检测芯片自动放入）：启动后定时检测芯片；检测到芯片后按当前所选芯片执行自动序列，取出芯片后等待下一颗；同一颗芯片不会被重复烧录",
+        "Batch burn (burn on insert): polls for a chip; when detected, runs the auto sequence for the currently selected chip; after removal waits for the next chip; the same chip is never burned twice",
+    ),
+    (
+        "把 32 位序列号按小端写入写入缓冲的地址偏移（自动流程可勾选“序列号”并在随后擦除/写入）",
+        "Write a 32-bit serial number little-endian at the address offset in the write buffer (enable Serial in the auto sequence to erase/write it afterwards)",
+    ),
     ("拒绝", "refused"),
     (
         "按 DWORD（32 位小端）检查",
         "Check as little-endian DWORD (32-bit)",
     ),
+    ("按地址加载文件...", "Load File at Address..."),
     (
         "按芯片标称擦除时间估算",
         "Estimated from nominal chip erase time",
@@ -1700,6 +1962,10 @@ const ENTRIES: &[(&str, &str)] = &[
         "Note: 0x31 flags report no chip on {}; continuing with the explicit selection",
     ),
     ("提示: {note}", "Hint: {note}"),
+    (
+        "提示: 一拖二模式需要 CH1 与 CH2 均检测到芯片，否则操作会被拒绝",
+        "Note: Dual mode requires chips on both CH1 and CH2; operations are rejected otherwise",
+    ),
     (
         "提示: 不会自动查空，请先自行确认芯片为空（可先执行查空/擦除）；如芯片可能非空，请关闭“跳空”以执行差分 RMW。",
         "Note: no automatic blank check; confirm the chip is blank first (Blank/Erase), or turn off Skip Blank for differential RMW.",
@@ -1728,6 +1994,7 @@ const ENTRIES: &[(&str, &str)] = &[
         "提示: 通道 1（SPI2）固定最高 18 MHz，读取翻倍/写入翻倍仅对通道 0（SPI1）有效，已关闭并禁用翻倍选项",
         "Note: channel 1 (SPI2) is limited to 18 MHz and boost is only available on channel 0 (SPI1); boost disabled",
     ),
+    ("插入", "Insert"),
     ("插入粘贴", "Paste Insert"),
     ("插入粘贴到", "Paste insert at"),
     ("操作", "Operation"),
@@ -1754,8 +2021,14 @@ const ENTRIES: &[(&str, &str)] = &[
     ("擦除语义", "Erase semantics"),
     ("擦除语义: {}", "Erase semantics: {}"),
     ("支持", "Supported"),
+    (
+        "支持 0x 十六进制、十进制、KiB / MiB",
+        "Supports 0x hex, decimal, KiB / MiB",
+    ),
+    ("支持 0x 十六进制或十进制", "Supports 0x hex or decimal"),
     ("支持整片擦除", "Chip erase"),
     ("支持整片擦除: {}", "Chip erase: {}"),
+    ("放置方式", "Placement"),
     ("数值为空", "Value is empty"),
     ("数值溢出: {text}", "Numeric overflow: {text}"),
     ("数据", "Data"),
@@ -1766,6 +2039,7 @@ const ENTRIES: &[(&str, &str)] = &[
     ("数据库中没有索引 {id}", "No database index {id}"),
     ("整片", "Full"),
     ("文件", "file"),
+    ("文件不包含数据", "File contains no data"),
     ("文件夹对话框失败", "Folder dialog failed"),
     ("文件对话框失败", "File dialog failed"),
     ("断开", "Disconnect"),
@@ -1795,12 +2069,17 @@ const ENTRIES: &[(&str, &str)] = &[
         "无法获取 XTW-5 SPI 通道状态",
         "Cannot get XTW-5 SPI channel state",
     ),
+    ("无芯片", "Absent"),
     ("日志回到底部", "Scroll logs to bottom"),
     ("是", "Yes"),
+    ("普通模式", "Normal"),
+    ("暂停", "Pause"),
+    ("暂停中", "Pausing"),
+    ("暂停失败", "Pause failed"),
     ("暂无日志", "No logs"),
     (
-        "暂无输出：执行计划预览、SFDP、坏块扫描或读写操作后在此显示详情。",
-        "No output yet. Run Preview, SFDP, Bad Blocks, or a read/write operation to see details here.",
+        "暂无输出：执行 SFDP、坏块扫描或读写操作后在此显示详情。",
+        "No output yet. Run SFDP, Bad Blocks, or a read/write operation to see details here.",
     ),
     (
         "最高稳定速率: {}（已自动选择）",
@@ -1810,7 +2089,7 @@ const ENTRIES: &[(&str, &str)] = &[
         "最高稳定配置: {} + 读取翻倍（36 MHz）（已自动选择）",
         "Highest stable configuration: {} + Read Boost (36 MHz) (auto-selected)",
     ),
-    ("有芯片", "Chip detected"),
+    ("有芯片", "Present"),
     ("期望 ID: {expected_text}", "Expected ID: {expected_text}"),
     ("未发现", "Not found"),
     (
@@ -1833,6 +2112,10 @@ const ENTRIES: &[(&str, &str)] = &[
         "No CH341A device interface found under the WCH driver. Install the WCH CH341 driver (CH341PAR/WDM) or use the WinUSB/libusb backend.",
     ),
     (
+        "未找到 XTW-3 可移动磁盘（卷容量 18,944 字节，VID 1a86:5722）",
+        "XTW-3 removable volume not found (volume size 18,944 bytes, VID 1a86:5722)",
+    ),
+    (
         "未找到 XTW-5 (1a86:1001) 设备",
         "XTW-5 (1a86:1001) device not found",
     ),
@@ -1841,6 +2124,7 @@ const ENTRIES: &[(&str, &str)] = &[
         "libusb0.dll not found (Win32 error {code}). Install the libusb-win32 driver (libusb0.sys; 64-bit libusb0.dll is usually installed to System32) or place 64-bit libusb0.dll in the program directory or PATH.",
     ),
     ("未找到设备", "No device found"),
+    ("未校验", "Not verified"),
     ("未校验/失败", "Not verified/failed"),
     (
         "未检测到 SPI NOR 或 SPI NAND 芯片（0x9F 返回全 0 或全 FF）",
@@ -1850,6 +2134,10 @@ const ENTRIES: &[(&str, &str)] = &[
     (
         "未检测到芯片（0x31 返回空）",
         "No chip detected (0x31 returned empty)",
+    ),
+    (
+        "未检测到芯片（XTW-3 0x31 返回空检测结果）",
+        "No chip detected (XTW-3 0x31 returned an empty detection result)",
     ),
     ("未知", "Unknown"),
     ("未知板型", "Unknown profile"),
@@ -1872,6 +2160,10 @@ const ENTRIES: &[(&str, &str)] = &[
     ("查空失败", "Blank check failed"),
     ("查空通过", "Blank check passed"),
     ("查空通过（全为 0xFF）", "Blank check passed (all 0xFF)"),
+    (
+        "查询 XTW-3 CH1/CH2 两个通道的芯片检测状态（命令 0x38）",
+        "Query chip detection status on both XTW-3 CH1/CH2 channels (command 0x38)",
+    ),
     ("校验", "Verify"),
     (
         "校验: {}   跳过未变单元: {}",
@@ -1916,6 +2208,10 @@ const ENTRIES: &[(&str, &str)] = &[
     ),
     ("检测失败", "Detection failed"),
     ("检测提示: {note}", "Detection note: {note}"),
+    ("检测通道", "Check Channels"),
+    ("模式", "Mode"),
+    ("模式：递减", "Mode: Decrement"),
+    ("模式：递增", "Mode: Increment"),
     ("模拟器不支持该芯片", "Simulator does not support this chip"),
     ("模拟芯片 {} 已就绪", "Simulated chip {} is ready"),
     ("正在", ""),
@@ -1923,6 +2219,10 @@ const ENTRIES: &[(&str, &str)] = &[
     ("正在保存", "Saving"),
     ("正在写入", "Writing"),
     ("正在切换", "Switching"),
+    (
+        "正在切换 XTW-3 烧录模式: {}",
+        "Switching XTW-3 socket mode: {}",
+    ),
     (
         "正在切换 XTW-5 SPI 通道: {}",
         "Switching XTW-5 SPI channel: {}",
@@ -1947,24 +2247,44 @@ const ENTRIES: &[(&str, &str)] = &[
     ("正在读取", "Reading"),
     ("正在读取安全寄存器 {}…", "Reading security register {}..."),
     ("段", "runs"),
+    (
+        "每个字节随机生成 0x00..0xFE（不会生成 0xFF），用于生成测试图案。",
+        "Each byte is random 0x00..0xFE (never 0xFF) for test patterns.",
+    ),
     ("每块页数", "Pages per block"),
     (
         "每块页数: {pages_per_block}",
         "Pages/block: {pages_per_block}",
     ),
+    ("没有指定熔丝或加密位数据", "No fuse or lock data specified"),
     ("没有检测到 SPI 芯片", "No SPI chip detected"),
     (
         "没有检测到 SPI 芯片（JEDEC ID 全 0 或全 FF）",
         "No SPI chip detected (JEDEC ID all 0 or all FF)",
     ),
     ("测速", "Benchmark"),
+    ("测速中", "Benchmarking"),
     ("测速失败", "Benchmark failed"),
     ("测速完成", "Benchmark complete"),
     ("清空剪贴板失败", "Failed to clear clipboard"),
+    ("清空双缓冲", "Clear Both Buffers"),
     (
         "点击字节选择 · Shift+点击扩展 · Ctrl+A 全选 · 直接输入十六进制字节覆写",
         "Click to select · Shift+Click to extend · Ctrl+A select all · type hex to overwrite",
     ),
+    ("熔丝/加密", "Fuse/Lock"),
+    ("熔丝/加密位", "Fuse/Lock"),
+    (
+        "熔丝/加密位使用原始字节命令（读取 0x03、写熔丝 0x04、写加密位 0x06），含义随芯片而定，请先读取并确认后再写入；数据最多 43 字节。",
+        "Fuse/lock use raw byte commands (read 0x03, write fuse 0x04, write lock 0x06); meaning is chip-specific, read and confirm before writing; up to 43 bytes.",
+    ),
+    (
+        "熔丝/加密位步骤仅支持 EZP2025",
+        "The fuse/lock step is only supported on EZP2025",
+    ),
+    ("熔丝数据 (HEX)", "Fuse Data (HEX)"),
+    ("熔丝长度", "Fuse Length"),
+    ("熔丝长度必须为 1-43 字节", "Fuse length must be 1-43 bytes"),
     ("片上 ECC", "On-die ECC"),
     ("片上 ECC 字节", "ECC OOB bytes"),
     ("片上 ECC 字节: {ecc_bytes}", "ECC bytes: {ecc_bytes}"),
@@ -1993,6 +2313,8 @@ const ENTRIES: &[(&str, &str)] = &[
         "目标字已经一致，没有执行写入",
         "Destination word already matches; no write performed",
     ),
+    ("瞬时速率", "Rate"),
+    ("确认 XTW-3 固件更新", "Confirm XTW-3 Firmware Update"),
     ("确认 XTW-5 固件更新", "Confirm XTW-5 Firmware Update"),
     ("确认写入", "Confirm Write"),
     ("确认差分写入", "Confirm Differential Write"),
@@ -2052,14 +2374,25 @@ const ENTRIES: &[(&str, &str)] = &[
     ("结果 / 详情", "Result / Details"),
     ("结果: 匹配", "Result: matched"),
     ("结果: 跳过（{note}）", "Result: skipped ({note})"),
+    ("继续", "Resume"),
     ("缓冲区不可用", "Buffer unavailable"),
     ("缓冲区不可用，无法写入", "Buffer unavailable; cannot write"),
+    (
+        "缓冲区不可用，无法写入或修改序列号",
+        "Buffer unavailable; cannot write or patch the serial number",
+    ),
+    (
+        "缓冲区不可用，无法启动批量烧录",
+        "Buffer unavailable; batch burn cannot start",
+    ),
     ("缓冲区为空", "Buffer is empty"),
     ("缓冲区校验结果:", "Buffer verify results:"),
+    ("缓冲来源", "Buffer source"),
     (
         "编程器会话尚未建立",
         "Programmer session is not established",
     ),
+    ("编程器标签页", "Programmer tab"),
     ("编辑", "Edit"),
     ("编辑失败", "Edit failed"),
     ("置顶", "Pin"),
@@ -2106,6 +2439,10 @@ const ENTRIES: &[(&str, &str)] = &[
         "Auto Detect: unique match, selected {}",
     ),
     (
+        "自动探测: 扫描全部编程器接口（CH341A WinUSB / libusb / WCH、XTW-5、XTW100、Minpro-I、EZP2025、CH347、XTW-3）",
+        "Auto Detect: scanning all programmer interfaces (CH341A WinUSB / libusb / WCH, XTW-5, XTW100, Minpro-I, EZP2025, CH347, XTW-3)",
+    ),
+    (
         "自动探测: 无匹配，保持未选择",
         "Auto detect: no match; keeping unselected",
     ),
@@ -2117,6 +2454,10 @@ const ENTRIES: &[(&str, &str)] = &[
     ("自动探测提示: {note}", "Auto Detect hint: {note}"),
     ("自动操作", "Auto Sequence"),
     ("自动操作完成", "Auto sequence complete"),
+    (
+        "自动操作完成后把序列号减 1 / 加 1；不改变写入值",
+        "Decrement/increment the serial number after a successful auto run; does not change the value being written",
+    ),
     ("自动操作已中止", "Auto sequence aborted"),
     (
         "自动操作开始: {sequence}，范围 0x{:X} - 0x{:X}",
@@ -2126,12 +2467,18 @@ const ENTRIES: &[(&str, &str)] = &[
         "自动操作（顺序：ID 校验 → 擦除 → 查空 → 写入 → 校验）",
         "Auto sequence (ID check → Erase → Blank → Write → Verify)",
     ),
+    ("自动检测", "Auto Detect"),
+    ("自动烧录", "Auto Burn"),
     ("自动训练", "Auto Train"),
     (
         "自动训练未成功，已退出 Auto train 并恢复原 SPI 速率",
         "Auto Train failed; exited Auto Train and restored the previous SPI speed",
     ),
     ("自动选择", "Auto"),
+    (
+        "自动顺序：ID 校验 → 序列号 → 擦除 → 查空 → 写入 → 校验 → 熔丝/加密位",
+        "Auto order: ID Check → Serial → Erase → Blank → Write → Verify → Fuse/Lock",
+    ),
     ("自动（跟随芯片）", "Auto (follow chip)"),
     ("自动：{}", "Auto: {}"),
     (
@@ -2144,6 +2491,10 @@ const ENTRIES: &[(&str, &str)] = &[
     (
         "芯片容量为 0，无法测速",
         "Chip capacity is 0; cannot benchmark",
+    ),
+    (
+        "芯片容量小于现有缓冲",
+        "Chip Capacity Smaller Than Existing Buffers",
     ),
     ("芯片数据库加载失败", "Failed to load chip database"),
     (
@@ -2184,11 +2535,27 @@ const ENTRIES: &[(&str, &str)] = &[
     ),
     ("芯片读取 {range_text}", "Chip read {range_text}"),
     (
+        "若更新中断或设备未自动恢复，请重新插拔 XTW-3 后再次连接，并确认选择了正确的 .iap 固件包。",
+        "If the update was interrupted or the device did not recover automatically, replug the XTW-3, reconnect, and make sure the correct .iap package was selected.",
+    ),
+    (
         "若设备停在 BOOT 模式（序列号 102000001E），可保持连接并再次点击“XTW固件更新”选择正确的 .iap 固件包恢复。",
         "If the device stays in BOOT mode (serial 102000001E), keep it connected and click XTW-5 Firmware Update again to select the correct .iap package for recovery.",
     ),
     ("范围", "Range"),
     ("范围或图案输入无效", "Invalid range or pattern value"),
+    (
+        "范围或填充值无效：范围为非空且不越界，填充字为 0000..FFFF 的 1-4 位十六进制。",
+        "Invalid range or fill word: range must be at least 2 bytes and in bounds after alignment; word is 1-4 hex digits 0000..FFFF.",
+    ),
+    (
+        "范围或填充值无效：范围为非空且不越界，填充字节为 00..FF 的单个十六进制值。",
+        "Invalid range or fill byte: range must be non-empty and in bounds; the byte is a single hex value 00..FF.",
+    ),
+    (
+        "范围或填充字无效：范围至少 2 字节且对齐后不越界，填充字为 0000..FFFF 的 1-4 位十六进制。",
+        "Invalid range or fill word: range must be at least 2 bytes and in bounds after alignment; word is 1-4 hex digits 0000..FFFF.",
+    ),
     (
         "范围或填充字节无效：范围为非空且不越界，填充字节为 00..FF 的单个十六进制值。",
         "Invalid range or fill byte: range must be non-empty and in bounds; fill byte must be one hex value 00..FF.",
@@ -2198,7 +2565,15 @@ const ENTRIES: &[(&str, &str)] = &[
         "范围按 Microwire 字宽扩展；同一字内的其他字节会保留。",
         "Range is widened to Microwire word width; other bytes in the same word are preserved.",
     ),
+    (
+        "范围数值支持 0x 十六进制、十进制及 KiB / MiB 单位。",
+        "Range values support 0x hex, decimal, KiB / MiB units.",
+    ),
     ("范围无效", "Invalid range"),
+    (
+        "范围无效：范围为非空且不越界。",
+        "Invalid range: range must be non-empty and in bounds.",
+    ),
     (
         "范围未对齐到擦除单元：同一擦除单元内、范围外的数据也会被擦除。",
         "Range is not aligned to an erase unit: data within the same erase unit but outside the range will also be erased.",
@@ -2206,10 +2581,8 @@ const ENTRIES: &[(&str, &str)] = &[
     ("覆盖", "Overwrite"),
     ("覆盖粘贴到", "Paste overwrite at"),
     ("警告", "Warning"),
-    ("计划: {line}", "Plan: {line}"),
-    ("计划预览", "Plan Preview"),
-    ("计划预览失败", "Plan preview failed"),
     ("设备", "Device"),
+    ("设备信息: {}", "Device info: {}"),
     ("设备内容已擦除", "Device erased"),
     (
         "设备内容已擦除；写入缓冲保持不变；读出缓冲该范围已失效，可点击读取刷新",
@@ -2230,6 +2603,7 @@ const ENTRIES: &[(&str, &str)] = &[
     ),
     ("设置 SPI VCC 失败", "Failed to set SPI VCC"),
     ("设置写入翻倍失败", "Failed to set write boost"),
+    ("设置编程速度失败", "Failed to set programming speed"),
     ("设置读取翻倍失败", "Failed to set read boost"),
     ("该芯片不提供标准 ID", "This chip has no standard ID"),
     (
@@ -2239,12 +2613,22 @@ const ENTRIES: &[(&str, &str)] = &[
     ("详情回到底部", "Scroll details to bottom"),
     ("请先选择芯片", "Select a chip first"),
     (
+        "请先选择芯片并准备好写入缓冲",
+        "Select a chip and prepare the write buffer first",
+    ),
+    (
+        "请至少选择 ID 校验/序列号/擦除/查空/写入/校验/熔丝加密 中的一项",
+        "Select at least one of ID Check/Serial/Erase/Blank/Write/Verify/Fuse-Lock",
+    ),
+    (
         "请至少选择 ID 校验/擦除/查空/写入/校验 中的一项",
         "Select at least one of ID Check / Erase / Blank / Write / Verify",
     ),
     ("请选择芯片", "Select a chip"),
+    ("读ID", "Read ID"),
     ("读写范围", "Range"),
     ("读出", "Read"),
+    ("读出 → 写入", "Read → Write"),
     ("读出→写入", "Read→Write"),
     ("读出缓冲", "Read Buffer"),
     ("读出缓冲 · 只读", "Read Buffer · Read-only"),
@@ -2272,11 +2656,18 @@ const ENTRIES: &[(&str, &str)] = &[
     ("读取 ONFI", "Read ONFI"),
     ("读取 SFDP", "Read SFDP"),
     (
+        "读取 XTW-3 固件文件 {} 失败: {err}",
+        "Failed to read XTW-3 firmware file {}: {err}",
+    ),
+    (
         "读取: {}   写入: {}   擦除: {}",
         "Read: {}   Write: {}   Erase: {}",
     ),
     ("读取中", "Reading"),
     ("读取剪贴板文本失败", "Failed to read clipboard text"),
+    ("读取加密位", "Read Lock"),
+    ("读取加密位失败", "Read lock failed"),
+    ("读取加密位完成", "Read lock complete"),
     (
         "读取固件包 {} 失败: {err}",
         "Failed to read firmware package {}: {err}",
@@ -2292,8 +2683,18 @@ const ENTRIES: &[(&str, &str)] = &[
     ("读取安全寄存器失败", "Security register read failed"),
     ("读取完成", "Read complete"),
     ("读取源芯片", "Read source chip"),
+    ("读取熔丝", "Read Fuse"),
+    ("读取熔丝失败", "Read fuse failed"),
+    ("读取熔丝完成", "Read fuse complete"),
     ("读取目标芯片基线", "Read destination baseline"),
+    ("读取缓冲", "Read buffer"),
     ("读取翻倍", "Read Boost"),
+    ("读取芯片 ID", "Read Chip ID"),
+    ("读取芯片 ID 失败", "Read chip ID failed"),
+    ("读取芯片 ID 完成", "Read chip ID complete"),
+    ("读取芯片 ID…", "Reading chip ID…"),
+    ("读取芯片ID", "Read Chip ID"),
+    ("读取速率", "Read rate"),
     ("读回 ID: {actual_text}", "Readback ID: {actual_text}"),
     ("起始", "Start"),
     ("起点", "Start"),
@@ -2367,10 +2768,22 @@ const ENTRIES: &[(&str, &str)] = &[
         "Selected range is all 0xFF (blank)",
     ),
     (
+        "选择 XTW-3 固件更新包 (.iap)",
+        "Select XTW-3 firmware package (.iap)",
+    ),
+    (
         "选择 XTW-5 固件更新包 (.iap)",
         "Select XTW-5 firmware package (.iap)",
     ),
     ("选择备份输出文件夹", "Choose backup folder"),
+    (
+        "选择文件并从“地址”偏移处加载到写入缓冲；支持 BIN/HEX/IHEX/EEP/CAP/SREC/S19/S28/S37/MOT",
+        "Choose a file and load it into the write buffer at the Address offset; supports BIN/HEX/IHEX/EEP/CAP/SREC/S19/S28/S37/MOT",
+    ),
+    (
+        "选择缓冲来源、范围和保存方式；默认范围与当前缓冲区选区一致。",
+        "Choose buffer source, range and save mode; range defaults to the current buffer selection.",
+    ),
     ("选择芯片失败", "Chip selection failed"),
     ("选择芯片（显示 {} / 共 {}）", "Select chip ({} / {})"),
     ("通过", "passed"),
@@ -2378,9 +2791,14 @@ const ENTRIES: &[(&str, &str)] = &[
         "通过 0x39 配置覆盖 XTW-5 SPI VCC 电压代码（自动 = 跟随芯片元数据）",
         "Override XTW-5 SPI VCC via 0x39 config (Auto = follow chip metadata)",
     ),
+    (
+        "通过 EZP2025 0x01 命令读取芯片原始 ID",
+        "Read the raw chip ID with EZP2025 command 0x01",
+    ),
     ("通道", "Channel"),
     ("通道 0 (SPI1)", "Ch 0 (SPI1)"),
     ("通道 1 (SPI2)", "Ch 1 (SPI2)"),
+    ("通道未检测", "Channels not checked"),
     ("速率", "Rate"),
     ("量产复制", "Copy"),
     (
@@ -2456,6 +2874,11 @@ const ENTRIES: &[(&str, &str)] = &[
     ("错误: {message}", "Error: {message}"),
     ("长度", "Length"),
     ("长度不能为 0", "Length cannot be 0"),
+    ("随机（非 FF）", "Random (non-FF)"),
+    (
+        "需要物理连接 3.3V-1.8V LDO转接器！如果未安装或不知道这是什么，请选择“取消”！！！",
+        "A physical 3.3 V-to-1.8 V LDO adapter must be connected! If it is not installed or you do not know what this is, choose Cancel!",
+    ),
     ("页", "page"),
     ("页大小", "Page size"),
     ("页大小: {page_size} B", "Page size: {page_size} B"),
@@ -2465,12 +2888,14 @@ const ENTRIES: &[(&str, &str)] = &[
     ),
     ("页大小: {} B", "Page size: {} B"),
     ("预览计划", "Preview"),
+    ("预计时间", "ETA"),
     ("驱动未就绪", "Driver not ready"),
     ("高地址映射", "High address mapping"),
     (
         "高地址映射: {high_address:?}",
         "High addr map: {high_address:?}",
     ),
+    ("默认 FF", "Default FF"),
     (
         "（剪贴板 {} 字节，超出末尾部分已截断）",
         " (clipboard {} bytes; trailing overflow truncated)",
@@ -2484,6 +2909,111 @@ const ENTRIES: &[(&str, &str)] = &[
 ];
 
 const TEMPLATES: &[(&str, &str)] = &[
+    (
+        "已按默认 FF 填充 {} 字节熔丝数据",
+        "Filled {} fuse bytes with default FF",
+    ),
+    (
+        "将把 0x{:X}..0x{:X}（{} 字节）按 16 位小端重复填充为 0x{value:04X}（每字 {:02X} {:02X}）",
+        "Will fill 0x{:X}..0x{:X} ({} bytes) with repeating 16-bit little-endian 0x{value:04X} (bytes {:02X} {:02X})",
+    ),
+    (
+        "将把 0x{:X}..0x{:X}（{} 字节）填充为随机非 0xFF 字节",
+        "Will fill 0x{:X}..0x{:X} ({} bytes) with random non-0xFF bytes",
+    ),
+    ("批量烧录已停止: {}", "Batch burn stopped: {}"),
+    (
+        "批量烧录: 开始执行自动序列（{}）",
+        "Batch burn: starting auto sequence ({})",
+    ),
+    ("序列号设置无效: {}", "Invalid serial settings: {}"),
+    (
+        "EZP2025 编程速度已应用: {label}（索引 {index}）",
+        "EZP2025 programming speed applied: {label} (index {index})",
+    ),
+    ("索引 {index} 超出 0..7", "Index {index} is outside 0..7"),
+    (
+        "已选择 EZP2025 编程速度索引 {index}，连接后应用",
+        "EZP2025 programming speed index {index} selected; it will apply after connecting",
+    ),
+    (
+        "已填充写入缓冲：0x{:X}..0x{:X}，{} 字节，{}",
+        "Write buffer filled: 0x{:X}..0x{:X}, {} bytes, {}",
+    ),
+    ("填充值 0x{value:02X}", "fill byte 0x{value:02X}"),
+    (
+        "字填充值 0x{value:04X}（小端）",
+        "fill word 0x{value:04X} (little-endian)",
+    ),
+    ("随机非 0xFF 填充", "random non-0xFF fill"),
+    ("字填充 0x{value:04X}", "Word fill 0x{value:04X}"),
+    ("随机填充", "Random fill"),
+    (
+        "序列号地址 0x{:X}..0x{:X} 超出芯片容量 0x{:X}",
+        "Serial address 0x{:X}..0x{:X} exceeds chip capacity 0x{:X}",
+    ),
+    ("序列号地址溢出", "Serial address overflow"),
+    (
+        "序列号地址超出写入缓冲范围",
+        "Serial address exceeds write buffer range",
+    ),
+    (
+        "序列号已写入写入缓冲：地址 0x{:X}，值 {} (0x{:08X})，低位在前",
+        "Serial written to write buffer: address 0x{:X}, value {} (0x{:08X}), little-endian",
+    ),
+    (
+        "读取芯片 ID 完成: {} (ID = {})",
+        "Read chip ID complete: {} (ID = {})",
+    ),
+    ("读取芯片 ID 失败: {}", "Read chip ID failed: {}"),
+    ("读取熔丝完成: {}", "Read fuse complete: {}"),
+    ("读取加密位完成: {}", "Read lock complete: {}"),
+    ("读取熔丝失败: {}", "Read fuse failed: {}"),
+    ("读取加密位失败: {}", "Read lock failed: {}"),
+    ("写入序列号失败: {}", "Write serial failed: {}"),
+    ("写入熔丝失败: {}", "Write fuse failed: {}"),
+    ("写入加密位失败: {}", "Write lock failed: {}"),
+    ("写入熔丝/加密位失败: {}", "Write fuse/lock failed: {}"),
+    ("操作: {}", "Operation: {}"),
+    ("数据: {}", "Data: {}"),
+    ("错误: {}", "Error: {}"),
+    ("类型: {}", "Type: {}"),
+    ("结果: {}", "Result: {}"),
+    ("长度: {} 字节", "Length: {} bytes"),
+    ("地址: 0x{:X}", "Address: 0x{:X}"),
+    ("熔丝数据: {}（{} 字节）", "Fuse data: {} ({} bytes)"),
+    ("加密位数据: {}（{} 字节）", "Lock data: {} ({} bytes)"),
+    ("熔丝 {}", "Fuse {}"),
+    ("加密位 {}", "Lock {}"),
+    ("序列号: {}", "Serial: {}"),
+    (
+        "目标芯片 {} 的容量 {} (0x{:X}) 小于当前读取/写入缓冲区 {} (0x{:X})。\n\n请选择：\n· 保留前半部分：保留缓冲区前 {} 字节，截去超出新容量的部分。\n· 清空双缓冲：将读取与写入缓冲全部重置为 0xFF。",
+        "Target chip {} capacity {} (0x{:X}) is smaller than the current read/write buffers {} (0x{:X}).\n\nChoose:\n· Keep first part: keep the first {} bytes of the buffers and drop the bytes beyond the new capacity.\n· Clear both buffers: reset both read and write buffers to 0xFF.",
+    ),
+    (
+        "芯片容量相同（{}），已保留读取/写入缓冲",
+        "Same chip capacity ({}); read/write buffers kept",
+    ),
+    (
+        "芯片容量增大: {} → {}，已在读取/写入缓冲末尾补 0xFF",
+        "Chip capacity increased: {} → {}; read/write buffers padded with 0xFF at the end",
+    ),
+    (
+        "芯片容量缩小: {} → {}，空缓冲区已按新容量重置",
+        "Chip capacity decreased: {} → {}; empty buffers reset to the new capacity",
+    ),
+    (
+        "芯片容量缩小: {} → {}，等待选择保留前半部分或清空双缓冲",
+        "Chip capacity decreased: {} → {}; waiting for Keep First Part or Clear Both Buffers",
+    ),
+    (
+        "已按 {} 容量 {} 保留读取/写入缓冲的前半部分（原 {}）",
+        "Kept the first part of the read/write buffers for {} capacity {} (was {})",
+    ),
+    (
+        "已按 {} 容量 {} 清空读取/写入双缓冲（原 {}）",
+        "Cleared both read/write buffers for {} capacity {} (was {})",
+    ),
     (
         "当前 XTW-5 固件不支持按扇区/块擦除（需要带 .8S/.8R/.8C/.8K/.8P 标记的 v15+ 固件），只能整片擦除 0x0..0x{:X}",
         "Current XTW-5 firmware does not support sector/block erase (requires v15+ firmware marked .8S/.8R/.8C/.8K/.8P); only full-chip erase 0x0..0x{:X} is available",
@@ -2513,8 +3043,12 @@ const TEMPLATES: &[(&str, &str)] = &[
         "SPI training 36 MHz (18 MHz + Read Boost): passed ({matched_reads}/{SPI_TRAINING_REPEATS} matching reads, host compensation effective)",
     ),
     (
-        "XTW-5 .iap 包中的 iap.bin 范围越界（偏移 0x{offset:X}，长度 0x{len:X}）",
-        "Range out of bounds for iap.bin in XTW-5 .iap package (offset 0x{offset:X}, length 0x{len:X})",
+        ".iap 包中的 iap.bin 范围越界（偏移 0x{offset:X}，长度 0x{len:X}）",
+        "iap.bin range out of bounds in .iap package (offset 0x{offset:X}, length 0x{len:X})",
+    ),
+    (
+        "固件更新文件必须使用 .iap 扩展名: {}",
+        "Firmware update file must use the .iap extension: {}",
     ),
     (
         "XTW-5 擦除命令只支持整片擦除（请将范围设为 0x0..0x{:X}）",
@@ -2571,6 +3105,23 @@ const TEMPLATES: &[(&str, &str)] = &[
     (
         "将通过 XTW-5 BOOT 模式刷写固件包：\n\n{}\n\n刷写期间请勿断电或拔出 USB；完成后设备会自动重启并重新连接。\n若刷写中断或设备停留在 BOOT 模式，可再次点击“XTW固件更新”选择官方 .iap 固件包恢复。",
         "The XTW-5 BOOT flow will flash the firmware package:\n\n{}\n\nDo not cut power or unplug USB during flashing; the device will reboot and reconnect automatically.\nIf flashing is interrupted or the device stays in BOOT mode, click XTW-5 Firmware Update again and select an official .iap package to recover.",
+    ),
+    (
+        "将通过 XTW-3 BOOT 模式刷写固件包：\n\n{}\n\n刷写期间请勿断电或拔出 USB；否则烧录器可能无法恢复。完成后设备会自动重启并重新连接。\n只有点击“开始刷写”才会进入 BOOT 模式并写入；点击“取消”不会发送任何命令或写入设备。",
+        "The XTW-3 BOOT flow will flash the firmware package:\n\n{}\n\nDo not cut power or unplug USB during flashing; the programmer may become unrecoverable. The device will reboot and reconnect automatically when finished.\nOnly clicking Flash enters BOOT mode and writes; clicking Cancel sends no command and writes nothing.",
+    ),
+    ("XTW-3 固件更新: {}", "XTW-3 firmware update: {}"),
+    (
+        "XTW-3 固件更新失败: {message}",
+        "XTW-3 firmware update failed: {message}",
+    ),
+    (
+        "XTW-3 固件更新成功，设备已重启：{}",
+        "XTW-3 firmware update succeeded; device rebooted: {}",
+    ),
+    (
+        "读取 XTW-3 固件文件 {} 失败: {err}",
+        "Failed to read XTW-3 firmware file {}: {err}",
     ),
     (
         "XTW-5 未响应 SPI 速率命令 0x3A（{}）；当前固件可能不支持 SPI 调速",
@@ -2693,8 +3244,8 @@ const TEMPLATES: &[(&str, &str)] = &[
         "Selected XTW-5 SPI channel {}; it will be applied on connect",
     ),
     (
-        "已选择 XTW-5 SPI 速率 {}，连接后应用",
-        "Selected XTW-5 SPI speed {}; it will be applied on connect",
+        "已选择 {} SPI 速率 {}，连接后应用",
+        "Selected {} SPI speed {}; it will be applied on connect",
     ),
     (
         "XTW-5 SPI 速率已设置为 {}: 成功",
@@ -2933,6 +3484,7 @@ const TEMPLATES: &[(&str, &str)] = &[
         "最高稳定速率: {}（已自动选择）",
         "Highest stable speed: {} (auto-selected)",
     ),
+    ("选择芯片（共 {}）", "Select chip ({})"),
     ("选择芯片（显示 {} / 共 {}）", "Select chip ({} / {})"),
     (
         "安全寄存器索引 {index} 超出范围",
@@ -3376,9 +3928,284 @@ const TEMPLATES: &[(&str, &str)] = &[
     ("{}/{} 块", "{}/{} blocks"),
     ("{b} 字节", "{b} bytes"),
     ("{action}失败", "{action} failed"),
+    (
+        "XTW100 SPI 速率已设置为 {}: 成功",
+        "XTW100 SPI speed set to {}: success",
+    ),
+    (
+        "CH347 SPI 速率已设置为 {}: 成功",
+        "CH347 SPI speed set to {}: success",
+    ),
+    (
+        "自动探测 {}: 发现设备 #{} {} — {}",
+        "Auto Detect {}: found device #{} {} — {}",
+    ),
+    (
+        "自动探测 {}: 无法打开设备 #{} {}（{}）",
+        "Auto Detect {}: cannot open device #{} {} ({})",
+    ),
+    (
+        "自动探测 {}: 连接成功（设备 #{} {}）",
+        "Auto Detect {}: connected (device #{} {})",
+    ),
+    (
+        "自动探测: 共识别到 {total_devices} 台编程器设备（{} 个接口），逐一尝试连接",
+        "Auto Detect: found {total_devices} programmer device(s) across {} interface(s); trying to connect",
+    ),
+    (
+        "自动探测: 已发现 {total_devices} 台编程器设备，但均无法打开，回退到 Mock 模拟器",
+        "Auto Detect: found {total_devices} programmer device(s), but none could be opened; falling back to Mock simulator",
+    ),
+    (
+        "自动探测: 依次尝试 CH341A WinUSB / libusb / WCH、XTW-5、XTW100 与 CH347 并连接一次",
+        "Auto Detect: scanning all programmer interfaces (CH341A WinUSB / libusb / WCH, XTW-5, XTW100, CH347, XTW-3)",
+    ),
+    (
+        "依次探测 CH341A WinUSB / libusb / WCH、XTW-5、XTW100 与 CH347 并连接一次；无实机时回退到 Mock 模拟器",
+        "Scan and identify all connected programmer devices and connect the first available one; fall back to Mock when none is found",
+    ),
+    (
+        "XTW-3 擦除命令阶段 0x{phase:02X} 失败（响应类型 0x{:02X}，状态 0x{:02X}，数据 {}）",
+        "XTW-3 erase command phase 0x{phase:02X} failed (response type 0x{:02X}, status 0x{:02X}, data {})",
+    ),
+    (
+        "XTW-3 页对齐写入结束于 0x{aligned_end:X}，超出芯片容量 0x{:X}",
+        "XTW-3 page-aligned write ends at 0x{aligned_end:X}, beyond chip capacity 0x{:X}",
+    ),
+    (
+        "XTW-3 写入块大小 {chunk_size} 超出 65535",
+        "XTW-3 write chunk size {chunk_size} exceeds 65535",
+    ),
+    (
+        "XTW-3 读取 0x{addr:X} 时 Read.Temp 只返回 {} / {block_len} 字节",
+        "XTW-3 read at 0x{addr:X}: Read.Temp returned only {} / {block_len} bytes",
+    ),
+    (
+        "检测到 24 系列 EEPROM（XTW-3 返回 0x{id:08X}）；24 系列无标准 ID，请手动选择型号",
+        "24-series EEPROM detected (XTW-3 returned 0x{id:08X}); 24-series has no standard ID, select the model manually",
+    ),
+    (
+        "未检测到芯片（XTW-3 0x31 原始结果 ID=0x{id:08X}, flags=0x{flag1:02X}/0x{flag2:02X}）",
+        "No chip detected (XTW-3 0x31 raw result ID=0x{id:08X}, flags=0x{flag1:02X}/0x{flag2:02X})",
+    ),
+    (
+        "XTW-3 芯片检测返回状态 0x{:02X}",
+        "XTW-3 chip detection returned status 0x{:02X}",
+    ),
+    (
+        "XTW-3 芯片参数配置被拒绝（状态 0x{last_status:02X}）",
+        "XTW-3 chip configuration was rejected (status 0x{last_status:02X})",
+    ),
+    (
+        "XTW-3 信息命令 0x{cmd:02X} 返回状态 0x{:02X}",
+        "XTW-3 info command 0x{cmd:02X} returned status 0x{:02X}",
+    ),
+    (
+        "XTW-3 命令 0x{cmd:02X} 无有效响应（Read.Temp 前 12 字节: {}）",
+        "XTW-3 command 0x{cmd:02X} had no valid response (first 12 bytes of Read.Temp: {})",
+    ),
+    (
+        "XTW-3 邮箱读取 {rounded} 字节超出 4 KiB",
+        "XTW-3 mailbox read of {rounded} bytes exceeds 4 KiB",
+    ),
+    (
+        "XTW-3 邮箱写入 {rounded} 字节超出 4 KiB",
+        "XTW-3 mailbox write of {rounded} bytes exceeds 4 KiB",
+    ),
+    (
+        "XTW-3 会话已失效（{reason}）；请重新插拔设备后重新连接",
+        "XTW-3 session is no longer valid ({reason}); replug the device and reconnect",
+    ),
+    (
+        "{}: XTW-3 容量超出 32 位地址空间",
+        "{}: XTW-3 capacity exceeds the 32-bit address space",
+    ),
+    (
+        "{}: XTW-3 无法确定页大小",
+        "{}: XTW-3 cannot determine the page size",
+    ),
+    (
+        "{}: XTW-3 页大小 {page_size} 超出 65535",
+        "{}: XTW-3 page size {page_size} exceeds 65535",
+    ),
+    (
+        "{}: XTW-3 不支持电压 {}",
+        "{}: XTW-3 does not support voltage {}",
+    ),
+    (
+        "{}: XTW-3 不支持 SPI NAND",
+        "{}: XTW-3 does not support SPI NAND",
+    ),
+    (
+        "{}: XTW-3 暂不支持 Microwire 93/45 系列",
+        "{}: XTW-3 does not yet support Microwire 93/45 series",
+    ),
+    (
+        "无法以无缓冲模式打开 XTW-3 {label} ({path})：Win32 错误 {err}。请关闭占用该盘符的官方上位机并重新插拔。",
+        "Cannot open XTW-3 {label} ({path}) in unbuffered mode: Win32 error {err}. Close the vendor app using the drive and replug the device.",
+    ),
+    (
+        "无法打开 XTW-3 邮箱文件 {path}：{err}。请确认 XTW-3 已作为可移动磁盘出现，关闭占用该盘符的官方上位机，必要时重新插拔。",
+        "Cannot open XTW-3 mailbox file {path}: {err}. Confirm XTW-3 appears as a removable disk, close the vendor app using the drive, and replug the device if needed.",
+    ),
+    (
+        "XTW-3 {action} {} 失败（Win32 错误 {code}）；请关闭占用该盘符的程序并确认设备仍连接",
+        "XTW-3 {action} {} failed (Win32 error {code}); close programs using the drive and confirm the device is still connected",
+    ),
+    (
+        "XTW-3 无法分配 {len} 字节对齐缓冲区",
+        "XTW-3 failed to allocate an aligned buffer of {len} bytes",
+    ),
+    (
+        "USB 大容量存储 · {root} · 硬件 {hardware} · 固件 {firmware} · 序列号 {serial}",
+        "USB mass storage · {root} · Hardware {hardware} · firmware {firmware} · serial {serial}",
+    ),
+    (
+        "USB 大容量存储 · {root} · 硬件 {hardware} · 固件 {firmware}",
+        "USB mass storage · {root} · Hardware {hardware} · firmware {firmware}",
+    ),
+    (
+        "USB 大容量存储 · {root} · 硬件 {hardware} · 序列号 {serial}",
+        "USB mass storage · {root} · Hardware {hardware} · serial {serial}",
+    ),
+    (
+        "USB 大容量存储 · {root} · 硬件 {hardware}",
+        "USB mass storage · {root} · Hardware {hardware}",
+    ),
+    (
+        "USB 大容量存储 · {root} · 固件 {firmware} · 序列号 {serial}",
+        "USB mass storage · {root} · firmware {firmware} · serial {serial}",
+    ),
+    (
+        "USB 大容量存储 · {root} · 固件 {firmware}",
+        "USB mass storage · {root} · firmware {firmware}",
+    ),
+    (
+        "USB 大容量存储 · {root} · 序列号 {serial}",
+        "USB mass storage · {root} · serial {serial}",
+    ),
+    (
+        "USB 大容量存储 · {root} · BOOT",
+        "USB mass storage · {root} · BOOT",
+    ),
+    ("USB 大容量存储 · {} ({})", "USB mass storage · {} ({})"),
+    ("USB 大容量存储 · {}", "USB mass storage · {}"),
+    (
+        "自动探测: 共识别到 {total_devices} 台编程器设备（{} 个接口），按顺序分配到标签页",
+        "Auto Detect: found {total_devices} programmer device(s) across {} interface(s); assigning in order to tabs",
+    ),
+    (
+        "自动探测: 正在连接 {}（标签页 {}）",
+        "Auto Detect: connecting {} (tab {})",
+    ),
+    (
+        "自动探测完成: 已连接 {} 台编程器并分配到标签页 1-{}",
+        "Auto Detect complete: connected {} programmer(s) and assigned to tabs 1-{}",
+    ),
+    (
+        "自动探测: 已占用全部 {} 个标签页，其余 {} 台设备未分配",
+        "Auto Detect: all {} tabs are in use; {} remaining device(s) were not assigned",
+    ),
+    (
+        "自动探测: 标签页 {} 检测到更小芯片 {} ({})，保留缓冲区前半部分",
+        "Auto Detect: tab {} detected smaller chip {} ({}); keeping the leading buffer prefix",
+    ),
+    ("标签页 {}: {}", "Tab {}: {}"),
+    (
+        "SPI 自动训练: 基准 {}，从头查找 4 KiB 非 FF 参考段",
+        "SPI Auto Train: {} baseline, scanning from start for a 4 KiB non-FF reference range",
+    ),
+    (
+        "SPI 自动训练失败：{} 基准重复读取不一致",
+        "SPI Auto Train failed: {} baseline repeated reads are inconsistent",
+    ),
+    (
+        "SPI 自动训练失败：地址 0x{offset:X} 读回长度 {actual}，期望 {expected}",
+        "SPI Auto Train failed: read at 0x{offset:X} returned {actual} bytes, expected {expected}",
+    ),
+    (
+        "{} Auto train 仅支持 SPI NOR 芯片",
+        "{} Auto Train supports SPI NOR chips only",
+    ),
+    (
+        "{} Auto train 仅支持 SPI NOR 芯片，已退出 Auto train",
+        "{} Auto Train supports SPI NOR chips only; exited Auto Train",
+    ),
+    (
+        "{} Auto train 需要先选择 SPI NOR 芯片",
+        "Select an SPI NOR chip before {} Auto Train",
+    ),
+    (
+        "已切换到 {} Auto train，连接并选择 SPI NOR 芯片后自动开始训练",
+        "Switched to {} Auto Train; connect and select an SPI NOR chip to start training",
+    ),
+    (
+        "文件: {} · 数据 {} 字节（0x{:X}）",
+        "File: {} · data {} bytes (0x{:X})",
+    ),
+    (
+        " · HEX/S-record {} 段，地址跨度 0x{:X} 字节（从 0 归一化到指定偏移）",
+        " · HEX/S-record {} segment(s), span 0x{:X} bytes (normalized from 0 to the requested offset)",
+    ),
+    (
+        " · 放置长度 0x{:X} 字节",
+        " · placement length 0x{:X} bytes",
+    ),
+    (
+        "插入会改变写入缓冲数据长度：从 0x{offset:X} 起插入 0x{inserted:X} 字节，偏移后的数据整体右移；写入缓冲固定总长 0x{buffer_len:X}，末尾 0x{inserted:X} 字节将被截断。",
+        "Insert changes write-buffer data length: from 0x{} insert 0x{} bytes; data after the offset shifts right. Fixed buffer length is 0x{}, so the last 0x{} bytes are truncated.",
+    ),
+    (
+        " 可用空间仅 0x{available:X} 字节，文件超出部分 0x{file_dropped:X} 字节将不写入。",
+        " Only 0x{} bytes of space are available; 0x{} bytes of the file beyond that will not be written.",
+    ),
+    (
+        "覆盖写入：从 0x{offset:X} 到 0x{:X}，共 0x{:X} 字节；不改变写入缓冲长度。",
+        "Overwrite: from 0x{} to 0x{}, 0x{} bytes; write buffer length is unchanged.",
+    ),
+    ("无法打开：{err}", "Cannot open: {err}"),
+    ("无法保存：{err}", "Cannot save: {err}"),
+    (
+        "偏移 0x{offset:X} 超出写入缓冲长度 0x{buffer_len:X}",
+        "Offset 0x{} exceeds write buffer length 0x{}",
+    ),
+    (
+        "文件范围 0x{offset:X}..0x{end:X} 超出写入缓冲长度 0x{buffer_len:X}",
+        "File range 0x{}..0x{} exceeds write buffer length 0x{}",
+    ),
+    (
+        "完整长度模式：从{}保存 0x0..0x{buffer_len:X}（0x{buffer_len:X} 字节），其中 0x{:X}..0x{end:X}（0x{:X} 字节）保留原数据，其他字节替换为 0xFF。",
+        "Full-length mode: from {} save 0x0..0x{} (0x{} bytes), keep 0x{}..0x{} (0x{} bytes), fill all other bytes with 0xFF.",
+    ),
+    (
+        "仅保存选定段：从{}保存 0x{:X}..0x{end:X}（0x{:X} 字节）。",
+        "Save selected range only: from {} save 0x{}..0x{} (0x{} bytes).",
+    ),
+    (
+        "已插入 {} 到写入缓冲：偏移 0x{:X}，插入长度 0x{:X}，数据 {} 字节（{} 段）{}，写入缓冲 CRC32=0x{:08X}",
+        "Inserted {} into write buffer: offset 0x{}, insert length 0x{}, data {} bytes ({} range(s)){}, write buffer CRC32=0x{:08X}",
+    ),
+    (
+        "已加载 {} 到写入缓冲：偏移 0x{:X}，{} 字节，{} 段，写入缓冲 CRC32=0x{:08X}",
+        "Loaded {} into write buffer: offset 0x{}, {} bytes, {} range(s), write buffer CRC32=0x{:08X}",
+    ),
+    (
+        "（完整长度 0x{:X}，范围外填充 FF）",
+        " (full length 0x{}, FF outside range)",
+    ),
+    ("刷写完成 · {}", "Flashing complete · {}"),
+    ("刷写失败 · {}", "Flashing failed · {}"),
+    (
+        "芯片: {} · {}\n镜像: {}\nCRC32={}\n{}\n总耗时: {}",
+        "Chip: {} · {}\nImage: {}\nCRC32={}\n{}\nTotal time: {}",
+    ),
 ];
 
 const PHRASES: &[(&str, &str)] = &[
+    ("USB 大容量存储", "USB mass storage"),
+    (" · 硬件 ", " · Hardware "),
+    (" · 固件 ", " · firmware "),
+    (" · 序列号 ", " · serial "),
     (
         "跳空写入：从写入缓冲判定并跳过全 FF 页，直接写入其余页（不读改写）。与差分写入同时勾选时不会自动查空，仍按跳空写入执行并在日志提示；请先自行确认芯片为空（查空/擦除），否则请关闭跳空以使用差分 RMW。",
         "Skip-blank write: skip all-FF pages from the write buffer and program the rest directly (no RMW). When combined with Differential, no blank check runs automatically; confirm the chip is blank first (Blank/Erase) or turn Skip Blank off for differential RMW.",
@@ -3404,8 +4231,8 @@ const PHRASES: &[(&str, &str)] = &[
         "If the device stays in BOOT mode (serial 102000001E), keep it connected and click XTW-5 Firmware Update again to select the correct .iap package for recovery.",
     ),
     (
-        "依次探测 CH341A WinUSB / libusb / WCH 与 XTW-5 并连接一次；无实机时回退到 Mock 模拟器",
-        "Probe CH341A WinUSB / libusb / WCH and XTW-5 once; fall back to Mock when no device is found",
+        "依次探测 CH341A WinUSB / libusb / WCH、XTW-5、XTW100 与 CH347 并连接一次；无实机时回退到 Mock 模拟器",
+        "Probe CH341A WinUSB / libusb / WCH, XTW-5, XTW100 and CH347 once; fall back to Mock when no device is found",
     ),
     (
         "跳空+差分：不会自动查空，直接按写入缓冲执行跳空写入；请先确认芯片为空（可先执行查空/擦除），否则请关闭跳空以使用差分 RMW",
@@ -3472,8 +4299,8 @@ const PHRASES: &[(&str, &str)] = &[
         "Current programmer/firmware does not support on-device fast verify (requires XTW-5 .8C/.8K/.8P firmware and SPI NOR)",
     ),
     (
-        "自动探测: 依次尝试 CH341A WinUSB / libusb / WCH 与 XTW-5 并连接一次",
-        "Auto detect: try CH341A WinUSB / libusb / WCH and XTW-5 once",
+        "自动探测: 依次尝试 CH341A WinUSB / libusb / WCH、XTW-5、XTW100 与 CH347 并连接一次",
+        "Auto detect: try CH341A WinUSB / libusb / WCH, XTW-5, XTW100 and CH347 once",
     ),
     (
         "写操作未对齐到擦除单元：如果出现 0→1 位变化，需要擦除并回写整个受影响单元，范围外数据会自动保留。",
@@ -3688,8 +4515,8 @@ const PHRASES: &[(&str, &str)] = &[
         "Realtime differential complete; no differences in any segment, chip not modified; read buffer updated",
     ),
     (
-        "暂无输出：执行计划预览、SFDP、坏块扫描或读写操作后在此显示详情。",
-        "No output yet. Run Preview, SFDP, Bad Blocks, or a read/write operation to see details here.",
+        "暂无输出：执行 SFDP、坏块扫描或读写操作后在此显示详情。",
+        "No output yet. Run SFDP, Bad Blocks, or a read/write operation to see details here.",
     ),
     (
         "自动操作（顺序：ID 校验 → 擦除 → 查空 → 写入 → 校验）",
@@ -3768,8 +4595,8 @@ const PHRASES: &[(&str, &str)] = &[
         "Neither SPI NOR nor SPI NAND matched a database chip",
     ),
     (
-        "XTW-5 .iap 固件包中未找到 iap.bin 条目",
-        "iap.bin entry not found in XTW-5 .iap package",
+        ".iap 固件包中未找到 iap.bin 条目",
+        "iap.bin entry not found in .iap package",
     ),
     (
         "XTW-5 DWORD 图案检查范围长度必须是 4 的倍数",
@@ -3836,12 +4663,16 @@ const PHRASES: &[(&str, &str)] = &[
         "JEDEC ID is not in the database; select manually or update the database",
     ),
     (
-        "XTW-5 .iap 包中的 iap.bin 范围溢出",
-        "Range overflow for iap.bin in XTW-5 .iap package",
+        ".iap 包中的 iap.bin 范围溢出",
+        "iap.bin range overflow in .iap package",
     ),
     (
-        "不是有效的 XTW-5 .iap 固件包（文件头无效）",
-        "Not a valid XTW-5 .iap firmware package (invalid header)",
+        "不是有效的 .iap 固件包（头部长度无效）",
+        "Not a valid .iap firmware package (invalid header length)",
+    ),
+    (
+        "不是有效的 .iap 固件包（文件头无效）",
+        "Not a valid .iap firmware package (invalid header)",
     ),
     (
         "填充字节必须为单个十六进制字节（如 FF 或 0A）",
@@ -4363,7 +5194,6 @@ const PHRASES: &[(&str, &str)] = &[
     ("自动探测完成", "Auto detection complete"),
     ("自动操作完成", "Auto sequence complete"),
     ("芯片检测失败", "Chip detection failed"),
-    ("计划预览失败", "Plan preview failed"),
     ("设备地址掩码", "Device address mask"),
     ("详情回到底部", "Scroll details to bottom"),
     ("请先选择芯片", "Select a chip first"),
@@ -4485,7 +5315,6 @@ const PHRASES: &[(&str, &str)] = &[
     ("芯片型号", "Chip Model"),
     ("芯片检测", "Detect Chip"),
     ("范围无效", "Invalid range"),
-    ("计划预览", "Plan Preview"),
     ("读写范围", "Range"),
     ("读出缓冲", "Read Buffer"),
     ("读取失败", "Read failed"),
@@ -4619,6 +5448,19 @@ mod tests {
         assert_eq!(tr_in(Language::En, "接口"), "Interface");
         assert_eq!(tr_in(Language::En, "自动探测"), "Auto Detect");
         assert_eq!(tr_in(Language::En, "跳空"), "Skip Blank");
+        assert_eq!(
+            tr_in(Language::En, "芯片容量小于现有缓冲"),
+            "Chip Capacity Smaller Than Existing Buffers"
+        );
+        assert_eq!(tr_in(Language::En, "保留前半部分"), "Keep First Part");
+        assert_eq!(tr_in(Language::En, "清空双缓冲"), "Clear Both Buffers");
+        assert_eq!(
+            text_in(
+                Language::En,
+                "芯片容量增大: 4 KiB → 8 KiB，已在读取/写入缓冲末尾补 0xFF"
+            ),
+            "Chip capacity increased: 4 KiB → 8 KiB; read/write buffers padded with 0xFF at the end"
+        );
     }
 
     #[test]
@@ -4676,5 +5518,120 @@ mod tests {
             text_in(Language::En, "EF 40 17"),
             Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn xtw3_details_and_detection_notes_translate() {
+        assert_eq!(
+            text_in(
+                Language::En,
+                "USB 大容量存储 · F:\\ · 固件 XTW-0.1.2.3 · 序列号 100-006-841-481"
+            ),
+            "USB mass storage · F:\\ · firmware XTW-0.1.2.3 · serial 100-006-841-481"
+        );
+        assert_eq!(
+            text_in(Language::En, "USB 大容量存储 · F:\\ (YGSDTR)"),
+            "USB mass storage · F:\\ (YGSDTR)"
+        );
+        assert_eq!(
+            text_in(Language::En, "未检测到芯片（XTW-3 0x31 返回空检测结果）"),
+            "No chip detected (XTW-3 0x31 returned an empty detection result)"
+        );
+        assert_eq!(
+            text_in(
+                Language::En,
+                "未检测到芯片（XTW-3 0x31 原始结果 ID=0x00000000, flags=0x00/0x00）"
+            ),
+            "No chip detected (XTW-3 0x31 raw result ID=0x00000000, flags=0x00/0x00)"
+        );
+        assert_eq!(
+            text_in(
+                Language::En,
+                "自动探测 XTW-3 (U盘模式): 发现设备 #0 XTW-3 — USB 大容量存储 · F:\\ (YGSDTR)"
+            ),
+            "Auto Detect XTW-3 (USB Drive): found device #0 XTW-3 — USB mass storage · F:\\ (YGSDTR)"
+        );
+    }
+
+    #[test]
+    fn xtw3_hardware_detail_translates() {
+        assert_eq!(
+            text_in(
+                Language::En,
+                "USB 大容量存储 · F:\\ · 硬件 XV-010 · 固件 XTW-0.1.2.3 · 序列号 100-006-841-481"
+            ),
+            "USB mass storage · F:\\ · Hardware XV-010 · firmware XTW-0.1.2.3 · serial 100-006-841-481"
+        );
+    }
+
+    #[test]
+    fn xtw3_firmware_update_ui_strings_translate() {
+        assert_eq!(
+            text_in(Language::En, "选择 XTW-3 固件更新包 (.iap)"),
+            "Select XTW-3 firmware package (.iap)"
+        );
+        assert_eq!(
+            text_in(
+                Language::En,
+                "固件更新文件必须使用 .iap 扩展名: C:\\fw\\iap.bin"
+            ),
+            "Firmware update file must use the .iap extension: C:\\fw\\iap.bin"
+        );
+        assert_eq!(
+            text_in(Language::En, "XTW-3 固件更新失败: boom"),
+            "XTW-3 firmware update failed: boom"
+        );
+        let dialog = "将通过 XTW-3 BOOT 模式刷写固件包：\n\nC:\\fw\\iap.bin\n\n刷写期间请勿断电或拔出 USB；否则烧录器可能无法恢复。完成后设备会自动重启并重新连接。\n只有点击“开始刷写”才会进入 BOOT 模式并写入；点击“取消”不会发送任何命令或写入设备。";
+        let translated = text_in(Language::En, dialog);
+        assert!(translated.contains("The XTW-3 BOOT flow will flash the firmware package:"));
+        assert!(translated.contains("Only clicking Flash enters BOOT mode and writes"));
+        let log = "读取 XTW-3 固件文件 C:\\fw\\iap.bin 失败: access denied";
+        let translated = text_in(Language::En, log);
+        assert_eq!(
+            translated,
+            "Failed to read XTW-3 firmware file C:\\fw\\iap.bin: access denied"
+        );
+    }
+
+    #[test]
+    fn ezp2025_host_extension_strings_translate() {
+        assert_eq!(text_in(Language::En, "单字节"), "Byte");
+        assert_eq!(text_in(Language::En, "熔丝数据 (HEX)"), "Fuse Data (HEX)");
+        assert_eq!(text_in(Language::En, "自动烧录"), "Auto Burn");
+        assert_eq!(text_in(Language::En, "EZP2025 参数"), "EZP2025 Parameters");
+        assert_eq!(text_in(Language::En, "关闭窗口"), "Close");
+        assert_eq!(
+            text_in(
+                Language::En,
+                "自动顺序：ID 校验 → 序列号 → 擦除 → 查空 → 写入 → 校验 → 熔丝/加密位"
+            ),
+            "Auto order: ID Check → Serial → Erase → Blank → Write → Verify → Fuse/Lock"
+        );
+    }
+
+    #[test]
+    fn background_write_notification_translates() {
+        assert_eq!(
+            text_in(Language::En, "刷写完成 · W25Q256FV"),
+            "Flashing complete · W25Q256FV"
+        );
+        assert_eq!(
+            text_in(Language::En, "刷写失败 · W25Q256FV"),
+            "Flashing failed · W25Q256FV"
+        );
+        let body = "芯片: W25Q256FV · 32.00 MiB\n镜像: firmware.bin\nCRC32=0x12345678\n校验通过\n总耗时: 1.2 s";
+        assert_eq!(
+            text_in(Language::En, body),
+            "Chip: W25Q256FV · 32.00 MiB\nImage: firmware.bin\nCRC32=0x12345678\nVerify passed\nTotal time: 1.2 s"
+        );
+        assert_eq!(text_in(Language::En, "未校验"), "Not verified");
+    }
+
+    #[test]
+    fn entries_table_is_sorted_for_binary_search() {
+        assert!(
+            ENTRIES.windows(2).all(|pair| pair[0].0 < pair[1].0),
+            "ENTRIES must remain sorted by Chinese key"
+        );
     }
 }

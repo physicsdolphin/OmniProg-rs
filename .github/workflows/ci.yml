@@ -1,8 +1,11 @@
-name: CI
+name: CI (Linux/macOS workbench)
+
+# Windows packaging is built from `main` with the WinUI 3/reactor app.
+# This branch owns the Linux/Qt and macOS/AppKit Winio workbench releases.
 
 on:
   push:
-    branches: [main]
+    branches: [feat/cross-platform-native]
   pull_request:
   workflow_dispatch:
 
@@ -18,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

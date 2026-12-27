@@ -43,6 +43,7 @@ pub enum HoverTarget {
     OverlayInfo,
     OverlayClose,
     FillMode,
+    FillPattern,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2635,6 +2636,7 @@ fn paint_overlay(
             panel: pr,
             title: title_r,
             mode,
+            pattern: pattern_toggle,
             target_hint,
             offset_label,
             offset: _,
@@ -2688,6 +2690,14 @@ fn paint_overlay(
                 RangeMode::StartEnd => tr(lang, Key::RangeModeStartEnd),
             };
             button(ctx, *mode, mode_label, mbg, mborder, mfg, p)?;
+            let pattern_hover = ps.hover == HoverTarget::FillPattern;
+            let (pbg, pborder, pfg) = neutral_colors(pattern_hover, p);
+            let pattern_label = match dialog.fill_mode {
+                crate::model::FillMode::Byte => tr(lang, Key::FillModeLabelByte),
+                crate::model::FillMode::Word => tr(lang, Key::FillModeLabelWord),
+                crate::model::FillMode::Random => tr(lang, Key::FillModeLabelRandom),
+            };
+            button(ctx, *pattern_toggle, pattern_label, pbg, pborder, pfg, p)?;
             let active_labels: [(Rect, Key); 2] = match dialog.mode {
                 RangeMode::OffsetLength => [
                     (*offset_label, Key::OffsetLabel),
@@ -2712,9 +2722,16 @@ fn paint_overlay(
                     0.5,
                 )?;
             }
+            let (value_label_key, hint_key) = match dialog.fill_mode {
+                crate::model::FillMode::Byte => (Key::FillValueLabel, Key::FillValueHint),
+                crate::model::FillMode::Word => (Key::FillValueLabelWord, Key::FillValueHintWord),
+                crate::model::FillMode::Random => {
+                    (Key::FillValueLabelRandom, Key::FillValueHintRandom)
+                }
+            };
             put_fit(
                 ctx,
-                tr(lang, Key::FillValueLabel),
+                tr(lang, value_label_key),
                 *value_label,
                 ui_font_family(),
                 false,
@@ -2725,7 +2742,7 @@ fn paint_overlay(
                 0.5,
             )?;
             let hint_font = ui(10.8, false);
-            let hint_lines = wrap_text(ctx, &hint_font, tr(lang, Key::FillValueHint), hint.width());
+            let hint_lines = wrap_text(ctx, &hint_font, tr(lang, hint_key), hint.width());
             for (i, line) in hint_lines.into_iter().take(2).enumerate() {
                 put_in(
                     ctx,
@@ -2740,15 +2757,36 @@ fn paint_overlay(
             let target = state.fill_dialog_target();
             let valid = target.is_some();
             let summary_text = match target {
-                Some((_, range, value)) => tr(lang, Key::FillSummary)
-                    .replace("{start}", &format!("0x{:X}", range.offset))
-                    .replace(
-                        "{end}",
-                        &format!("0x{:X}", range.end().unwrap_or(range.offset)),
-                    )
-                    .replace("{len}", &range.len.to_string())
-                    .replace("{value}", &format!("0x{value:02X}")),
-                None => tr(lang, Key::FillInvalid).to_string(),
+                Some((_, range, pattern)) => {
+                    let (key, value) = match pattern {
+                        omniprog_core::image::FillPattern::Byte(value) => {
+                            (Key::FillSummary, format!("0x{value:02X}"))
+                        }
+                        omniprog_core::image::FillPattern::Word(value) => {
+                            (Key::FillSummaryWord, format!("{value:04X}"))
+                        }
+                        omniprog_core::image::FillPattern::Random => {
+                            (Key::FillSummaryRandom, String::new())
+                        }
+                    };
+                    tr(lang, key)
+                        .replace("{start}", &format!("0x{:X}", range.offset))
+                        .replace(
+                            "{end}",
+                            &format!("0x{:X}", range.end().unwrap_or(range.offset)),
+                        )
+                        .replace("{len}", &range.len.to_string())
+                        .replace("{value}", &value)
+                }
+                None => tr(
+                    lang,
+                    match dialog.fill_mode {
+                        crate::model::FillMode::Byte => Key::FillInvalid,
+                        crate::model::FillMode::Word => Key::FillInvalidWord,
+                        crate::model::FillMode::Random => Key::FillInvalidRandom,
+                    },
+                )
+                .to_string(),
             };
             let summary_font = ui(11.0, false);
             let summary_color = if valid { p.muted } else { p.red_text };

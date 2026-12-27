@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use omniprog_core::bus::{MemoryPattern, SpiChannelSetting, SpiSpeed, SpiVcc};
 use omniprog_core::control::Phase;
+use omniprog_core::image::FillPattern;
 use omniprog_core::model::{ChipFamily as CoreChipFamily, ChipGeometry};
 use omniprog_core::operation::DifferentialMode;
 use omniprog_core::security::SecurityRegisterSpec;
@@ -72,8 +73,7 @@ impl DeviceChoice {
     }
 }
 
-/// Programmer family shown in the interface selector, matching the legacy
-/// workbench's five entries (Mock, three CH341A driver backends, XTW-5).
+/// Programmer family shown in the interface selector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransportChoice {
     Mock,
@@ -81,24 +81,40 @@ pub enum TransportChoice {
     Libusb,
     Wch,
     Xtw5,
+    Xtw100,
+    MinproI,
+    Ch347,
+    Xtw3,
+    Ezp2025,
 }
 
 impl TransportChoice {
-    pub const ALL: [Self; 5] = [
+    pub const COUNT: usize = 10;
+    pub const ALL: [Self; 10] = [
         Self::Mock,
         Self::WinUsb,
         Self::Libusb,
         Self::Wch,
         Self::Xtw5,
+        Self::Xtw100,
+        Self::MinproI,
+        Self::Ch347,
+        Self::Xtw3,
+        Self::Ezp2025,
     ];
 
     /// Every transport, in the order shown on Windows.
-    pub const WINDOWS_CHOICES: [Self; 5] = [
+    pub const WINDOWS_CHOICES: [Self; 10] = [
         Self::Mock,
         Self::WinUsb,
         Self::Libusb,
         Self::Wch,
         Self::Xtw5,
+        Self::Xtw100,
+        Self::MinproI,
+        Self::Ch347,
+        Self::Xtw3,
+        Self::Ezp2025,
     ];
 
     /// Transports backed by the cross-platform `nusb` stack.
@@ -144,6 +160,11 @@ impl TransportChoice {
             Self::Libusb => 2,
             Self::Wch => 3,
             Self::Xtw5 => 4,
+            Self::Xtw100 => 5,
+            Self::MinproI => 6,
+            Self::Ch347 => 7,
+            Self::Xtw3 => 8,
+            Self::Ezp2025 => 9,
         }
     }
 
@@ -158,6 +179,11 @@ impl TransportChoice {
             Self::Libusb => Some(DriverBackend::Libusb),
             Self::Wch => Some(DriverBackend::Wch),
             Self::Xtw5 => Some(DriverBackend::Xtw5),
+            Self::Xtw100 => Some(DriverBackend::Xtw100),
+            Self::MinproI => Some(DriverBackend::MinproI),
+            Self::Ch347 => Some(DriverBackend::Ch347),
+            Self::Xtw3 => Some(DriverBackend::Xtw3),
+            Self::Ezp2025 => Some(DriverBackend::Ezp2025),
         }
     }
 
@@ -167,6 +193,11 @@ impl TransportChoice {
             DriverBackend::Libusb => Self::Libusb,
             DriverBackend::Wch => Self::Wch,
             DriverBackend::Xtw5 => Self::Xtw5,
+            DriverBackend::Xtw100 => Self::Xtw100,
+            DriverBackend::MinproI => Self::MinproI,
+            DriverBackend::Ch347 => Self::Ch347,
+            DriverBackend::Xtw3 => Self::Xtw3,
+            DriverBackend::Ezp2025 => Self::Ezp2025,
         }
     }
 
@@ -205,15 +236,19 @@ impl TransportChoice {
                 Key::InterfaceXtw5Iokit,
                 Key::InterfaceXtw5Usb,
             ),
+            Self::Xtw100 => Key::InterfaceXtw100,
+            Self::MinproI => Key::InterfaceMinproI,
+            Self::Ch347 => Key::InterfaceCh347,
+            Self::Xtw3 => Key::InterfaceXtw3,
+            Self::Ezp2025 => Key::InterfaceEzp2025,
         }
     }
 
     /// Board profiles offered for this interface.
     pub fn profiles(self) -> &'static [omniprog_core::bus::ProgrammerProfile] {
-        if self == Self::Xtw5 {
-            omniprog_transport::XTW5_PROFILES
-        } else {
-            omniprog_transport::CH341A_PROFILES
+        match self.backend() {
+            Some(backend) => omniprog_transport::profiles_for_backend(backend),
+            None => omniprog_transport::CH341A_PROFILES,
         }
     }
 
@@ -450,41 +485,85 @@ impl ChannelOption {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpeedOption {
+    Mhz60,
+    Mhz36,
+    Mhz30,
     Mhz18,
+    Mhz15,
     Mhz9,
+    Mhz7_5,
     Mhz4_5,
+    Mhz3_75,
     Mhz2_25,
+    Mhz1_875,
     Mhz1_125,
+    Khz937_5,
+    Khz562_5,
+    Khz468_75,
+    Khz281_25,
 }
 
 impl SpeedOption {
     pub fn key(self) -> Key {
         match self {
+            Self::Mhz60 => Key::Speed60,
+            Self::Mhz36 => Key::Speed36,
+            Self::Mhz30 => Key::Speed30,
             Self::Mhz18 => Key::Speed18,
+            Self::Mhz15 => Key::Speed15,
             Self::Mhz9 => Key::Speed9,
+            Self::Mhz7_5 => Key::Speed75,
             Self::Mhz4_5 => Key::Speed45,
+            Self::Mhz3_75 => Key::Speed375,
             Self::Mhz2_25 => Key::Speed225,
+            Self::Mhz1_875 => Key::Speed1875,
             Self::Mhz1_125 => Key::Speed1125,
+            Self::Khz937_5 => Key::Speed937_5,
+            Self::Khz562_5 => Key::Speed562_5,
+            Self::Khz468_75 => Key::Speed468_75,
+            Self::Khz281_25 => Key::Speed281_25,
         }
     }
 
     pub fn to_engine(self) -> SpiSpeed {
         match self {
+            Self::Mhz60 => SpiSpeed::Mhz60,
+            Self::Mhz36 => SpiSpeed::Mhz36,
+            Self::Mhz30 => SpiSpeed::Mhz30,
             Self::Mhz18 => SpiSpeed::Mhz18,
+            Self::Mhz15 => SpiSpeed::Mhz15,
             Self::Mhz9 => SpiSpeed::Mhz9,
+            Self::Mhz7_5 => SpiSpeed::Mhz7_5,
             Self::Mhz4_5 => SpiSpeed::Mhz4_5,
+            Self::Mhz3_75 => SpiSpeed::Mhz3_75,
             Self::Mhz2_25 => SpiSpeed::Mhz2_25,
+            Self::Mhz1_875 => SpiSpeed::Mhz1_875,
             Self::Mhz1_125 => SpiSpeed::Mhz1_125,
+            Self::Khz937_5 => SpiSpeed::Khz937_5,
+            Self::Khz562_5 => SpiSpeed::Khz562_5,
+            Self::Khz468_75 => SpiSpeed::Khz468_75,
+            Self::Khz281_25 => SpiSpeed::Khz281_25,
         }
     }
 
     pub fn from_engine(speed: SpiSpeed) -> Self {
         match speed {
+            SpiSpeed::Mhz60 => Self::Mhz60,
+            SpiSpeed::Mhz36 => Self::Mhz36,
+            SpiSpeed::Mhz30 => Self::Mhz30,
             SpiSpeed::Mhz18 => Self::Mhz18,
+            SpiSpeed::Mhz15 => Self::Mhz15,
             SpiSpeed::Mhz9 => Self::Mhz9,
+            SpiSpeed::Mhz7_5 => Self::Mhz7_5,
             SpiSpeed::Mhz4_5 => Self::Mhz4_5,
+            SpiSpeed::Mhz3_75 => Self::Mhz3_75,
             SpiSpeed::Mhz2_25 => Self::Mhz2_25,
+            SpiSpeed::Mhz1_875 => Self::Mhz1_875,
             SpiSpeed::Mhz1_125 => Self::Mhz1_125,
+            SpiSpeed::Khz937_5 => Self::Khz937_5,
+            SpiSpeed::Khz562_5 => Self::Khz562_5,
+            SpiSpeed::Khz468_75 => Self::Khz468_75,
+            SpiSpeed::Khz281_25 => Self::Khz281_25,
         }
     }
 }
@@ -798,6 +877,47 @@ fn geometry_detail_rows(geometry: &ChipGeometry, lang: Lang) -> Vec<(String, Str
             (label("字宽", "Word width"), format!("{} B", org_bits / 8)),
             (label("地址位数", "Address bits"), address_bits.to_string()),
         ],
+        ChipGeometry::SpiEeprom25 {
+            page_size,
+            address_bytes,
+            a8_command,
+            chip_erase,
+        } => vec![
+            (label("页大小", "Page size"), format!("{page_size} B")),
+            (
+                label("地址字节", "Address bytes"),
+                address_bytes.to_string(),
+            ),
+            (label("A8 命令", "A8 command"), yesno(*a8_command)),
+            (label("支持整片擦除", "Chip erase"), yesno(*chip_erase)),
+        ],
+        ChipGeometry::SpiEeprom95 {
+            page_size,
+            address_bytes,
+            a8_command,
+        } => vec![
+            (label("页大小", "Page size"), format!("{page_size} B")),
+            (
+                label("地址字节", "Address bytes"),
+                address_bytes.to_string(),
+            ),
+            (label("A8 命令", "A8 command"), yesno(*a8_command)),
+        ],
+        ChipGeometry::DataFlash45 {
+            page_size,
+            page_address_bits,
+            full_erase,
+        } => vec![
+            (label("页大小", "Page size"), format!("{page_size} B")),
+            (
+                label("页地址位数", "Page address bits"),
+                page_address_bits.to_string(),
+            ),
+            (label("整片擦除", "Full erase"), yesno(*full_erase)),
+        ],
+        ChipGeometry::SwdArm { page_size } => {
+            vec![(label("页大小", "Page size"), format!("{page_size} B"))]
+        }
         ChipGeometry::SpiNand {
             page_size,
             oob_size,
@@ -866,6 +986,10 @@ fn geometry_sizes(geometry: &ChipGeometry) -> (u32, u32) {
             let size = u32::from((*org_bits / 8).max(1));
             (size, size)
         }
+        ChipGeometry::SpiEeprom25 { page_size, .. }
+        | ChipGeometry::SpiEeprom95 { page_size, .. }
+        | ChipGeometry::DataFlash45 { page_size, .. }
+        | ChipGeometry::SwdArm { page_size } => (*page_size, (*page_size).max(1)),
         ChipGeometry::Unsupported { .. } => (1, 1),
     }
 }
@@ -2156,6 +2280,23 @@ pub enum FillField {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FillMode {
+    Byte,
+    Word,
+    Random,
+}
+
+impl FillMode {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Byte => Self::Word,
+            Self::Word => Self::Random,
+            Self::Random => Self::Byte,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AutoStepChoice {
     IdCheck,
     Erase,
@@ -2168,11 +2309,13 @@ pub enum AutoStepChoice {
 pub struct FillDialogState {
     pub target: FillTarget,
     pub mode: RangeMode,
+    pub fill_mode: FillMode,
     pub offset_text: String,
     pub length_text: String,
     pub start_text: String,
     pub end_text: String,
     pub value_text: String,
+    pub word_text: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2861,10 +3004,10 @@ pub struct WorkbenchState {
     pub(crate) buffers_ready: bool,
     pub(crate) chips_loaded: bool,
     pub(crate) placeholder_device: DeviceInfo,
-    pub(crate) real_devices: [Vec<DeviceInfo>; 5],
-    pub(crate) listed: [bool; 5],
-    pub(crate) list_failed: [bool; 5],
-    pub(crate) list_failed_reason: [Option<Key>; 5],
+    pub(crate) real_devices: [Vec<DeviceInfo>; TransportChoice::COUNT],
+    pub(crate) listed: [bool; TransportChoice::COUNT],
+    pub(crate) list_failed: [bool; TransportChoice::COUNT],
+    pub(crate) list_failed_reason: [Option<Key>; TransportChoice::COUNT],
     pub(crate) pending_connect: Option<PendingConnect>,
     pub(crate) probe_slots: Vec<usize>,
     pub(crate) probe_waiting_list: Option<usize>,
@@ -3015,10 +3158,10 @@ impl WorkbenchState {
                 speeds: vec![SpeedOption::Mhz18],
                 default_speed: 0,
             },
-            real_devices: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
-            listed: [true, false, false, false, false],
-            list_failed: [false; 5],
-            list_failed_reason: [None; 5],
+            real_devices: std::array::from_fn(|_| Vec::new()),
+            listed: std::array::from_fn(|index| index == 0),
+            list_failed: [false; TransportChoice::COUNT],
+            list_failed_reason: [None; TransportChoice::COUNT],
             pending_connect: None,
             probe_slots: Vec::new(),
             probe_waiting_list: None,
@@ -4704,11 +4847,13 @@ impl WorkbenchState {
         self.overlay = Overlay::Fill(FillDialogState {
             target,
             mode: self.range_mode,
+            fill_mode: FillMode::Byte,
             offset_text: format!("0x{:X}", range.offset),
             length_text: format!("0x{:X}", range.len),
             start_text: format!("0x{:X}", range.offset),
             end_text: format!("0x{:X}", end),
             value_text: "FF".into(),
+            word_text: "FFFF".into(),
         });
         true
     }
@@ -4766,8 +4911,20 @@ impl WorkbenchState {
                 state.end_text = text;
                 Self::sync_fill_state(state, RangeMode::StartEnd);
             }
-            FillField::Value => state.value_text = text,
+            FillField::Value => match state.fill_mode {
+                FillMode::Byte => state.value_text = text,
+                FillMode::Word => state.word_text = text,
+                FillMode::Random => {}
+            },
         }
+        true
+    }
+
+    pub fn fill_dialog_toggle_fill_mode(&mut self) -> bool {
+        let Overlay::Fill(state) = &mut self.overlay else {
+            return false;
+        };
+        state.fill_mode = state.fill_mode.next();
         true
     }
 
@@ -4784,7 +4941,7 @@ impl WorkbenchState {
         true
     }
 
-    pub fn fill_dialog_target(&self) -> Option<(FillTarget, ByteRange, u8)> {
+    pub fn fill_dialog_target(&self) -> Option<(FillTarget, ByteRange, FillPattern)> {
         let Overlay::Fill(state) = &self.overlay else {
             return None;
         };
@@ -4795,15 +4952,20 @@ impl WorkbenchState {
         let range = parse_range_inputs_legacy(state.mode, first, second).ok()?;
         let limit = self.target_region_len(state.target)?;
         validate_range_legacy(range, limit, RangeWhat::FillRange).ok()?;
-        let value = parse_fill_byte(&state.value_text).ok()?;
-        Some((state.target, range, value))
+        let pattern = match state.fill_mode {
+            FillMode::Byte => FillPattern::Byte(parse_fill_byte(&state.value_text).ok()?),
+            FillMode::Word => FillPattern::Word(parse_fill_word(&state.word_text).ok()?),
+            FillMode::Random => FillPattern::Random,
+        };
+        let range = effective_fill_range(range, pattern, limit)?;
+        Some((state.target, range, pattern))
     }
 
     pub fn fill_dialog_apply(&mut self) -> bool {
         if !matches!(self.overlay, Overlay::Fill(_)) {
             return false;
         }
-        let Some((target, range, value)) = self.fill_dialog_target() else {
+        let Some((target, range, pattern)) = self.fill_dialog_target() else {
             self.overlay = Overlay::None;
             self.ui_local_error(UiError::fill(BufferEditError::InvalidInput));
             return true;
@@ -4817,15 +4979,20 @@ impl WorkbenchState {
             ),
         };
         self.overlay = Overlay::None;
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos() as u64)
+            .unwrap_or(0);
         match target.security {
             Some(index) => {
-                self.edit_security_fill(index, range, value);
+                self.edit_security_fill_pattern(index, range, pattern, seed);
             }
             None => {
                 self.send(omniprog_engine::Command::FillBuffer {
                     plane: target.plane,
                     range,
-                    value,
+                    pattern,
+                    seed,
                 });
             }
         }
@@ -5686,23 +5853,29 @@ impl WorkbenchState {
     }
 
     pub fn edit_security_fill(&mut self, index: usize, range: ByteRange, value: u8) -> bool {
+        self.edit_security_fill_pattern(index, range, FillPattern::Byte(value), 0)
+    }
+
+    pub fn edit_security_fill_pattern(
+        &mut self,
+        index: usize,
+        range: ByteRange,
+        pattern: FillPattern,
+        seed: u64,
+    ) -> bool {
         let Some(reg) = self.security_regs.get_mut(index) else {
             return false;
         };
         let Some(data) = reg.data.as_mut() else {
             return false;
         };
-        let len = data.len();
-        let start = (range.offset as usize).min(len);
-        let end = range
-            .offset
-            .checked_add(range.len)
-            .map(|v| (v as usize).min(len))
-            .unwrap_or(len);
-        if start >= end {
+        let Ok(filled) = omniprog_core::image::fill_pattern_bytes(data, range, pattern, seed)
+        else {
+            return false;
+        };
+        if filled.len == 0 {
             return false;
         }
-        data[start..end].fill(value);
         reg.modified = true;
         if self.tab == RegionTab::Security && self.security_index == index {
             self.sync_security_hex();
@@ -6279,7 +6452,8 @@ impl WorkbenchState {
                 self.send(omniprog_engine::Command::FillBuffer {
                     plane,
                     range: ByteRange::new(addr as u64, bytes as u64),
-                    value: 0xFF,
+                    pattern: FillPattern::Byte(0xFF),
+                    seed: 0,
                 });
                 self.sync_range_from_selection();
             }
@@ -6805,6 +6979,45 @@ pub(crate) fn parse_fill_byte(text: &str) -> Result<u8, ()> {
         return Err(());
     }
     u8::from_str_radix(value, 16).map_err(|_| ())
+}
+
+pub(crate) fn parse_fill_word(text: &str) -> Result<u16, ()> {
+    let trimmed = text.trim();
+    let value = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if value.is_empty() || value.len() > 4 || !value.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(());
+    }
+    u16::from_str_radix(value, 16).map_err(|_| ())
+}
+
+/// Validate a fill against the target plane and return the exact byte span
+/// modified (word fill aligns the start down to an even offset and fills
+/// `len / 2` words, matching the core buffer behavior).
+pub(crate) fn effective_fill_range(
+    range: ByteRange,
+    pattern: FillPattern,
+    limit: u64,
+) -> Option<ByteRange> {
+    range.validate(limit, "fill").ok()?;
+    if range.len == 0 {
+        return Some(range);
+    }
+    match pattern {
+        FillPattern::Byte(_) | FillPattern::Random => Some(range),
+        FillPattern::Word(_) => {
+            let start_aligned = range.offset & !1;
+            let words = range.len / 2;
+            if words == 0 {
+                return None;
+            }
+            let len = words * 2;
+            let end = start_aligned.checked_add(len)?;
+            (end <= limit).then(|| ByteRange::new(start_aligned, len))
+        }
+    }
 }
 
 pub(crate) fn parse_pattern_value(dword: bool, text: &str) -> Result<MemoryPattern, ()> {

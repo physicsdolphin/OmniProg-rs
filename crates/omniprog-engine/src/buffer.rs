@@ -10,7 +10,7 @@
 //! never receives a full-image clone per edit. See the crate-level "Known gaps
 //! / TODO" documentation for the remaining paged-storage work.
 
-use omniprog_core::image::ImageLayout;
+use omniprog_core::image::{FillPattern, ImageLayout};
 use omniprog_core::range::ByteRange;
 use std::sync::Arc;
 
@@ -116,7 +116,7 @@ pub enum WriteBufferSource {
         insert: bool,
     },
     Fill {
-        value: u8,
+        pattern: FillPattern,
     },
     CopiedFromRead,
 }

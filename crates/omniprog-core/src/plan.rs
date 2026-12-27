@@ -312,7 +312,11 @@ impl PlanPreview {
                     notes,
                 })
             }
-            ChipGeometry::I2cEeprom { page_size, .. } => {
+            ChipGeometry::I2cEeprom { page_size, .. }
+            | ChipGeometry::SpiEeprom25 { page_size, .. }
+            | ChipGeometry::SpiEeprom95 { page_size, .. }
+            | ChipGeometry::DataFlash45 { page_size, .. }
+            | ChipGeometry::SwdArm { page_size } => {
                 let pages = split_pages(target, u64::from(*page_size));
                 Ok(Self {
                     mode,

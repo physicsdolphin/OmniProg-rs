@@ -5,8 +5,8 @@
 
 use crate::buffer::{DualBuffer, ReadBuffer};
 use crate::bus::{
-    BusStats, MemoryPattern, Programmer, ProgrammerInfo, SpiChannelSetting, SpiChannelState,
-    SpiSpeed, SpiTrainingResult, SpiVcc, spi_channel_label,
+    BusStats, MemoryPattern, Programmer, ProgrammerInfo, SocketMode, SocketState,
+    SpiChannelSetting, SpiChannelState, SpiSpeed, SpiTrainingResult, SpiVcc, spi_channel_label,
 };
 use crate::control::{CancelToken, Phase, Progress};
 use crate::database::ChipDatabase;
@@ -459,6 +459,42 @@ impl ProgrammerSession {
         self.programmer.set_spi_speed(speed)
     }
 
+    pub fn supports_speed_index(&self) -> bool {
+        self.programmer.supports_speed_index()
+    }
+
+    pub fn speed_index_labels(&self) -> &'static [&'static str] {
+        self.programmer.speed_index_labels()
+    }
+
+    pub fn speed_index(&self) -> u8 {
+        self.programmer.speed_index()
+    }
+
+    pub fn set_speed_index(&mut self, index: u8) -> Result<()> {
+        self.programmer.set_speed_index(index)
+    }
+
+    pub fn read_chip_id(&mut self, chip: &ChipSpec) -> Result<Vec<u8>> {
+        self.programmer.read_chip_id(chip)
+    }
+
+    pub fn supports_fuse_lock(&self) -> bool {
+        self.programmer.supports_fuse_lock()
+    }
+
+    pub fn read_fuse_bytes(&mut self, chip: &ChipSpec, len: u8) -> Result<Vec<u8>> {
+        self.programmer.read_fuse_bytes(chip, len)
+    }
+
+    pub fn write_fuse_bytes(&mut self, chip: &ChipSpec, data: &[u8]) -> Result<()> {
+        self.programmer.write_fuse_bytes(chip, data)
+    }
+
+    pub fn write_lock_bytes(&mut self, chip: &ChipSpec, data: &[u8]) -> Result<()> {
+        self.programmer.write_lock_bytes(chip, data)
+    }
+
     pub fn supports_spi_channel_selection(&self) -> bool {
         self.programmer.supports_spi_channel_selection()
     }
@@ -469,6 +505,29 @@ impl ProgrammerSession {
 
     pub fn set_spi_channel(&mut self, setting: SpiChannelSetting) -> Result<()> {
         self.programmer.set_spi_channel(setting)
+    }
+
+    pub fn refresh_spi_channel_presence(
+        &mut self,
+        chip: Option<&ChipSpec>,
+    ) -> Result<Option<SpiChannelState>> {
+        self.programmer.refresh_spi_channel_presence(chip)
+    }
+
+    pub fn supports_socket_mode(&self) -> bool {
+        self.programmer.supports_socket_mode()
+    }
+
+    pub fn socket_state(&self) -> Option<SocketState> {
+        self.programmer.socket_state()
+    }
+
+    pub fn set_socket_mode(&mut self, mode: SocketMode) -> Result<()> {
+        self.programmer.set_socket_mode(mode)
+    }
+
+    pub fn refresh_socket_status(&mut self, chip: Option<&ChipSpec>) -> Result<SocketState> {
+        self.programmer.refresh_socket_status(chip)
     }
 
     pub fn supports_write_boost(&self) -> bool {
@@ -508,6 +567,21 @@ impl ProgrammerSession {
         let cancel = self.cancel.clone();
         self.programmer
             .train_spi_speed(chip, &cancel, log, progress)
+    }
+
+    pub fn supports_spi_speed_index_training(&self) -> bool {
+        self.programmer.supports_spi_speed_index_training()
+    }
+
+    pub fn train_spi_speed_index(
+        &mut self,
+        chip: &ChipSpec,
+        log: &mut dyn FnMut(String),
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<crate::bus::SpeedIndexTrainingResult> {
+        let cancel = self.cancel.clone();
+        self.programmer
+            .train_spi_speed_index(chip, &cancel, log, progress)
     }
 
     pub fn cancel_token(&self) -> CancelToken {
@@ -783,7 +857,7 @@ impl ProgrammerSession {
                     modify_options.verify = false;
                 }
                 for segment in segments {
-                    cancel.check()?;
+                    cancel.checkpoint()?;
                     let base = completed;
                     let seg_len = segment.len;
                     let overall = range.len.max(1);
@@ -793,18 +867,21 @@ impl ProgrammerSession {
                         } else {
                             (event.done as f64 / event.total as f64).clamp(0.0, 1.0)
                         };
-                        let done = base
+                        let mapped_done = base
                             .saturating_add((seg_len as f64 * frac).round() as u64)
                             .min(overall);
                         p(Progress {
                             phase: event.phase,
-                            done,
-                            total: range.len,
+                            // Keep the inner sub-operation/segment progress in
+                            // done/total for the small bar; the whole-chip bar
+                            // follows the mapped absolute offset below.
+                            done: event.done,
+                            total: event.total,
                             message: event.message,
                             offset: Some(
                                 range
                                     .offset
-                                    .saturating_add(done)
+                                    .saturating_add(mapped_done)
                                     .min(range.offset.saturating_add(range.len)),
                             ),
                             segment: Some(segment),
@@ -1027,8 +1104,8 @@ impl ProgrammerSession {
                             let done = stage_done(&event, source_base, source_span);
                             progress(Progress {
                                 phase: Phase::Copying,
-                                done,
-                                total,
+                                done: event.done,
+                                total: event.total,
                                 message: Some("读取源芯片".into()),
                                 offset: Some(done.min(range.len)),
                                 segment: event.segment,
@@ -1062,8 +1139,8 @@ impl ProgrammerSession {
                             let done = stage_done(&event, baseline_base, baseline_span);
                             progress(Progress {
                                 phase: Phase::Copying,
-                                done,
-                                total,
+                                done: event.done,
+                                total: event.total,
                                 message: Some("读取目标芯片基线".into()),
                                 offset: Some(done.min(range.len)),
                                 segment: event.segment,
@@ -1104,8 +1181,8 @@ impl ProgrammerSession {
                             let done = stage_done(&event, rmw_base, rmw_span);
                             progress(Progress {
                                 phase: Phase::Copying,
-                                done,
-                                total,
+                                done: event.done,
+                                total: event.total,
                                 message: Some("目标 RMW 差分写入".into()),
                                 offset: Some(done.min(range.len)),
                                 segment: event.segment,
@@ -1137,8 +1214,8 @@ impl ProgrammerSession {
                             let done = stage_done(&event, verify_base, verify_span);
                             progress(Progress {
                                 phase: Phase::Copying,
-                                done,
-                                total,
+                                done: event.done,
+                                total: event.total,
                                 message: Some("校验目标芯片".into()),
                                 offset: Some(done.min(range.len)),
                                 segment: event.segment,
@@ -1518,6 +1595,12 @@ impl ProgrammerSession {
                         .cloned()
                         .collect();
                     if candidates.is_empty() {
+                        // Detection is not limited to NOR: 25xx/95xx EEPROM and
+                        // AT45 DataFlash entries share the same 24-bit detect
+                        // result when their JEDEC/ID record is populated.
+                        candidates = db.by_jedec(jedec).into_iter().cloned().collect();
+                    }
+                    if candidates.is_empty() {
                         notes.push("JEDEC ID 不在数据库中，请手动选择或更新数据库".into());
                     }
                     if candidates.len() > 1 {
@@ -1558,20 +1641,34 @@ impl ProgrammerSession {
                 note: Some("芯片数据库缺少期望 ID".into()),
             });
         };
-        let detected = self.programmer.detect_memory()?;
-        let actual = match (detected.family, detected.id.as_deref()) {
-            (ChipFamily::SpiNor, Some(bytes)) if bytes.len() == 3 => [bytes[0], bytes[1], bytes[2]],
-            _ => {
-                let detail = if detected.notes.is_empty() {
-                    "未检测到 SPI NOR 芯片".to_string()
-                } else {
-                    detected.notes.join("; ")
-                };
-                return Err(Error::ChipMismatch(format!(
-                    "expected {:02X} {:02X} {:02X}, {detail}",
-                    expected[0], expected[1], expected[2]
-                )));
+        let direct = self.programmer.read_chip_id(chip);
+        let actual = match direct {
+            Ok(bytes) if bytes.len() >= 3 => [bytes[0], bytes[1], bytes[2]],
+            Ok(_) => {
+                return Err(Error::Protocol(
+                    "short chip ID response from high-level read-ID command".into(),
+                ));
             }
+            Err(Error::Unsupported(_)) => {
+                let detected = self.programmer.detect_memory()?;
+                match (detected.family, detected.id.as_deref()) {
+                    (ChipFamily::SpiNor, Some(bytes)) if bytes.len() == 3 => {
+                        [bytes[0], bytes[1], bytes[2]]
+                    }
+                    _ => {
+                        let detail = if detected.notes.is_empty() {
+                            "未检测到 SPI NOR 芯片".to_string()
+                        } else {
+                            detected.notes.join("; ")
+                        };
+                        return Err(Error::ChipMismatch(format!(
+                            "expected {:02X} {:02X} {:02X}, {detail}",
+                            expected[0], expected[1], expected[2]
+                        )));
+                    }
+                }
+            }
+            Err(err) => return Err(err),
         };
         if actual != expected {
             return Err(Error::ChipMismatch(format!(
@@ -1928,7 +2025,11 @@ fn rmw_progress_segment(chip: &ChipSpec, offset: u64, fallback: ByteRange) -> By
         return ByteRange::new(unit.offset, unit.len);
     }
     match &chip.geometry {
-        ChipGeometry::I2cEeprom { page_size, .. } => {
+        ChipGeometry::I2cEeprom { page_size, .. }
+        | ChipGeometry::SpiEeprom25 { page_size, .. }
+        | ChipGeometry::SpiEeprom95 { page_size, .. }
+        | ChipGeometry::DataFlash45 { page_size, .. }
+        | ChipGeometry::SwdArm { page_size } => {
             let size = u64::from(*page_size).max(1);
             let start = point / size * size;
             ByteRange::new(start, size.min(chip.size_bytes.saturating_sub(start)))
@@ -2028,6 +2129,14 @@ fn read_output(
                 &mut mapped,
             )?))
         }
+        ChipGeometry::SpiEeprom25 { .. }
+        | ChipGeometry::SpiEeprom95 { .. }
+        | ChipGeometry::DataFlash45 { .. }
+        | ChipGeometry::SwdArm { .. } => Err(Error::Unsupported(format!(
+            "{}: 当前编程器的原始协议不支持 {}，请使用 XTW-3 高级内存模式",
+            chip.name,
+            chip.family.label()
+        ))),
         ChipGeometry::SpiNand {
             page_size,
             oob_size,
@@ -2049,7 +2158,7 @@ fn read_output(
             let mut block_bad = false;
             let ppb = u64::from(geom.pages_per_block);
             for page_index in start_page..=last_page {
-                cancel.check()?;
+                cancel.checkpoint()?;
                 let block = page_index / ppb;
                 if block != current_block {
                     current_block = block;
@@ -2160,7 +2269,7 @@ fn read_nand_block(
     let mut corrected = 0u64;
     let first = block * u64::from(geom.pages_per_block);
     for index in 0..ppb {
-        cancel.check()?;
+        cancel.checkpoint()?;
         let data = nand.read_page(first + index as u64, true, cancel)?;
         if SpiNand::ecc_status(data.status) == 1 {
             corrected += 1;
@@ -2275,7 +2384,12 @@ pub fn differential_segments(chip: &ChipSpec, range: ByteRange) -> Result<Vec<By
                 }
             }
         }
-        ChipGeometry::I2cEeprom { .. } | ChipGeometry::Microwire { .. } => {
+        ChipGeometry::I2cEeprom { .. }
+        | ChipGeometry::Microwire { .. }
+        | ChipGeometry::SpiEeprom25 { .. }
+        | ChipGeometry::SpiEeprom95 { .. }
+        | ChipGeometry::DataFlash45 { .. }
+        | ChipGeometry::SwdArm { .. } => {
             segments.push(range);
         }
         ChipGeometry::Unsupported { reason } => return Err(Error::Unsupported(reason.clone())),
@@ -2410,10 +2524,14 @@ fn differential_clusters(
             }
             Ok(merge_and_clip(intervals, range))
         }
-        ChipGeometry::I2cEeprom { page_size, .. } => {
+        ChipGeometry::I2cEeprom { page_size, .. }
+        | ChipGeometry::SpiEeprom25 { page_size, .. }
+        | ChipGeometry::SpiEeprom95 { page_size, .. }
+        | ChipGeometry::DataFlash45 { page_size, .. }
+        | ChipGeometry::SwdArm { page_size } => {
             let page = u64::from(*page_size);
             if page == 0 {
-                return Err(Error::Protocol("I2C page size is zero".into()));
+                return Err(Error::Protocol("page size is zero".into()));
             }
             // Group changed bytes per page but keep the tight changed span
             // inside each page so a single-byte patch writes one byte.
@@ -2545,6 +2663,14 @@ fn modify_chip(
         ChipGeometry::Microwire { .. } => {
             modify_microwire(prog, chip, range, desired, mode, options, baseline, sink)
         }
+        ChipGeometry::SpiEeprom25 { .. }
+        | ChipGeometry::SpiEeprom95 { .. }
+        | ChipGeometry::DataFlash45 { .. }
+        | ChipGeometry::SwdArm { .. } => Err(Error::Unsupported(format!(
+            "{}: 当前编程器的原始协议不支持 {}，请使用 XTW-3 高级内存模式",
+            chip.name,
+            chip.family.label()
+        ))),
         ChipGeometry::SpiNand { .. } => modify_nand(
             prog,
             chip,
@@ -2648,7 +2774,7 @@ fn modify_memory_programmer(
                             }
                         }
                         for group in &groups {
-                            cancel.check()?;
+                            cancel.checkpoint()?;
                             let mut ep = |p: Progress| {
                                 progress(Progress {
                                     phase: Phase::Erasing,
@@ -2686,7 +2812,7 @@ fn modify_memory_programmer(
                                     ..progress_in_range(program_range, p)
                                 })
                             };
-                            cancel.check()?;
+                            cancel.checkpoint()?;
                             prog.write_memory(chip, program_range, &bytes, cancel, &mut wp)?;
                         }
                         report.bytes_written += plan
@@ -2773,7 +2899,7 @@ fn direct_skip_blank_memory_programmer(
                 ..progress_in_range(range, p)
             })
         };
-        cancel.check()?;
+        cancel.checkpoint()?;
         prog.write_memory(chip, program_range, &bytes, cancel, &mut wp)?;
     }
     report.bytes_written += total;
@@ -3374,7 +3500,7 @@ fn modify_nand(
     // Read every affected block before changing anything.
     let mut pages: Vec<(u64, Vec<u8>, Vec<u8>)> = Vec::with_capacity(blocks.len());
     for &block in &blocks {
-        cancel.check()?;
+        cancel.checkpoint()?;
         let bad = {
             let mut nand = SpiNand::new(prog, chip)?;
             nand.is_bad_block(block, cancel)?

@@ -110,9 +110,13 @@ accounted for below. New entry points live in `app.rs`, `model.rs` and
 
 ## Verification notes
 
-- `cargo test --workspace --locked` covers 258 tests across core, transport,
-  engine, testkit and workbench; workbench model tests drive the real engine
-  through explicit mock profiles and scripted providers.
+- `cargo test --workspace --locked` covers the workspace crates across core,
+  transport, engine, platform, testkit, CLI and workbench; workbench model tests
+  drive the real engine through explicit mock profiles and scripted providers.
+- Synced with `main` 0.2.0: new chip families, BIN/HEX/S-record/CAP/EEP image
+  loading, byte/word/random fill in the workbench dialog and engine, DWORD
+  pattern checks, new transports (Windows-only backends gated), and all 0.2.0
+  CLI commands are present on this branch.
 - Existing core, transport, CLI and testkit tests are unchanged by the UI port
   and continue to cover all operation, planning, protocol, range, database and
   CLI behavior from `main`.
@@ -125,6 +129,7 @@ accounted for below. New entry points live in `app.rs`, `model.rs` and
   scroll to the top. Regression tests cover each case.
 - Linux packaging (`.deb` + portable tar.gz), release-content checks, Xvfb GUI
   smoke startup and Chinese/English rendering were exercised on this branch.
-  Windows/macOS packaging scripts and their native GUI backends have CI build
-  jobs but still require validation on real Windows/macOS hosts; see
-  `README.md` limitations.
+  macOS packaging and the AppKit backend still require validation on a real
+  macOS host. Windows packaging is owned by `main` rather than this branch; the
+  cross-platform branch's Windows-only transport modules are `cfg(windows)`
+  gated and unsupported on Linux/macOS hosts.

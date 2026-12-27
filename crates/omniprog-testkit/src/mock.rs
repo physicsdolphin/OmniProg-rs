@@ -753,6 +753,15 @@ impl MockProgrammer {
                 max_spi_hz: 1_600_000,
                 i2c_ack_polling: false,
             },
+            ChipGeometry::SpiEeprom25 { .. }
+            | ChipGeometry::SpiEeprom95 { .. }
+            | ChipGeometry::DataFlash45 { .. }
+            | ChipGeometry::SwdArm { .. } => {
+                return Err(Error::Unsupported(format!(
+                    "Mock 暂不支持 {}",
+                    chip.family.label()
+                )));
+            }
             ChipGeometry::Unsupported { reason } => {
                 return Err(Error::Unsupported(reason.clone()));
             }

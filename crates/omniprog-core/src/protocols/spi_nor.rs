@@ -278,7 +278,7 @@ impl<'a> SpiNor<'a> {
             let mut pos = range.offset;
             let end = range.offset + range.len;
             while pos < end {
-                cancel.check()?;
+                cancel.checkpoint()?;
                 let len = (end - pos).min(CHUNK) as usize;
                 let cmd = this.command_with_address(CMD_READ, pos);
                 let data = this.prog.spi_transfer(&cmd, len)?;
@@ -313,7 +313,7 @@ impl<'a> SpiNor<'a> {
         let mut done = 0u64;
         self.with_address_mode(|this| {
             for page in pages {
-                cancel.check()?;
+                cancel.checkpoint()?;
                 if page.data.is_empty() || page.data.len() > this.page_size as usize {
                     return Err(Error::InvalidArgument(format!(
                         "page program length {} is invalid for page size {}",
@@ -379,7 +379,7 @@ impl<'a> SpiNor<'a> {
         let mut done = 0u64;
         self.with_address_mode(|this| {
             for unit in units {
-                cancel.check()?;
+                cancel.checkpoint()?;
                 let opcode = this.opcode_for_erase_size(unit.len).ok_or_else(|| {
                     Error::Unsupported(format!(
                         "no erase opcode for {} byte units on {}",

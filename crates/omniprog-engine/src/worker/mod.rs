@@ -260,8 +260,9 @@ impl Worker {
             Command::FillBuffer {
                 plane,
                 range,
-                value,
-            } => self.cmd_fill_buffer(plane, range, value),
+                pattern,
+                seed,
+            } => self.cmd_fill_buffer(plane, range, pattern, seed),
             Command::ClearBuffer { side } => self.cmd_clear_buffer(side),
             Command::Prepare { request } => self.cmd_prepare(request),
             Command::PreviewPlan { request } => self.cmd_preview_plan(request),

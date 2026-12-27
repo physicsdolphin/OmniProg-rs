@@ -1757,7 +1757,8 @@ fn buffer_edits_emit_revisioned_patches_instead_of_full_snapshots() {
         Command::FillBuffer {
             plane: BufferPlane::Main,
             range: ByteRange::new(0x20, 32),
-            value: 0xAA,
+            pattern: omniprog_core::image::FillPattern::Byte(0xAA),
+            seed: 0,
         },
         |event| matches!(event, Event::BufferUpdated { .. }),
     );
@@ -1778,6 +1779,66 @@ fn buffer_edits_emit_revisioned_patches_instead_of_full_snapshots() {
             ..
         }
     ));
+
+    // Word fill aligns an odd start down to an even offset and emits the
+    // concrete byte patch so the UI does not need pattern logic.
+    let word_fill = send_collect(
+        &engine,
+        Command::FillBuffer {
+            plane: BufferPlane::Main,
+            range: ByteRange::new(0x41, 4),
+            pattern: omniprog_core::image::FillPattern::Word(0x1234),
+            seed: 0,
+        },
+        |event| matches!(event, Event::BufferUpdated { .. }),
+    );
+    let update = word_fill
+        .iter()
+        .find_map(|event| match event {
+            Event::BufferUpdated { update } => Some(update),
+            _ => None,
+        })
+        .unwrap();
+    match &update.patches[0] {
+        BufferPatch::Data { offset, data, .. } => {
+            assert_eq!(*offset, 0x40);
+            assert_eq!(&**data, &[0x34, 0x12, 0x34, 0x12]);
+        }
+        other => panic!("expected data patch, got {other:?}"),
+    }
+    assert_eq!(
+        update.write_source,
+        omniprog_engine::WriteBufferSource::Fill {
+            pattern: omniprog_core::image::FillPattern::Word(0x1234),
+        }
+    );
+
+    // Random fill never produces 0xFF.
+    let random_fill = send_collect(
+        &engine,
+        Command::FillBuffer {
+            plane: BufferPlane::Main,
+            range: ByteRange::new(0x60, 24),
+            pattern: omniprog_core::image::FillPattern::Random,
+            seed: 0x1234_5678,
+        },
+        |event| matches!(event, Event::BufferUpdated { .. }),
+    );
+    let update = random_fill
+        .iter()
+        .find_map(|event| match event {
+            Event::BufferUpdated { update } => Some(update),
+            _ => None,
+        })
+        .unwrap();
+    match &update.patches[0] {
+        BufferPatch::Data { offset, data, .. } => {
+            assert_eq!(*offset, 0x60);
+            assert_eq!(data.len(), 24);
+            assert!(data.iter().all(|byte| *byte != 0xFF));
+        }
+        other => panic!("expected data patch, got {other:?}"),
+    }
 
     // Edit at the end clips without overflowing.
     let clip = send_collect(
@@ -1815,7 +1876,7 @@ fn buffer_edits_emit_revisioned_patches_instead_of_full_snapshots() {
         })
         .unwrap();
     assert_eq!(reset.0, BufferResetReason::CopiedReadToWrite);
-    assert_eq!(reset.1.revision, initial_revision + 4);
+    assert_eq!(reset.1.revision, initial_revision + 6);
 }
 
 // ---------------------------------------------------------------------------

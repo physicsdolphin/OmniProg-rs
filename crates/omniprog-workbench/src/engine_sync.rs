@@ -1079,20 +1079,12 @@ impl WorkbenchState {
         let infos: Vec<DeviceInfo> = devices
             .into_iter()
             .map(|entry| {
-                let (channels, speeds) = if backend == DriverBackend::Xtw5 {
-                    (
-                        vec![ChannelOption::Auto, ChannelOption::Ch0, ChannelOption::Ch1],
-                        vec![
-                            SpeedOption::Mhz18,
-                            SpeedOption::Mhz9,
-                            SpeedOption::Mhz4_5,
-                            SpeedOption::Mhz2_25,
-                            SpeedOption::Mhz1_125,
-                        ],
-                    )
+                let channels = if backend == DriverBackend::Xtw5 {
+                    vec![ChannelOption::Auto, ChannelOption::Ch0, ChannelOption::Ch1]
                 } else {
-                    (vec![ChannelOption::Spi1], vec![SpeedOption::Mhz18])
+                    vec![ChannelOption::Spi1]
                 };
+                let speeds = speed_options_for_backend(backend);
                 DeviceInfo {
                     target: DeviceTarget::Real {
                         backend,
@@ -4306,9 +4298,42 @@ fn clamp_shared_workspace(ws: &mut HexWorkspace, wlen: usize, rlen: usize) {
 }
 
 fn default_profile_for_backend(backend: DriverBackend) -> &'static str {
+    omniprog_transport::profiles_for_backend(backend)
+        .first()
+        .map(|profile| profile.id)
+        .unwrap_or("ch341a_3v3")
+}
+
+fn speed_options_for_backend(backend: DriverBackend) -> Vec<SpeedOption> {
     match backend {
-        DriverBackend::Xtw5 => "xtw5",
-        _ => "ch341a_3v3",
+        DriverBackend::Xtw5 => vec![
+            SpeedOption::Mhz18,
+            SpeedOption::Mhz9,
+            SpeedOption::Mhz4_5,
+            SpeedOption::Mhz2_25,
+            SpeedOption::Mhz1_125,
+        ],
+        DriverBackend::Xtw100 => vec![
+            SpeedOption::Mhz36,
+            SpeedOption::Mhz18,
+            SpeedOption::Mhz9,
+            SpeedOption::Mhz4_5,
+            SpeedOption::Mhz2_25,
+            SpeedOption::Mhz1_125,
+            SpeedOption::Khz562_5,
+            SpeedOption::Khz281_25,
+        ],
+        DriverBackend::Ch347 => vec![
+            SpeedOption::Mhz60,
+            SpeedOption::Mhz30,
+            SpeedOption::Mhz15,
+            SpeedOption::Mhz7_5,
+            SpeedOption::Mhz3_75,
+            SpeedOption::Mhz1_875,
+            SpeedOption::Khz937_5,
+            SpeedOption::Khz468_75,
+        ],
+        _ => vec![SpeedOption::Mhz18],
     }
 }
 
@@ -4332,6 +4357,11 @@ fn backend_slot(id: &str) -> Option<usize> {
         "libusb" => Some(TransportChoice::Libusb.index()),
         "wch" => Some(TransportChoice::Wch.index()),
         "xtw5" | "xtw-5" => Some(TransportChoice::Xtw5.index()),
+        "xtw100" | "xtw-100" | "xtw100pro" | "xtwpro" => Some(TransportChoice::Xtw100.index()),
+        "minproi" | "minpro-i" | "minpro_i" | "minpro" => Some(TransportChoice::MinproI.index()),
+        "ch347" | "ch347t" | "ch347f" | "ch347-wch" => Some(TransportChoice::Ch347.index()),
+        "xtw3" | "xtw-3" | "ch32v_msc" => Some(TransportChoice::Xtw3.index()),
+        "ezp2025" | "ezp-2025" | "ezp" => Some(TransportChoice::Ezp2025.index()),
         _ => None,
     }
 }
@@ -4431,13 +4461,18 @@ fn session_view_from(info: &DeviceSessionInfo) -> SessionView {
         vec![ChannelOption::Spi1]
     };
     let speeds = if info.capabilities.spi_speed {
-        vec![
-            SpeedOption::Mhz18,
-            SpeedOption::Mhz9,
-            SpeedOption::Mhz4_5,
-            SpeedOption::Mhz2_25,
-            SpeedOption::Mhz1_125,
-        ]
+        identity
+            .backend
+            .map(speed_options_for_backend)
+            .unwrap_or_else(|| {
+                vec![
+                    SpeedOption::Mhz18,
+                    SpeedOption::Mhz9,
+                    SpeedOption::Mhz4_5,
+                    SpeedOption::Mhz2_25,
+                    SpeedOption::Mhz1_125,
+                ]
+            })
     } else {
         vec![SpeedOption::Mhz18]
     };

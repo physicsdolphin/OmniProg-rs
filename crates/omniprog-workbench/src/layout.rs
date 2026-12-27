@@ -273,6 +273,7 @@ pub enum OverlayLayout {
         panel: Rect,
         title: Rect,
         mode: Rect,
+        pattern: Rect,
         target_hint: Rect,
         offset_label: Rect,
         offset: Rect,
@@ -684,6 +685,10 @@ impl Layout {
 
     pub fn fill_mode_at(&self, p: Point) -> bool {
         matches!(&self.overlay, OverlayLayout::Fill { mode, .. } if point_in(*mode, p))
+    }
+
+    pub fn fill_pattern_at(&self, p: Point) -> bool {
+        matches!(&self.overlay, OverlayLayout::Fill { pattern, .. } if point_in(*pattern, p))
     }
 
     pub fn fill_field_at(&self, p: Point) -> Option<crate::model::FillField> {
@@ -1461,6 +1466,7 @@ fn compute_overlay(size: Size, kind: OverlayKind, flags: &LayoutFlags) -> Overla
                 18.0,
             );
             let mode = mk_rect(panel.x() + 18.0, panel.y() + 64.0, 150.0, 26.0);
+            let pattern = mk_rect(mode.right() + 8.0, mode.y(), 190.0, 26.0);
             let col1_label_x = panel.x() + 18.0;
             let col1_edit_x = col1_label_x + 62.0;
             let edit_w = 190.0;
@@ -1499,6 +1505,7 @@ fn compute_overlay(size: Size, kind: OverlayKind, flags: &LayoutFlags) -> Overla
                 panel,
                 title,
                 mode,
+                pattern,
                 target_hint,
                 offset_label,
                 offset,

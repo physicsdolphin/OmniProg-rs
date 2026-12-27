@@ -13,8 +13,8 @@ use crate::i18n::{FileUiError, Key, LogMsg, Severity, UiError, tr};
 use crate::layout::{self, Layout, LayoutFlags, OverlayKind, RectExt};
 use crate::menu::{AppMenu, MenuEvent};
 use crate::model::{
-    Action, AutoStepChoice, Config, FillField, OpKind, Overlay, RangeMode, RegionTab, TICK_MS,
-    Tool, TransportChoice, UiAction, WorkbenchState,
+    Action, AutoStepChoice, Config, FillField, FillMode, OpKind, Overlay, RangeMode, RegionTab,
+    TICK_MS, Tool, TransportChoice, UiAction, WorkbenchState,
 };
 use crate::paint::{self, HoverTarget, PaintState};
 use crate::platform::{self, ButtonStyle};
@@ -1497,7 +1497,10 @@ fn sync_widgets(
         security: !overlay_open
             && state.tab == RegionTab::Security
             && state.security_register_count() > 0,
-        fill: matches!(state.overlay, Overlay::Fill(_)),
+        fill: matches!(
+            &state.overlay,
+            Overlay::Fill(dialog) if dialog.fill_mode != FillMode::Random
+        ),
         fill_offset_length: matches!(
             &state.overlay,
             Overlay::Fill(dialog) if dialog.mode == RangeMode::OffsetLength
@@ -1819,14 +1822,19 @@ fn sync_widgets(
 
     // ---- fill / pattern overlay native values ---------------------------
     if let Overlay::Fill(dialog) = &state.overlay {
+        let value_text = match dialog.fill_mode {
+            FillMode::Byte => dialog.value_text.as_str(),
+            FillMode::Word => dialog.word_text.as_str(),
+            FillMode::Random => dialog.value_text.as_str(),
+        };
         for (widget, text) in [
-            (&mut w.fill_offset, &dialog.offset_text),
-            (&mut w.fill_length, &dialog.length_text),
-            (&mut w.fill_start, &dialog.start_text),
-            (&mut w.fill_end, &dialog.end_text),
-            (&mut w.fill_value, &dialog.value_text),
+            (&mut w.fill_offset, dialog.offset_text.as_str()),
+            (&mut w.fill_length, dialog.length_text.as_str()),
+            (&mut w.fill_start, dialog.start_text.as_str()),
+            (&mut w.fill_end, dialog.end_text.as_str()),
+            (&mut w.fill_value, value_text),
         ] {
-            if widget.text()? != *text {
+            if widget.text()? != text {
                 widget.set_text(text)?;
             }
         }
@@ -2960,6 +2968,10 @@ impl MainModel {
                 self.state.fill_dialog_toggle_mode();
                 return Ok(true);
             }
+            if layout.fill_pattern_at(p) {
+                self.state.fill_dialog_toggle_fill_mode();
+                return Ok(true);
+            }
             if layout.overlay_info_at(p) {
                 self.state.toggle_confirm_details();
                 return Ok(true);
@@ -3169,6 +3181,9 @@ fn compute_hover(
             _ => {
                 if layout.fill_mode_at(p) {
                     return HoverTarget::FillMode;
+                }
+                if layout.fill_pattern_at(p) {
+                    return HoverTarget::FillPattern;
                 }
                 if layout.overlay_info_at(p) {
                     return HoverTarget::OverlayInfo;

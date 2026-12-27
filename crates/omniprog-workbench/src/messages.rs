@@ -1899,18 +1899,35 @@ pub fn engine_message_text(lang: Lang, id: MessageId, params: &Params) -> String
         }
         BufferFilled => {
             let value = uint(params, "value").unwrap_or(0);
+            let pattern = params
+                .get("pattern")
+                .and_then(ParamValue::as_text)
+                .unwrap_or("byte");
             let (offset, len) = params
                 .get("range")
                 .and_then(ParamValue::as_range)
                 .map(|r| (r.offset, r.len))
                 .unwrap_or((0, 0));
             let end = offset.saturating_add(len);
-            if zh {
-                format!("已填充写入缓冲：0x{offset:X}..0x{end:X}，{len} 字节，填充值 0x{value:02X}")
-            } else {
-                format!(
+            match (pattern, zh) {
+                ("word", true) => format!(
+                    "已填充写入缓冲：0x{offset:X}..0x{end:X}，{len} 字节，字填充值 0x{value:04X}（小端）"
+                ),
+                ("word", false) => format!(
+                    "Filled write buffer: 0x{offset:X}..0x{end:X}, {len} bytes, word value 0x{value:04X} (little-endian)"
+                ),
+                ("random", true) => {
+                    format!("已填充写入缓冲：0x{offset:X}..0x{end:X}，{len} 字节，随机非 0xFF 填充")
+                }
+                ("random", false) => format!(
+                    "Filled write buffer: 0x{offset:X}..0x{end:X}, {len} bytes, random non-0xFF fill"
+                ),
+                (_, true) => format!(
+                    "已填充写入缓冲：0x{offset:X}..0x{end:X}，{len} 字节，填充值 0x{value:02X}"
+                ),
+                (_, false) => format!(
                     "Filled write buffer: 0x{offset:X}..0x{end:X}, {len} bytes, fill value 0x{value:02X}"
-                )
+                ),
             }
         }
         BufferEditFailed => {
@@ -3281,9 +3298,21 @@ pub fn write_buffer_source_text(lang: Lang, source: &omniprog_engine::WriteBuffe
             Lang::Zh => "粘贴".into(),
             Lang::En => "Paste".into(),
         },
-        Src::Fill { value } => match lang {
-            Lang::Zh => format!("填充 0x{value:02X}"),
-            Lang::En => format!("Fill 0x{value:02X}"),
+        Src::Fill { pattern } => match (lang, pattern) {
+            (Lang::Zh, omniprog_core::image::FillPattern::Byte(value)) => {
+                format!("填充 0x{value:02X}")
+            }
+            (Lang::En, omniprog_core::image::FillPattern::Byte(value)) => {
+                format!("Fill 0x{value:02X}")
+            }
+            (Lang::Zh, omniprog_core::image::FillPattern::Word(value)) => {
+                format!("字填充 0x{value:04X}")
+            }
+            (Lang::En, omniprog_core::image::FillPattern::Word(value)) => {
+                format!("Word fill 0x{value:04X}")
+            }
+            (Lang::Zh, omniprog_core::image::FillPattern::Random) => "随机填充".into(),
+            (Lang::En, omniprog_core::image::FillPattern::Random) => "Random fill".into(),
         },
         Src::CopiedFromRead => match lang {
             Lang::Zh => "从读出缓冲复制".into(),

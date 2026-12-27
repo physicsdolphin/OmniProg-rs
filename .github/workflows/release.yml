@@ -1,9 +1,13 @@
-name: Release
+name: Release (Linux/macOS workbench)
+
+# Windows (WinUI 3/reactor) releases are published from `main` on `vX.Y.Z` tags.
+# This cross-platform branch owns Linux/Qt and macOS/AppKit releases on
+# `vX.Y.Z-cross` tags so the two packaging pipelines stay independent.
 
 on:
   push:
     tags:
-      - "v*"
+      - "v*-cross"
 
 permissions:
   contents: write
@@ -17,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -49,12 +53,13 @@ jobs:
         shell: bash
         run: |
           version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
-          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
-            echo "Tag ${GITHUB_REF_NAME} does not match workspace version v${version}" >&2
+          tag_version="${GITHUB_REF_NAME%-cross}"
+          if [ "${GITHUB_REF_NAME}" != "v${version}-cross" ] || [ "${tag_version}" != "v${version}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match workspace version v${version}-cross" >&2
             exit 1
           fi
           echo "VERSION=${version}" >> "$GITHUB_ENV"
-          echo "Releasing OmniProg-rs ${version}"
+          echo "Releasing OmniProg-rs ${version} (Linux/macOS workbench)"
 
       - name: Validate public chip database
         run: python -I tools/build_chip_db.py --check data/chips_imported.tsv
@@ -83,18 +88,6 @@ jobs:
         run: |
           python3 -I tools/check_release.py dist/release/*.tar.gz dist/release/*.deb \
             --exe omniprog-workbench --exe omniprog
-
-      - name: Package Windows release
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./tools/package-windows.ps1 -Version $env:VERSION
-
-      - name: Verify Windows release artifacts
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          python -I tools/check_release.py dist/release/*.zip `
-            --exe omniprog-workbench.exe --exe omniprog.exe
 
       - name: Package macOS release
         if: runner.os == 'macOS'
@@ -137,19 +130,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          notes="OmniProg-rs ${GITHUB_REF_NAME} — native cross-platform builds.
+          version="${GITHUB_REF_NAME%-cross}"
+          version="${version#v}"
+          notes="OmniProg-rs v${version} — Linux and macOS workbench builds.
 
-          Native Winio GUI backends: WinUI 3 on Windows, Qt 6 on Linux, AppKit on macOS.
-          The CLI uses the same engine on every platform.
+          Native Winio GUI backends: Qt 6 on Linux, AppKit on macOS. The CLI uses the
+          same engine on every platform and carries the synced 0.2.0 core/transport
+          feature set (Windows-only USB driver backends are gated on non-Windows hosts).
+
+          Windows x64/ARM64 releases (WinUI 3/reactor app) are built separately from
+          the main branch under the v${version} tag.
 
           Packages are unsigned (macOS artifacts are ad-hoc signed). Source builds and
           packages require platform toolchains/dependencies as documented in README.md.
 
-          Windows requires the Microsoft Windows App Runtime for the WinUI 3 backend;
-          WebView2 is not used. Linux packages link Qt 6 dynamically and recommend
-          fonts-noto-cjk for Chinese text.
-
-          XTW-5 firmware is not included. Obtain firmware from the hardware vendor.
+          Linux packages link Qt 6 dynamically and recommend fonts-noto-cjk for Chinese
+          text. XTW-5 firmware is not included. Obtain firmware from the hardware vendor.
 
           Source code for this release: https://github.com/physicsdolphin/OmniProg-rs/tree/${GITHUB_REF_NAME}"
           printf '%s\n' "$notes" > release-notes.md
@@ -157,5 +153,5 @@ jobs:
             dist/release/* \
             --draft \
             --verify-tag \
-            --title "OmniProg-rs ${GITHUB_REF_NAME}" \
+            --title "OmniProg-rs v${version} (Linux/macOS)" \
             --notes-file release-notes.md

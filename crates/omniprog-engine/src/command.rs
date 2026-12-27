@@ -8,6 +8,7 @@ use crate::buffer::{BufferPlane, BufferSide};
 use crate::token::OperationToken;
 use crate::types::{MockProfile, MutationRequest, PatternCheckRequest};
 use omniprog_core::bus::{MemoryPattern, SpiChannelSetting, SpiSpeed, SpiVcc};
+use omniprog_core::image::FillPattern;
 use omniprog_core::model::ChipFamily;
 use omniprog_core::range::ByteRange;
 use omniprog_transport::DriverBackend;
@@ -130,7 +131,8 @@ pub enum Command {
     FillBuffer {
         plane: BufferPlane,
         range: ByteRange,
-        value: u8,
+        pattern: FillPattern,
+        seed: u64,
     },
     /// Reset the write buffer (`Some(Write)`), clear the read-buffer coverage
     /// (`Some(Read)`) or both (`None`). Never touches chip contents.

@@ -8,7 +8,7 @@ use crate::event::{BufferResetReason, TokenInvalidationReason};
 use crate::message::{MessageId, Params};
 use omniprog_core::buffer::BufferDiff;
 use omniprog_core::error::Error;
-use omniprog_core::image::ImageLayout;
+use omniprog_core::image::{FillPattern, ImageLayout};
 use omniprog_core::range::ByteRange;
 use std::path::Path;
 use std::sync::Arc;
@@ -340,7 +340,13 @@ impl Worker {
         );
     }
 
-    pub(crate) fn cmd_fill_buffer(&mut self, plane: BufferPlane, range: ByteRange, value: u8) {
+    pub(crate) fn cmd_fill_buffer(
+        &mut self,
+        plane: BufferPlane,
+        range: ByteRange,
+        pattern: FillPattern,
+        seed: u64,
+    ) {
         let Some(buffers) = self.buffers.as_ref() else {
             self.emit_buffer_error(
                 MessageId::BufferEditFailed,
@@ -382,45 +388,71 @@ impl Worker {
                 .as_mut()
                 .expect("buffers checked")
                 .write_buffer_mut()
-                .fill(range, value),
-            BufferPlane::Spare => {
-                let data = vec![value; range.len as usize];
-                self.buffers
-                    .as_mut()
-                    .expect("buffers checked")
-                    .write_buffer_mut()
-                    .write_spare(range.offset, &data)
+                .fill_pattern(range, pattern, seed),
+            BufferPlane::Spare => self
+                .buffers
+                .as_mut()
+                .expect("buffers checked")
+                .write_buffer_mut()
+                .fill_spare_pattern(range, pattern, seed),
+        };
+        let filled = match result {
+            Ok(filled) => filled,
+            Err(err) => {
+                let error = EngineError::from_core(
+                    MessageId::BufferEditFailed,
+                    Params::new()
+                        .with_text("plane", plane_name(plane))
+                        .with_range("range", range),
+                    &err,
+                );
+                self.emit_error(error);
+                return;
             }
         };
-        if let Err(err) = result {
-            let error = EngineError::from_core(
-                MessageId::BufferEditFailed,
-                Params::new()
-                    .with_text("plane", plane_name(plane))
-                    .with_range("range", range),
-                &err,
-            );
-            self.emit_error(error);
-            return;
-        }
-        self.write_source = WriteBufferSource::Fill { value };
+        let patch = match pattern {
+            FillPattern::Byte(value) => {
+                BufferPatch::fill(BufferSide::Write, plane, filled.offset, filled.len, value)
+            }
+            FillPattern::Word(_) | FillPattern::Random => {
+                let buffers = self.buffers.as_ref().expect("buffers checked");
+                let source = match plane {
+                    BufferPlane::Main => buffers.write_buffer().main(),
+                    BufferPlane::Spare => buffers.write_buffer().spare(),
+                };
+                let start = (filled.offset as usize).min(source.len());
+                let end = start.saturating_add(filled.len as usize).min(source.len());
+                BufferPatch::data(
+                    BufferSide::Write,
+                    plane,
+                    filled.offset,
+                    source[start..end].to_vec(),
+                )
+            }
+        };
+        self.write_source = WriteBufferSource::Fill { pattern };
         self.buffer_revision = self.buffer_revision.wrapping_add(1);
         self.revoke_tokens(TokenInvalidationReason::BufferChanged);
-        self.emit_buffer_update(vec![BufferPatch::fill(
-            BufferSide::Write,
-            plane,
-            range.offset,
-            range.len,
-            value,
-        )]);
-        self.emit_log(
-            LogLevel::Info,
-            MessageId::BufferFilled,
-            Params::new()
-                .with_text("plane", plane_name(plane))
-                .with_range("range", range)
-                .with_u64("value", u64::from(value)),
-        );
+        self.emit_buffer_update(vec![patch]);
+        let mut params = Params::new()
+            .with_text("plane", plane_name(plane))
+            .with_range("range", filled);
+        match pattern {
+            FillPattern::Byte(value) => {
+                params = params
+                    .with_text("pattern", "byte")
+                    .with_u64("value", u64::from(value));
+            }
+            FillPattern::Word(value) => {
+                params = params
+                    .with_text("pattern", "word")
+                    .with_u64("value", u64::from(value));
+            }
+            FillPattern::Random => {
+                params = params.with_text("pattern", "random");
+            }
+        }
+        self.emit_log(LogLevel::Info, MessageId::BufferFilled, params);
     }
 
     pub(crate) fn cmd_clear_buffer(&mut self, side: Option<BufferSide>) {
