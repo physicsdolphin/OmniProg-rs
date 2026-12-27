@@ -921,7 +921,7 @@ pub fn parse_srec(text: &str) -> Result<Vec<IhexSegment>> {
         if kind == b'0' || kind == b'5' || kind == b'6' {
             continue;
         }
-        if matches!(kind, b'7' | b'8' | b'9') {
+        if matches!(kind, b'7'..=b'9') {
             saw_terminator = true;
             break;
         }
