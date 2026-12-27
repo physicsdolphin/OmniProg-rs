@@ -690,26 +690,27 @@ fn auto_probe_walks_backends_sequentially_with_legacy_skip_lines() {
         .iter()
         .position(|line| line == "自动探测: 未找到可用实机设备，回退到 Mock 模拟器")
         .expect("fallback line");
-    let expected_logs: Vec<&str> = if cfg!(windows) {
+    let stack = omniprog_transport::usb_stack_label();
+    let expected_logs: Vec<String> = if cfg!(windows) {
         vec![
-            "自动探测: 依次尝试 CH341A (WinUSB) / CH341A (libusb) / CH341A (WCH 驱动) / XTW-5 (WinUSB) / XTW100 (libusb-win32) / Minpro-I (libusb-win32) / CH347 (WCH 驱动) / XTW-3 (U盘模式) / EZP2025 (HID) 并连接一次",
-            "自动探测 CH341A (WinUSB): 跳过（驱动未就绪）",
-            "自动探测 CH341A (libusb): 跳过（USB 访问受阻）",
-            "自动探测 CH341A (WCH 驱动): 未找到设备",
-            "自动探测 XTW-5 (WinUSB): 跳过（未找到设备）",
-            "自动探测 XTW100 (libusb-win32): 未找到设备",
-            "自动探测 Minpro-I (libusb-win32): 未找到设备",
-            "自动探测 CH347 (WCH 驱动): 未找到设备",
-            "自动探测 XTW-3 (U盘模式): 未找到设备",
-            "自动探测 EZP2025 (HID): 未找到设备",
-            "自动探测: 未找到可用实机设备，回退到 Mock 模拟器",
+            "自动探测: 依次尝试 CH341A (WinUSB) / CH341A (libusb) / CH341A (WCH 驱动) / XTW-5 (WinUSB) / XTW100 (libusb-win32) / Minpro-I (libusb-win32) / CH347 (WCH 驱动) / XTW-3 (U盘模式) / EZP2025 (HID) 并连接一次".to_string(),
+            "自动探测 CH341A (WinUSB): 跳过（驱动未就绪）".to_string(),
+            "自动探测 CH341A (libusb): 跳过（USB 访问受阻）".to_string(),
+            "自动探测 CH341A (WCH 驱动): 未找到设备".to_string(),
+            "自动探测 XTW-5 (WinUSB): 跳过（未找到设备）".to_string(),
+            "自动探测 XTW100 (libusb-win32): 未找到设备".to_string(),
+            "自动探测 Minpro-I (libusb-win32): 未找到设备".to_string(),
+            "自动探测 CH347 (WCH 驱动): 未找到设备".to_string(),
+            "自动探测 XTW-3 (U盘模式): 未找到设备".to_string(),
+            "自动探测 EZP2025 (HID): 未找到设备".to_string(),
+            "自动探测: 未找到可用实机设备，回退到 Mock 模拟器".to_string(),
         ]
     } else {
         vec![
-            "自动探测: 依次尝试 CH341A (usbfs) / XTW-5 (usbfs) 并连接一次",
-            "自动探测 CH341A (usbfs): 跳过（驱动未就绪）",
-            "自动探测 XTW-5 (usbfs): 跳过（未找到设备）",
-            "自动探测: 未找到可用实机设备，回退到 Mock 模拟器",
+            format!("自动探测: 依次尝试 CH341A ({stack}) / XTW-5 ({stack}) 并连接一次"),
+            format!("自动探测 CH341A ({stack}): 跳过（驱动未就绪）"),
+            format!("自动探测 XTW-5 ({stack}): 跳过（未找到设备）"),
+            "自动探测: 未找到可用实机设备，回退到 Mock 模拟器".to_string(),
         ]
     };
     assert_eq!(&logs[start..=fallback], expected_logs.as_slice());
@@ -773,26 +774,27 @@ fn auto_probe_all_empty_lists_report_no_device_and_fallback_english() {
             line == "Auto detect: no physical device found; falling back to Mock simulator"
         })
         .expect("fallback line");
-    let expected_logs: Vec<&str> = if cfg!(windows) {
+    let stack = omniprog_transport::usb_stack_label();
+    let expected_logs: Vec<String> = if cfg!(windows) {
         vec![
-            "Auto detect: try CH341A (WinUSB) / CH341A (libusb) / CH341A (WCH) / XTW-5 (WinUSB) / XTW100 (libusb-win32) / Minpro-I (libusb-win32) / CH347 (WCH) / XTW-3 (USB drive) / EZP2025 (HID) once",
-            "Auto Detect CH341A (WinUSB): no device found",
-            "Auto Detect CH341A (libusb): no device found",
-            "Auto Detect CH341A (WCH): no device found",
-            "Auto Detect XTW-5 (WinUSB): no device found",
-            "Auto Detect XTW100 (libusb-win32): no device found",
-            "Auto Detect Minpro-I (libusb-win32): no device found",
-            "Auto Detect CH347 (WCH): no device found",
-            "Auto Detect XTW-3 (USB drive): no device found",
-            "Auto Detect EZP2025 (HID): no device found",
-            "Auto detect: no physical device found; falling back to Mock simulator",
+            "Auto detect: try CH341A (WinUSB) / CH341A (libusb) / CH341A (WCH) / XTW-5 (WinUSB) / XTW100 (libusb-win32) / Minpro-I (libusb-win32) / CH347 (WCH) / XTW-3 (USB drive) / EZP2025 (HID) once".to_string(),
+            "Auto Detect CH341A (WinUSB): no device found".to_string(),
+            "Auto Detect CH341A (libusb): no device found".to_string(),
+            "Auto Detect CH341A (WCH): no device found".to_string(),
+            "Auto Detect XTW-5 (WinUSB): no device found".to_string(),
+            "Auto Detect XTW100 (libusb-win32): no device found".to_string(),
+            "Auto Detect Minpro-I (libusb-win32): no device found".to_string(),
+            "Auto Detect CH347 (WCH): no device found".to_string(),
+            "Auto Detect XTW-3 (USB drive): no device found".to_string(),
+            "Auto Detect EZP2025 (HID): no device found".to_string(),
+            "Auto detect: no physical device found; falling back to Mock simulator".to_string(),
         ]
     } else {
         vec![
-            "Auto detect: try CH341A (usbfs) / XTW-5 (usbfs) once",
-            "Auto Detect CH341A (usbfs): no device found",
-            "Auto Detect XTW-5 (usbfs): no device found",
-            "Auto detect: no physical device found; falling back to Mock simulator",
+            format!("Auto detect: try CH341A ({stack}) / XTW-5 ({stack}) once"),
+            format!("Auto Detect CH341A ({stack}): no device found"),
+            format!("Auto Detect XTW-5 ({stack}): no device found"),
+            "Auto detect: no physical device found; falling back to Mock simulator".to_string(),
         ]
     };
     assert_eq!(&logs[start..=fallback], expected_logs.as_slice());
@@ -930,17 +932,18 @@ fn auto_probe_failed_open_skips_reason_and_connects_next_backend() {
         .iter()
         .position(|line| line.starts_with("自动探测: 依次尝试"))
         .unwrap();
-    let expected = if cfg!(windows) {
+    let stack = omniprog_transport::usb_stack_label();
+    let expected: Vec<String> = if cfg!(windows) {
         vec![
-            "自动探测: 依次尝试 CH341A (WinUSB) / CH341A (libusb) / CH341A (WCH 驱动) / XTW-5 (WinUSB) / XTW100 (libusb-win32) / Minpro-I (libusb-win32) / CH347 (WCH 驱动) / XTW-3 (U盘模式) / EZP2025 (HID) 并连接一次",
-            "自动探测 CH341A (WinUSB): 跳过（未找到设备）",
-            "自动探测 CH341A (libusb): 连接成功",
+            "自动探测: 依次尝试 CH341A (WinUSB) / CH341A (libusb) / CH341A (WCH 驱动) / XTW-5 (WinUSB) / XTW100 (libusb-win32) / Minpro-I (libusb-win32) / CH347 (WCH 驱动) / XTW-3 (U盘模式) / EZP2025 (HID) 并连接一次".to_string(),
+            "自动探测 CH341A (WinUSB): 跳过（未找到设备）".to_string(),
+            "自动探测 CH341A (libusb): 连接成功".to_string(),
         ]
     } else {
         vec![
-            "自动探测: 依次尝试 CH341A (usbfs) / XTW-5 (usbfs) 并连接一次",
-            "自动探测 CH341A (usbfs): 跳过（未找到设备）",
-            "自动探测 XTW-5 (usbfs): 连接成功",
+            format!("自动探测: 依次尝试 CH341A ({stack}) / XTW-5 ({stack}) 并连接一次"),
+            format!("自动探测 CH341A ({stack}): 跳过（未找到设备）"),
+            format!("自动探测 XTW-5 ({stack}): 连接成功"),
         ]
     };
     assert_eq!(&logs[start..start + 3], expected.as_slice());
