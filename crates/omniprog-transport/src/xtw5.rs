@@ -1256,6 +1256,7 @@ fn firmware_spi_read_chunk(firmware: &str) -> usize {
         || firmware.ends_with(".8S")
         || firmware.ends_with(".8R")
         || firmware.ends_with(".8C")
+        || firmware.ends_with(".8D")
     {
         8192
     } else if firmware.ends_with(".6K") {
@@ -1280,6 +1281,7 @@ fn firmware_spi_write_chunk(firmware: &str) -> usize {
         || firmware.ends_with(".8S")
         || firmware.ends_with(".8R")
         || firmware.ends_with(".8C")
+        || firmware.ends_with(".8D")
     {
         7936
     } else {
@@ -1299,6 +1301,7 @@ fn firmware_supports_write_boost(firmware: &str) -> bool {
         || firmware.ends_with(".8C")
         || firmware.ends_with(".8K")
         || firmware.ends_with(".8P")
+        || firmware.ends_with(".8D")
 }
 
 /// v15+ firmware implements custom command 0x3C for 4 KiB/32 KiB/64 KiB
@@ -1312,6 +1315,7 @@ fn firmware_supports_sector_erase(firmware: &str) -> bool {
         || firmware.ends_with(".8C")
         || firmware.ends_with(".8K")
         || firmware.ends_with(".8P")
+        || firmware.ends_with(".8D")
 }
 
 /// v16 `.8R` firmware implements custom command 0x3D to enable/disable
@@ -1324,6 +1328,7 @@ fn firmware_supports_read_boost(firmware: &str) -> bool {
         || firmware.ends_with(".8C")
         || firmware.ends_with(".8K")
         || firmware.ends_with(".8P")
+        || firmware.ends_with(".8D")
 }
 
 /// v17 `.8C` firmware implements custom command 0x3E for MCU-internal
@@ -1335,6 +1340,7 @@ fn firmware_supports_fast_verify(firmware: &str) -> bool {
         || firmware.ends_with(".8L")
         || firmware.ends_with(".8X")
         || firmware.ends_with(".8P")
+        || firmware.ends_with(".8D")
 }
 
 /// v18 `.8K` firmware implements custom command 0x3F for MCU-internal
@@ -1345,6 +1351,7 @@ fn firmware_supports_fast_blank_check(firmware: &str) -> bool {
         || firmware.ends_with(".8L")
         || firmware.ends_with(".8X")
         || firmware.ends_with(".8P")
+        || firmware.ends_with(".8D")
 }
 
 /// v19 `.8P` firmware accepts an explicit channel byte in 0x3C/0x3E/0x3F and
@@ -1354,6 +1361,7 @@ fn firmware_supports_channel_extensions(firmware: &str) -> bool {
         || firmware.ends_with(".8X")
         || firmware.ends_with(".8N")
         || firmware.ends_with(".8L")
+        || firmware.ends_with(".8D")
 }
 
 /// v19 `.8P` firmware generalizes 0x3F to byte/DWORD patterns and reports
@@ -1363,6 +1371,7 @@ fn firmware_supports_fast_pattern_check(firmware: &str) -> bool {
         || firmware.ends_with(".8X")
         || firmware.ends_with(".8N")
         || firmware.ends_with(".8L")
+        || firmware.ends_with(".8D")
 }
 
 /// v19 `.8P` firmware exposes the internal write error latch via command 0x40.
@@ -1371,18 +1380,22 @@ fn firmware_supports_write_status(firmware: &str) -> bool {
         || firmware.ends_with(".8X")
         || firmware.ends_with(".8N")
         || firmware.ends_with(".8L")
+        || firmware.ends_with(".8D")
 }
 
 /// v20 `.8X` firmware implements custom command 0x41 for raw SPI transfers
 /// (used by SPI NOR security-register read/program/erase).
 fn firmware_supports_raw_spi(firmware: &str) -> bool {
-    firmware.ends_with(".8X") || firmware.ends_with(".8N") || firmware.ends_with(".8L")
+    firmware.ends_with(".8X")
+        || firmware.ends_with(".8N")
+        || firmware.ends_with(".8L")
+        || firmware.ends_with(".8D")
 }
 
 /// v21 `.8N` firmware extends raw SPI command 0x41 with large TX/RX transfers
 /// (NAND page main+spare data) prepared through command 0x42.
 fn firmware_supports_raw_spi_large(firmware: &str) -> bool {
-    firmware.ends_with(".8N") || firmware.ends_with(".8L")
+    firmware.ends_with(".8N") || firmware.ends_with(".8L") || firmware.ends_with(".8D")
 }
 
 /// Firmware whose 0x3A handler really takes speed codes 6 and 7 (562.5 kHz
@@ -1396,7 +1409,7 @@ fn firmware_supports_raw_spi_large(firmware: &str) -> bool {
 /// lifts the init/reconfigure clamps so codes 6/7 persist. Add the marker of
 /// any further qualifying build to `LOW_SPEED_MARKERS`.
 fn firmware_supports_low_spi_speed(firmware: &str) -> bool {
-    const LOW_SPEED_MARKERS: [&str; 1] = ["8L"];
+    const LOW_SPEED_MARKERS: [&str; 2] = ["8L", "8D"];
     firmware
         .rsplit('.')
         .next()
@@ -3954,6 +3967,7 @@ mod tests {
             assert!(!firmware_supports_low_spi_speed(firmware), "{firmware}");
         }
         assert!(firmware_supports_low_spi_speed("XTW5F-1.1.3.8L"));
+        assert!(firmware_supports_low_spi_speed("XTW5F-1.1.3.8D"));
 
         let steps = spi_speed_steps_for(false);
         assert_eq!(steps.len(), SpiSpeed::XTW5_UNIVERSAL_STEPS);
@@ -4057,6 +4071,7 @@ mod tests {
         assert_eq!(firmware_spi_read_chunk("XTW5F-1.1.3.8W"), 8192);
         assert_eq!(firmware_spi_read_chunk("XTW5F-1.1.3.8K"), 8192);
         assert_eq!(firmware_spi_read_chunk("XTW5F-1.1.3.8P"), 8192);
+        assert_eq!(firmware_spi_read_chunk("XTW5F-1.1.3.8D"), 8192);
         assert_eq!(firmware_spi_read_chunk("XTW5F-1.1.3.6K"), 6144);
         assert_eq!(firmware_spi_read_chunk("XTW5F-1.1.3.R0"), 4096);
         assert_eq!(firmware_spi_read_chunk("XTW5F-1.1.5.R1"), 4096);
@@ -4072,6 +4087,7 @@ mod tests {
         assert_eq!(firmware_spi_write_chunk("XTW5F-1.1.3.8W"), 7936);
         assert_eq!(firmware_spi_write_chunk("XTW5F-1.1.3.8K"), 7936);
         assert_eq!(firmware_spi_write_chunk("XTW5F-1.1.3.8P"), 7936);
+        assert_eq!(firmware_spi_write_chunk("XTW5F-1.1.3.8D"), 7936);
         assert_eq!(firmware_spi_write_chunk("XTW5F-1.1.3.6K"), 1024);
         assert_eq!(firmware_spi_write_chunk("XTW5F-1.1.3.R0"), 1024);
         assert_eq!(firmware_spi_write_chunk("BOOT-0.1.2-XTW5"), 1024);
@@ -4088,6 +4104,7 @@ mod tests {
         assert!(firmware_supports_write_boost("XTW5F-1.1.3.8B"));
         assert!(firmware_supports_write_boost("XTW5F-1.1.3.8K"));
         assert!(firmware_supports_write_boost("XTW5F-1.1.3.8P"));
+        assert!(firmware_supports_write_boost("XTW5F-1.1.3.8D"));
         assert!(!firmware_supports_write_boost("XTW5F-1.1.3.8W"));
         assert!(!firmware_supports_write_boost("XTW5F-1.1.3.R0"));
         assert!(!firmware_supports_write_boost("BOOT-0.1.2-XTW5"));
@@ -4109,6 +4126,7 @@ mod tests {
         assert!(firmware_supports_read_boost("XTW5F-1.1.3.8R"));
         assert!(firmware_supports_read_boost("XTW5F-1.1.3.8K"));
         assert!(firmware_supports_read_boost("XTW5F-1.1.3.8P"));
+        assert!(firmware_supports_read_boost("XTW5F-1.1.3.8D"));
         assert!(!firmware_supports_read_boost("XTW5F-1.1.3.8S"));
         assert!(!firmware_supports_read_boost("XTW5F-1.1.3.8B"));
         assert!(!firmware_supports_read_boost("XTW5F-1.1.3.8W"));
