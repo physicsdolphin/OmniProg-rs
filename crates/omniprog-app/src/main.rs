@@ -1367,6 +1367,12 @@ impl OmniProgApp {
             message: message.to_string(),
             severity,
         });
+        if self.log_follow {
+            self.log_scroll_pending = true;
+        }
+        if self.detail_follow {
+            self.detail_scroll_pending = true;
+        }
     }
 
     fn local_error(&mut self, title: &str, message: &str) {
@@ -2539,7 +2545,8 @@ impl OmniProgApp {
         let previous = self.log_metrics;
         let max_offset = (metrics.extent_height - metrics.viewport_height).max(0.0);
         let at_bottom = metrics.vertical_offset >= max_offset - 2.0;
-        if metrics.vertical_offset + 2.0 < previous.vertical_offset {
+        let programmatic_follow = self.log_follow && self.log_scroll_pending;
+        if metrics.vertical_offset + 2.0 < previous.vertical_offset && !programmatic_follow {
             self.log_follow = false;
             self.log_scroll_pending = false;
         }
@@ -2562,7 +2569,8 @@ impl OmniProgApp {
         let previous = self.detail_metrics;
         let max_offset = (metrics.extent_height - metrics.viewport_height).max(0.0);
         let at_bottom = metrics.vertical_offset >= max_offset - 2.0;
-        if metrics.vertical_offset + 2.0 < previous.vertical_offset {
+        let programmatic_follow = self.detail_follow && self.detail_scroll_pending;
+        if metrics.vertical_offset + 2.0 < previous.vertical_offset && !programmatic_follow {
             self.detail_follow = false;
             self.detail_scroll_pending = false;
         }
@@ -8917,34 +8925,34 @@ impl Component for OmniProgApp {
                 .children(auto_children),
         );
         let mut root_rows: Vec<GridLength> = Vec::new();
-        let mut root_children: Vec<View> = Vec::new();
+        let mut root_children: Vec<KeyedView> = Vec::new();
         let mut next_row = 0i32;
         if self.info.is_some() {
             root_rows.push(GridLength::Auto);
-            root_children.push(info_bar.grid_row(next_row).into());
+            root_children.push(keyed("root-info", info_bar.grid_row(next_row)));
             next_row += 1;
         }
         root_rows.push(GridLength::Auto);
-        root_children.push(menu_bar.grid_row(next_row).into());
+        root_children.push(keyed("root-menu", menu_bar.grid_row(next_row)));
         next_row += 1;
         root_rows.push(GridLength::Auto);
-        root_children.push(toolbar.grid_row(next_row).into());
+        root_children.push(keyed("root-toolbar", toolbar.grid_row(next_row)));
         next_row += 1;
         if self.auto_panel_open {
             root_rows.push(GridLength::Auto);
-            root_children.push(auto_bar.grid_row(next_row).into());
+            root_children.push(keyed("root-auto", auto_bar.grid_row(next_row)));
             next_row += 1;
         }
         root_rows.push(GridLength::STAR);
-        root_children.push(main_grid.grid_row(next_row).into());
+        root_children.push(keyed("root-main", main_grid.grid_row(next_row)));
         next_row += 1;
         root_rows.push(GridLength::Auto);
-        root_children.push(status_bar.grid_row(next_row).into());
+        root_children.push(keyed("root-status", status_bar.grid_row(next_row)));
         let root = Grid::new()
             .rows(root_rows)
             .row_spacing(5.0)
             .margin(Thickness::new(8.0, 0.0, 8.0, 8.0))
-            .children(root_children);
+            .keyed_children(root_children);
 
         let dialog_tones = dialog_button_overrides(dark);
         let with_dialog = if let Some(path) = &self.xtw_firmware_confirm {
