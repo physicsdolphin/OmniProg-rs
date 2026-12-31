@@ -1319,10 +1319,10 @@ fn raw_erase_commands(log: &[Vec<u8>]) -> Vec<(u8, Option<u64>)> {
     log.iter()
         .filter_map(|transaction| {
             let opcode = *transaction.first()?;
-            if !matches!(opcode, 0x20 | 0x52 | 0xD8 | 0xC7) {
+            if !matches!(opcode, 0x20 | 0x52 | 0xD8 | 0xC7 | 0x60 | 0x62) {
                 return None;
             }
-            let address = if opcode == 0xC7 || transaction.len() < 4 {
+            let address = if matches!(opcode, 0xC7 | 0x60 | 0x62) || transaction.len() < 4 {
                 None
             } else {
                 Some(
@@ -1698,6 +1698,178 @@ fn raw_differential_rmw_erases_only_units_needing_0_to_1_and_restores_outside() 
             "RMW must restore bytes outside the target range inside erased units"
         );
     }
+}
+
+#[test]
+fn pm25lq512b_whole_chip_erase_uses_chip_erase_and_upper_half_uses_32k_block() {
+    let db = ChipDatabase::bundled().unwrap();
+    let chip = db
+        .by_jedec([0x7F, 0x9D, 0x20])
+        .into_iter()
+        .find(|c| c.family == ChipFamily::SpiNor && c.name.eq_ignore_ascii_case("Pm25LQ512B"))
+        .cloned()
+        .expect("Pm25LQ512B in bundled database");
+    assert_eq!(chip.size_bytes, 65536);
+
+    // Whole-chip erase must take the dedicated chip-erase path (like
+    // NeoProgrammer) rather than a single 0xD8 block command.
+    let mut mock = MockProgrammer::for_chip(&chip).unwrap();
+    mock.fill_pattern();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut session = ProgrammerSession::new(Box::new(RecordingProgrammer {
+        inner: mock,
+        spi_log: Arc::clone(&log),
+    }));
+    let outcome = session.erase(
+        &chip,
+        ByteRange::full(chip.size_bytes),
+        OperationOptions::default(),
+        &mut noop,
+    );
+    let report = outcome.into_result().unwrap();
+    assert_eq!(report.bytes_erased, chip.size_bytes);
+    let commands = raw_erase_commands(&log.lock().unwrap());
+    assert!(
+        commands.contains(&(0xC7, None)),
+        "whole-chip erase must issue 0xC7: {commands:?}"
+    );
+    assert!(
+        !commands
+            .iter()
+            .any(|(opcode, _)| matches!(opcode, 0x20 | 0x52 | 0xD8)),
+        "whole-chip erase must not fall back to block erase: {commands:?}"
+    );
+    let mut after = DualBuffer::new(ImageLayout::for_chip(&chip).unwrap()).unwrap();
+    read_all(&mut session, &chip, &mut after);
+    assert!(after.read_buffer().main().iter().all(|b| *b == 0xFF));
+
+    // Partial erase of the upper 32 KiB must send 0xD8 at 0x8000 and leave
+    // the lower 32 KiB intact.
+    let mut mock = MockProgrammer::for_chip(&chip).unwrap();
+    mock.fill_pattern();
+    let lower_before = mock.as_spi_nor().unwrap().memory[..0x8000].to_vec();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut session = ProgrammerSession::new(Box::new(RecordingProgrammer {
+        inner: mock,
+        spi_log: Arc::clone(&log),
+    }));
+    let upper = ByteRange::new(0x8000, 0x8000);
+    session
+        .erase(&chip, upper, OperationOptions::default(), &mut noop)
+        .into_result()
+        .unwrap();
+    assert_eq!(
+        raw_erase_commands(&log.lock().unwrap()),
+        vec![(0xD8, Some(0x8000))]
+    );
+    let mut after = DualBuffer::new(ImageLayout::for_chip(&chip).unwrap()).unwrap();
+    read_all(&mut session, &chip, &mut after);
+    assert_eq!(
+        &after.read_buffer().main()[..0x8000],
+        lower_before.as_slice()
+    );
+    assert!(
+        after.read_buffer().main()[0x8000..]
+            .iter()
+            .all(|b| *b == 0xFF)
+    );
+}
+
+#[test]
+fn whole_chip_erase_falls_back_to_blocks_when_chip_erase_is_ignored() {
+    let chip = spi_nor_chip(64 * 1024, 32768, false);
+    let mut mock = MockProgrammer::for_chip(&chip).unwrap();
+    mock.fill_pattern();
+    mock.as_spi_nor_mut().unwrap().ignore_chip_erase = true;
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut session = ProgrammerSession::new(Box::new(RecordingProgrammer {
+        inner: mock,
+        spi_log: Arc::clone(&log),
+    }));
+    session
+        .erase(
+            &chip,
+            ByteRange::full(chip.size_bytes),
+            OperationOptions::default(),
+            &mut noop,
+        )
+        .into_result()
+        .unwrap();
+    let commands = raw_erase_commands(&log.lock().unwrap());
+    assert!(commands.contains(&(0x62, None)), "{commands:?}");
+    assert!(commands.contains(&(0x60, None)), "{commands:?}");
+    assert!(commands.contains(&(0xC7, None)), "{commands:?}");
+    assert!(
+        commands.contains(&(0x52, Some(0))) && commands.contains(&(0x52, Some(0x8000))),
+        "ignored chip erase must fall back to block erase: {commands:?}"
+    );
+    let mut after = DualBuffer::new(ImageLayout::for_chip(&chip).unwrap()).unwrap();
+    read_all(&mut session, &chip, &mut after);
+    assert!(after.read_buffer().main().iter().all(|b| *b == 0xFF));
+}
+
+#[test]
+fn public_overlay_selects_chip_specific_block_erase_opcode() {
+    let db = ChipDatabase::bundled().unwrap();
+    let chip = db
+        .search("A25L032", Some(ChipFamily::SpiNor))
+        .into_iter()
+        .find(|c| c.jedec_id == Some([0x37, 0x30, 0x16]) && c.size_bytes == 4 * 1024 * 1024)
+        .cloned()
+        .expect("AMIC A25L032 in public overlay");
+    let mut mock = MockProgrammer::for_chip(&chip).unwrap();
+    mock.fill_pattern();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut session = ProgrammerSession::new(Box::new(RecordingProgrammer {
+        inner: mock,
+        spi_log: Arc::clone(&log),
+    }));
+    let target = ByteRange::new(0x10000, 0x10000);
+    session
+        .erase(&chip, target, OperationOptions::default(), &mut noop)
+        .into_result()
+        .unwrap();
+    assert_eq!(
+        raw_erase_commands(&log.lock().unwrap()),
+        vec![(0x52, Some(0x10000))],
+        "A25L032 uses 0x52 for 64 KiB block erase, not 0xD8"
+    );
+}
+
+#[test]
+fn graded_boot_block_layout_erases_exact_small_block() {
+    let db = ChipDatabase::bundled().unwrap();
+    let chip = db
+        .search("EN25B10T", Some(ChipFamily::SpiNor))
+        .into_iter()
+        .find(|c| c.jedec_id == Some([0x1C, 0x20, 0x11]) && c.size_bytes == 131072)
+        .cloned()
+        .expect("EON EN25B10T in public overlay");
+    let mut mock = MockProgrammer::for_chip(&chip).unwrap();
+    mock.fill_pattern();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut session = ProgrammerSession::new(Box::new(RecordingProgrammer {
+        inner: mock,
+        spi_log: Arc::clone(&log),
+    }));
+    let target = ByteRange::new(0x1F000, 0x1000);
+    session
+        .erase(&chip, target, OperationOptions::default(), &mut noop)
+        .into_result()
+        .unwrap();
+    assert_eq!(
+        raw_erase_commands(&log.lock().unwrap()),
+        vec![(0xD8, Some(0x1F000))],
+        "graded layout must erase the exact last 4 KiB boot block"
+    );
+    let mut after = DualBuffer::new(ImageLayout::for_chip(&chip).unwrap()).unwrap();
+    read_all(&mut session, &chip, &mut after);
+    let data = after.read_buffer().main();
+    assert!(data[0x1F000..].iter().all(|b| *b == 0xFF));
+    assert!(
+        data[..0x1F000].iter().any(|b| *b != 0xFF),
+        "erasing one boot block must not wipe the rest of the chip"
+    );
 }
 
 #[test]

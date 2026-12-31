@@ -6,8 +6,8 @@
 
 use crate::error::{Error, Result};
 use crate::model::{
-    ChipFamily, ChipGeometry, ChipSpec, EraseMap, FourByteStyle, I2cHighAddress, NorAddressing,
-    Voltage,
+    ChipFamily, ChipGeometry, ChipSpec, EraseBand, EraseMap, EraseOp, FourByteStyle,
+    I2cHighAddress, NorAddressing, Voltage,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -615,6 +615,41 @@ fn merge_group(group: Vec<ChipSpec>) -> ChipSpec {
         .unwrap_or(0);
     let mut base = group[base_idx].clone();
 
+    // Legacy IMSProg.Dat stores only a generic 64 KiB erase block for SPI NOR
+    // and infers 0xD8 from the size. Prefer the public overlay's real erase
+    // geometry (32 KiB D8, 64 KiB 0x52/0xDC, chip-erase support, ...), unless
+    // the legacy entry carries an explicit datasheet erase correction.
+    if base.family == ChipFamily::SpiNor
+        && !base
+            .metadata
+            .iter()
+            .any(|line| line.starts_with("手册校正: erase "))
+    {
+        let base_model = normalize_key_part(strip_voltage_annotation(&base.name));
+        let public_candidates: Vec<&ChipSpec> = group
+            .iter()
+            .filter(|c| {
+                c.family == ChipFamily::SpiNor
+                    && c.source
+                        .split(" + ")
+                        .any(|part| part.trim() == "公开芯片资料")
+                    && matches!(
+                        &c.geometry,
+                        ChipGeometry::SpiNor { erase_ops, .. } if !erase_ops.is_empty()
+                    )
+            })
+            .collect();
+        let chosen = public_candidates
+            .iter()
+            .find(|c| normalize_key_part(strip_voltage_annotation(&c.name)) == base_model)
+            .or_else(|| public_candidates.first())
+            .copied();
+        if let Some(chosen) = chosen {
+            base.geometry = chosen.geometry.clone();
+            base.writable = chosen.writable;
+        }
+    }
+
     // If the preferred entry carries a decorative voltage suffix such as
     // "W25Q256JW(1.8V)" and another alias in the same JEDEC group has the
     // clean model name, use the clean spelling for the combined entry.
@@ -803,6 +838,26 @@ fn apply_corrections(chips: &mut [ChipSpec], bytes: &[u8]) -> Result<()> {
                 "jedec" => jedec_token(chip.jedec_id),
                 "size" => chip.size_bytes.to_string(),
                 "voltage" => voltage_token(chip.voltage).to_string(),
+                "erase" => match &chip.geometry {
+                    ChipGeometry::SpiNor {
+                        erase_map,
+                        erase_ops,
+                        ..
+                    } => {
+                        let bands = erase_map.bands();
+                        if bands.len() == 1
+                            && bands[0].start == 0
+                            && bands[0].unit_size * bands[0].count == chip.size_bytes
+                            && erase_ops.len() == 1
+                            && erase_ops[0].size == bands[0].unit_size
+                        {
+                            format!("{}:{}", bands[0].unit_size, erase_ops[0].opcode)
+                        } else {
+                            "-".into()
+                        }
+                    }
+                    _ => "-".into(),
+                },
                 other => {
                     return Err(Error::Database(format!(
                         "corrections line {}: unknown field {other:?}",
@@ -841,6 +896,41 @@ fn apply_corrections(chips: &mut [ChipSpec], bytes: &[u8]) -> Result<()> {
                     chip.voltage = new;
                     old != new
                 }
+                "erase" => {
+                    let (unit, opcode) = parse_erase_spec(replacement).map_err(|e| {
+                        Error::Database(format!("corrections line {}: {e}", line_no + 1))
+                    })?;
+                    match &mut chip.geometry {
+                        ChipGeometry::SpiNor {
+                            erase_map,
+                            erase_ops,
+                            ..
+                        } => {
+                            if unit == 0
+                                || chip.size_bytes == 0
+                                || !chip.size_bytes.is_multiple_of(unit)
+                            {
+                                return Err(Error::Database(format!(
+                                    "corrections line {}: erase unit {unit} does not divide chip size {}",
+                                    line_no + 1,
+                                    chip.size_bytes
+                                )));
+                            }
+                            let new_map = EraseMap::uniform(chip.size_bytes, unit)?;
+                            let new_ops = vec![EraseOp { size: unit, opcode }];
+                            let changed = *erase_map != new_map || *erase_ops != new_ops;
+                            *erase_map = new_map;
+                            *erase_ops = new_ops;
+                            changed
+                        }
+                        _ => {
+                            return Err(Error::Database(format!(
+                                "corrections line {}: erase correction requires SPI NOR geometry",
+                                line_no + 1
+                            )));
+                        }
+                    }
+                }
                 _ => unreachable!(),
             };
             if changed {
@@ -853,6 +943,29 @@ fn apply_corrections(chips: &mut [ChipSpec], bytes: &[u8]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn parse_erase_spec(raw: &str) -> Result<(u64, u8)> {
+    let (unit_text, opcode_text) = raw
+        .split_once(':')
+        .ok_or_else(|| Error::Database(format!("invalid erase spec {raw:?}")))?;
+    let unit = unit_text
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| Error::Database(format!("invalid erase unit {unit_text:?}")))?;
+    let opcode_text = opcode_text.trim();
+    let opcode = if let Some(hex) = opcode_text
+        .strip_prefix("0x")
+        .or_else(|| opcode_text.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16)
+    } else {
+        opcode_text.parse::<u64>()
+    }
+    .map_err(|_| Error::Database(format!("invalid erase opcode {opcode_text:?}")))?;
+    let opcode = u8::try_from(opcode)
+        .map_err(|_| Error::Database(format!("erase opcode {opcode} out of range")))?;
+    Ok((unit, opcode))
 }
 
 fn parse_hex_id(raw: &str) -> Result<Option<[u8; 3]>> {
@@ -952,22 +1065,74 @@ fn parse_imported_geometry(
                     )));
                 }
             };
-            let block = arg_u64(args, "block")?;
-            let opcode = arg_u64(args, "op")?;
-            if opcode > 255 {
-                return Err(Error::Database(format!(
-                    "invalid NOR erase opcode {opcode}"
-                )));
-            }
             let chip_erase = arg_u64(args, "chip_erase")? != 0;
-            let erase_map = EraseMap::uniform(size, block)?;
-            let erase_ops = if opcode == 0 {
-                Vec::new()
+            let (erase_map, erase_ops) = if let Some(bands_text) = arg_value(args, "bands") {
+                let mut bands = Vec::new();
+                for part in bands_text.split(';').filter(|part| !part.is_empty()) {
+                    let fields: Vec<&str> = part.split(':').collect();
+                    if fields.len() != 3 {
+                        return Err(Error::Database(format!("invalid NOR erase band {part:?}")));
+                    }
+                    let parse = |text: &str| -> Result<u64> {
+                        text.parse::<u64>().map_err(|_| {
+                            Error::Database(format!("invalid NOR erase band number {text:?}"))
+                        })
+                    };
+                    bands.push(EraseBand {
+                        start: parse(fields[0])?,
+                        unit_size: parse(fields[1])?,
+                        count: parse(fields[2])?,
+                    });
+                }
+                let erase_map = EraseMap::from_bands(bands, size)?;
+                let ops_text = arg_value(args, "ops")
+                    .ok_or_else(|| Error::Database("NOR bands geometry is missing ops".into()))?;
+                let mut erase_ops = Vec::new();
+                for part in ops_text.split(';').filter(|part| !part.is_empty()) {
+                    let Some((size_text, opcode_text)) = part.split_once(':') else {
+                        return Err(Error::Database(format!("invalid NOR erase op {part:?}")));
+                    };
+                    let op_size = size_text.parse::<u64>().map_err(|_| {
+                        Error::Database(format!("invalid NOR erase op size {size_text:?}"))
+                    })?;
+                    let opcode = opcode_text.parse::<u64>().map_err(|_| {
+                        Error::Database(format!("invalid NOR erase opcode {opcode_text:?}"))
+                    })?;
+                    if opcode == 0 || opcode > 255 || op_size == 0 {
+                        return Err(Error::Database(format!("invalid NOR erase op {part:?}")));
+                    }
+                    erase_ops.push(EraseOp {
+                        size: op_size,
+                        opcode: opcode as u8,
+                    });
+                }
+                for band in erase_map.bands() {
+                    if !erase_ops.iter().any(|op| op.size == band.unit_size) {
+                        return Err(Error::Database(format!(
+                            "NOR erase map unit {} has no erase opcode",
+                            band.unit_size
+                        )));
+                    }
+                }
+                (erase_map, erase_ops)
             } else {
-                vec![crate::model::EraseOp {
-                    size: block,
-                    opcode: opcode as u8,
-                }]
+                let block = arg_u64(args, "block")?;
+                let opcode = arg_u64(args, "op")?;
+                if opcode > 255 {
+                    return Err(Error::Database(format!(
+                        "invalid NOR erase opcode {opcode}"
+                    )));
+                }
+                let erase_map = EraseMap::uniform(size, block)?;
+                let erase_ops = if opcode == 0 {
+                    Vec::new()
+                } else {
+                    vec![crate::model::EraseOp {
+                        size: block,
+                        opcode: opcode as u8,
+                    }]
+                };
+                (erase_map, erase_ops)
             };
             ChipGeometry::SpiNor {
                 page_size: page_size as u32,
@@ -1402,6 +1567,41 @@ mod tests {
         assert_eq!(alts[0].jedec_id, Some([0xEF, 0x30, 0x18]));
         assert!(alts[0].aliases().contains(&"EPCQ128A"));
 
+        // PMC/PFLASH PM25LQ512B shares JEDEC 7F9D20 with Pm25LD512(C) and
+        // uses 32 KiB D8 erase blocks, not the 64 KiB default in legacy tables.
+        let pm25 = db
+            .by_jedec([0x7F, 0x9D, 0x20])
+            .into_iter()
+            .find(|c| c.family == ChipFamily::SpiNor && c.name.eq_ignore_ascii_case("Pm25LQ512B"))
+            .expect("Pm25LQ512B");
+        assert_eq!(pm25.size_bytes, 65536);
+        match &pm25.geometry {
+            ChipGeometry::SpiNor {
+                erase_map,
+                erase_ops,
+                chip_erase,
+                ..
+            } => {
+                assert_eq!(
+                    erase_map.bands(),
+                    &[crate::model::EraseBand {
+                        start: 0,
+                        unit_size: 32768,
+                        count: 2
+                    }]
+                );
+                assert_eq!(
+                    erase_ops.as_slice(),
+                    &[EraseOp {
+                        size: 32768,
+                        opcode: 0xD8
+                    }]
+                );
+                assert!(chip_erase);
+            }
+            other => panic!("unexpected Pm25LQ512B geometry: {other:?}"),
+        }
+
         // Eon EN25D16 shares 1C3015 with EN25Q16; ESMT F25L004A shares
         // 8C2013 with the public F25L04P entry.
         let en25 = db.search("EN25D16", Some(ChipFamily::SpiNor));
@@ -1570,5 +1770,154 @@ mod tests {
     #[test]
     fn malformed_database_rejected() {
         assert!(ChipDatabase::parse(&[0u8; 10], "bad").is_err());
+    }
+
+    #[test]
+    fn public_erase_geometry_overrides_generic_legacy_64k_default() {
+        let db = ChipDatabase::bundled().unwrap();
+        let cases = [
+            // name, jedec, size, unit, opcode, chip_erase
+            ("Pm25LQ512B", [0x7F, 0x9D, 0x20], 65536, 32768, 0xD8, true),
+            ("Pm25LQ010B", [0x7F, 0x9D, 0x21], 131072, 32768, 0xD8, true),
+            ("Pm25LV010", [0x7F, 0x9D, 0x7C], 131072, 32768, 0xD8, true),
+            ("M25P128", [0x20, 0x20, 0x18], 16777216, 262144, 0xD8, true),
+            ("GD25D05C", [0xC8, 0x40, 0x10], 65536, 32768, 0x52, true),
+            ("MX25L512E", [0xC2, 0x20, 0x10], 65536, 65536, 0x52, true),
+            ("AT25F512B", [0x1F, 0x65, 0x00], 65536, 32768, 0x52, true),
+            (
+                "MX25L25635F",
+                [0xC2, 0x20, 0x19],
+                33554432,
+                65536,
+                0xDC,
+                true,
+            ),
+            ("W25Q256FV", [0xEF, 0x40, 0x19], 33554432, 65536, 0xD8, true),
+            ("W25X05", [0xEF, 0x30, 0x10], 65536, 65536, 0xD8, false),
+        ];
+
+        for (name, jedec, size, unit, opcode, chip_erase) in cases {
+            let chip = db
+                .search(name, Some(ChipFamily::SpiNor))
+                .into_iter()
+                .find(|c| c.jedec_id == Some(jedec) && c.size_bytes == size)
+                .unwrap_or_else(|| panic!("{name} {jedec:02X?} {size} not found"));
+            match &chip.geometry {
+                ChipGeometry::SpiNor {
+                    erase_map,
+                    erase_ops,
+                    chip_erase: has_chip_erase,
+                    ..
+                } => {
+                    assert_eq!(
+                        erase_map.bands(),
+                        &[crate::model::EraseBand {
+                            start: 0,
+                            unit_size: unit,
+                            count: size / unit,
+                        }],
+                        "{name} erase map"
+                    );
+                    assert_eq!(
+                        erase_ops.as_slice(),
+                        &[EraseOp { size: unit, opcode }],
+                        "{name} erase ops"
+                    );
+                    assert_eq!(*has_chip_erase, chip_erase, "{name} chip_erase");
+                }
+                other => panic!("{name}: unexpected geometry {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn public_overlay_preserves_graded_boot_block_layouts() {
+        let db = ChipDatabase::bundled().unwrap();
+        let chip = db
+            .search("EN25B10T", Some(ChipFamily::SpiNor))
+            .into_iter()
+            .find(|c| c.jedec_id == Some([0x1C, 0x20, 0x11]) && c.size_bytes == 131072)
+            .expect("EN25B10T");
+        match &chip.geometry {
+            ChipGeometry::SpiNor {
+                erase_map,
+                erase_ops,
+                chip_erase,
+                ..
+            } => {
+                assert_eq!(
+                    erase_map.bands(),
+                    &[
+                        crate::model::EraseBand {
+                            start: 0,
+                            unit_size: 32768,
+                            count: 3,
+                        },
+                        crate::model::EraseBand {
+                            start: 98304,
+                            unit_size: 16384,
+                            count: 1,
+                        },
+                        crate::model::EraseBand {
+                            start: 114688,
+                            unit_size: 8192,
+                            count: 1,
+                        },
+                        crate::model::EraseBand {
+                            start: 122880,
+                            unit_size: 4096,
+                            count: 2,
+                        },
+                    ]
+                );
+                assert_eq!(erase_ops.len(), 4);
+                assert!(erase_ops.iter().all(|op| op.opcode == 0xD8));
+                for size in [4096, 8192, 16384, 32768] {
+                    assert!(erase_ops.iter().any(|op| op.size == size));
+                }
+                assert!(*chip_erase);
+            }
+            other => panic!("unexpected EN25B10T geometry: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_writable_spi_nor_band_has_an_erase_opcode() {
+        let db = ChipDatabase::bundled().unwrap();
+        let mut checked = 0usize;
+        for chip in db.chips() {
+            if chip.family != ChipFamily::SpiNor || !chip.writable {
+                continue;
+            }
+            let ChipGeometry::SpiNor {
+                erase_map,
+                erase_ops,
+                ..
+            } = &chip.geometry
+            else {
+                panic!("{}: writable SPI NOR without SPI NOR geometry", chip.name);
+            };
+            for band in erase_map.bands() {
+                assert!(
+                    erase_ops
+                        .iter()
+                        .any(|op| op.size == band.unit_size && op.opcode != 0),
+                    "{}: no erase opcode for {} byte units",
+                    chip.name,
+                    band.unit_size
+                );
+            }
+            for op in erase_ops {
+                assert!(
+                    op.size != 0 && chip.size_bytes % op.size == 0,
+                    "{}: erase op {} bytes does not divide chip size {}",
+                    chip.name,
+                    op.size,
+                    chip.size_bytes
+                );
+            }
+            checked += 1;
+        }
+        assert!(checked > 900, "expected broad NOR coverage, got {checked}");
     }
 }

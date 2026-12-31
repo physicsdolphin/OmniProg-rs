@@ -1,7 +1,7 @@
 # Datasheet-verified corrections applied before JEDEC-ID grouping.
 # columns: family	manufacturer	name	field	current	replacement	note	source_url
 # manufacturer may be "*" to match any spelling; current may be "*" to match any value.
-# fields: jedec (6 hex or "-"), size (bytes), voltage (1.2/1.8/2.5/3.3/5.0/unknown), alias (" / "-separated extra names merged into the JEDEC group)
+# fields: jedec (6 hex or "-"), size (bytes), voltage (1.2/1.8/2.5/3.3/5.0/unknown), erase (unit_size:opcode), alias (" / "-separated extra names merged into the JEDEC group)
 # Verified genuine shared IDs (kept separate by voltage/size, not errors):
 #   Spansion S25FL256S (3.3) / S25FS256S (1.8): 010219
 #   Spansion S25FL128P, S25FL128S (3.3) / S25FS128S (1.8): 012018
@@ -23,3 +23,5 @@ SpiNor	*	EPCQ128	size	8388608	16777216	Altera Quad-Serial Configuration (EPCQ) D
 SpiNor	*	EPCQ128A	size	8388608	16777216	Intel EPCQA Serial Configuration Device Datasheet CF52014 (2017.12.15): EPCQ128A memory size 134,217,728 bits = 16 MiB (public minipro table has 0x800000 = 8 MiB)	https://www.intel.com/content/www/us/en/search.html?ws=text#q=CF52014
 SpiNor	EON	EN25Q16	alias	*	EN25D16	Eon EN25D16 shares model ID 1C3015 with EN25Q16 but has different OTP/write-protection capabilities (flashrom eon.c note: evil twin shares model ID); keep unified JEDEC group with alias label	https://github.com/flashrom/flashrom/blob/9b8fe93f1065c18c17762d0659cf197494bb8a79/flashchips/eon.c
 SpiNor	*	F25L04P	alias	*	F25L004A	ESMT F25L004A datasheet Rev 1.2 (Apr 2007): 4 Mbit (512Kx8) SPI flash, 9Fh JEDEC 8C2013 (top) / 8C2113 (bottom), 256 B page, 4 KiB sectors / 64 KiB blocks; matches the public 8C2013 F25L04P record	https://findchips.com/detail/f25l004a/Elite-Semiconductor-Me
+SpiNor	PFLASH	Pm25LQ512B	erase	*	32768:216	flashrom pmc.c: Pm25LD512(C) shares JEDEC 7F9D20 and uses 32 KiB D8 blocks; the NeoProgrammer/IMSProg 64 KiB default makes one D8 erase only 0x0-0x7FFF (observed on hardware)	https://github.com/flashrom/flashrom/blob/9b8fe93f1065c18c17762d0659cf197494bb8a79/flashchips/pmc.c
+SpiNor	PFLASH	Pm25LQ010B	erase	*	32768:216	flashrom pmc.c: Pm25LD010(C) shares JEDEC 7F9D21 and uses 32 KiB D8 blocks; the NeoProgrammer/IMSProg 64 KiB default is not the real erase unit	https://github.com/flashrom/flashrom/blob/9b8fe93f1065c18c17762d0659cf197494bb8a79/flashchips/pmc.c

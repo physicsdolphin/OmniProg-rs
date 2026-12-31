@@ -35,6 +35,8 @@ pub struct SpiNorModel {
     pub status: u8,
     pub sfdp: Option<Vec<u8>>,
     pub security: Vec<Vec<u8>>,
+    /// Simulate a chip that ignores the 0x62/0x60/0xC7 chip-erase opcodes.
+    pub ignore_chip_erase: bool,
     wel: bool,
     wip_polls: u32,
     four_byte: bool,
@@ -60,6 +62,7 @@ impl SpiNorModel {
             status: 0,
             sfdp: None,
             security,
+            ignore_chip_erase: false,
             wel: false,
             wip_polls: 0,
             four_byte: false,
@@ -253,13 +256,34 @@ impl SpiNorModel {
             }
             0x20 | 0x52 | 0xD8 => {
                 self.require_wel("erase")?;
-                let size = match cmd {
+                let default_size = match cmd {
                     0x20 => 4096usize,
                     0x52 => 32768,
                     _ => 65536,
                 };
                 let (addr, _) = self.parse_addr(write)?;
                 let start = addr as usize;
+                let size = match &self.chip.geometry {
+                    ChipGeometry::SpiNor {
+                        erase_map,
+                        erase_ops,
+                        ..
+                    } => match erase_map.unit_at(addr) {
+                        Some(unit)
+                            if erase_ops
+                                .iter()
+                                .any(|op| op.size == unit.len && op.opcode == cmd) =>
+                        {
+                            unit.len as usize
+                        }
+                        _ => erase_ops
+                            .iter()
+                            .find(|op| op.opcode == cmd)
+                            .map(|op| op.size as usize)
+                            .unwrap_or(default_size),
+                    },
+                    _ => default_size,
+                };
                 if !start.is_multiple_of(size) || start + size > self.memory.len() {
                     return Err(Error::Protocol(format!(
                         "unaligned erase at 0x{start:x} size 0x{size:x}"
@@ -269,8 +293,11 @@ impl SpiNorModel {
                 self.wip_polls = 2;
                 Ok(Vec::new())
             }
-            0xC7 => {
+            0xC7 | 0x60 | 0x62 => {
                 self.require_wel("chip erase")?;
+                if self.ignore_chip_erase {
+                    return Ok(Vec::new());
+                }
                 self.memory.fill(0xFF);
                 self.wip_polls = 2;
                 Ok(Vec::new())
