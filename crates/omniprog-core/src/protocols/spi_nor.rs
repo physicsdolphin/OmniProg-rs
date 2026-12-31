@@ -27,6 +27,8 @@ const CMD_EX4B: u8 = 0xE9;
 const CMD_BRWR: u8 = 0x17;
 const CMD_BRRD: u8 = 0x16;
 const CMD_CHIP_ERASE: u8 = 0xC7;
+const CMD_CHIP_ERASE_ALT: u8 = 0x60;
+const CMD_CHIP_ERASE_ATMEL: u8 = 0x62;
 
 const PAGE_PROGRAM_TIMEOUT: Duration = Duration::from_secs(10);
 const ERASE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -363,6 +365,23 @@ impl<'a> SpiNor<'a> {
             .map(|op| op.opcode)
     }
 
+    /// True when the requested erase units cover the entire chip exactly once.
+    fn units_cover_whole_chip(&self, units: &[EraseUnit]) -> bool {
+        let mut ranges: Vec<(u64, u64)> = units
+            .iter()
+            .map(|unit| (unit.offset, unit.offset + unit.len))
+            .collect();
+        ranges.sort_unstable();
+        let mut cursor = 0u64;
+        for (start, end) in ranges {
+            if start != cursor {
+                return false;
+            }
+            cursor = end;
+        }
+        cursor == self.chip.size_bytes
+    }
+
     pub fn erase_units(
         &mut self,
         units: &[EraseUnit],
@@ -373,7 +392,7 @@ impl<'a> SpiNor<'a> {
             return Ok(());
         }
         for unit in units {
-            if unit.offset % unit.len != 0 {
+            if unit.len == 0 || unit.offset % unit.len != 0 {
                 return Err(Error::InvalidArgument(format!(
                     "erase unit at 0x{:x} with size 0x{:x} is not aligned",
                     unit.offset, unit.len
@@ -388,6 +407,17 @@ impl<'a> SpiNor<'a> {
                         unit.offset, unit.len
                     ))
                 })?;
+        }
+        // Whole-chip erase uses the dedicated chip-erase command when the
+        // programming profile allows it. This matches NeoProgrammer and avoids
+        // relying on the database's block-erase geometry for small parts whose
+        // 0xD8 block is smaller than the table's unit (for example PMC
+        // PM25LQ512B, whose 0xD8 erases only 32 KiB).
+        if self.chip_erase
+            && self.units_cover_whole_chip(units)
+            && self.try_erase_chip(cancel, progress)?
+        {
+            return Ok(());
         }
         self.ensure_unprotected()?;
         let total: u64 = units.iter().map(|u| u.len).sum();
@@ -425,14 +455,41 @@ impl<'a> SpiNor<'a> {
                 self.chip.name
             )));
         }
+        if self.try_erase_chip(cancel, progress)? {
+            return Ok(());
+        }
+        Err(Error::Unsupported(format!(
+            "{} did not accept any chip-erase opcode",
+            self.chip.name
+        )))
+    }
+
+    /// Send the standard chip-erase opcodes and report whether the chip
+    /// actually entered a busy erase state. Some parts accept only 0x62
+    /// (Atmel/Adesto), some 0x60 (SST25), most 0xC7; an unsupported opcode is
+    /// ignored. If none starts an erase, the caller can fall back to block
+    /// erase instead of silently reporting success.
+    fn try_erase_chip(
+        &mut self,
+        cancel: &CancelToken,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<bool> {
         self.ensure_unprotected()?;
         progress(Progress::new(Phase::Erasing, 0, 1));
         self.with_write_phase(|this| {
+            cancel.checkpoint()?;
             this.write_enable()?;
-            this.prog.spi_transfer(&[CMD_CHIP_ERASE], 0)?;
+            for opcode in [CMD_CHIP_ERASE_ATMEL, CMD_CHIP_ERASE_ALT, CMD_CHIP_ERASE] {
+                this.prog.spi_transfer(&[opcode], 0)?;
+            }
+            let sr = this.prog.spi_transfer(&[CMD_RDSR1], 1)?;
+            let sr = sr.first().copied().unwrap_or(0xFF);
+            if sr & 0x01 == 0 {
+                return Ok(false);
+            }
             wait_ready(this.prog, Phase::Erasing, CHIP_ERASE_TIMEOUT, cancel)?;
             progress(Progress::new(Phase::Erasing, 1, 1));
-            Ok(())
+            Ok(true)
         })
     }
 

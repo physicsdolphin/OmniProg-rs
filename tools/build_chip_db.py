@@ -563,13 +563,24 @@ def flashrom_voltage(expr: str, macros: dict[str, str]) -> str | None:
     return "3.3"
 
 
-def parse_flashrom_erasers(chunk: str, total: int, macros: dict[str, str]) -> tuple[list[tuple[int, int]], bool]:
-    candidates: list[tuple[int, int]] = []
+def parse_flashrom_erasers(
+    chunk: str, total: int, macros: dict[str, str]
+) -> tuple[list[tuple[list[tuple[int, int]], int]], bool]:
+    """Return (eraser_layouts, chip_erase).
+
+    Each layout is ``(pairs, opcode)`` where pairs are the ``(size, count)``
+    regions in address order and must sum to ``total``. A single pair is a
+    uniform block eraser; several pairs describe parts with graded blocks
+    (for example EON EN25B10's 4/8/16/32 KiB boot-block layout) or 256 KiB
+    blocks. Whole-chip-only entries (count == 1 and size == total) become the
+    chip_erase flag instead of a block layout.
+    """
+    layouts: list[tuple[list[tuple[int, int]], int]] = []
     chip_erase = False
     if "SPI_ERASERS_20_52_D8_60_C7" in chunk:
         for block, opcode in ((4096, 0x20), (32768, 0x52), (65536, 0xD8)):
             if total % block == 0:
-                candidates.append((block, opcode))
+                layouts.append(([(block, total // block)], opcode))
         chip_erase = True
     for m in re.finditer(r"\.eraseblocks\s*=\s*\{", chunk):
         start = m.end() - 1
@@ -589,16 +600,50 @@ def parse_flashrom_erasers(chunk: str, total: int, macros: dict[str, str]) -> tu
         if not em:
             continue
         opcode = int(em.group(1), 16)
+        pairs: list[tuple[int, int]] = []
+        valid = True
         for pm in re.finditer(r"\{\s*([^{},]+?)\s*,\s*([^{},]+?)\s*\}", block_text):
             size = resolve_c(pm.group(1), macros)
             count = resolve_c(pm.group(2), macros)
-            if size is None or count is None:
-                continue
-            if count == 1 and size == total and opcode in (0xC7, 0x60):
-                chip_erase = True
-            elif size in (4096, 32768, 65536) and count >= 1 and size * count == total:
-                candidates.append((size, opcode))
-    return candidates, chip_erase
+            if size is None or count is None or size <= 0 or count <= 0:
+                valid = False
+                break
+            pairs.append((size, count))
+        if not valid or not pairs:
+            continue
+        if sum(size * count for size, count in pairs) != total:
+            continue
+        if (
+            len(pairs) == 1
+            and pairs[0][1] == 1
+            and pairs[0][0] == total
+            and opcode in (0xC7, 0x60, 0x62)
+        ):
+            chip_erase = True
+            continue
+        if any(size < 4096 or (size & (size - 1)) != 0 for size, _ in pairs):
+            continue
+        layouts.append((pairs, opcode))
+    return layouts, chip_erase
+
+
+def flashrom_jedec_id(manufacture_id: int, model_id: int) -> str | None:
+    """Encode flashrom's RDID fields as the 3-byte ID read by 0x9F.
+
+    Most parts use one manufacturer byte plus a two-byte model ID. Parts with
+    a JEDEC continuation prefix store a two-byte manufacturer ID (for example
+    PMC_ID = 0x7F9D); when the model ID is one byte the combined 3-byte ID is
+    7F 9D 20, not 9D 00 20. Four-byte RDID tables cannot be represented here.
+    """
+    if manufacture_id in (0xFFFE, 0xFFFF) or model_id in (0xFFFE, 0xFFFF):
+        return None
+    if manufacture_id <= 0xFF:
+        if model_id > 0xFFFF:
+            return None
+        return f"{manufacture_id:02X}{model_id:04X}"
+    if manufacture_id > 0xFFFF or model_id > 0xFF:
+        return None
+    return f"{manufacture_id:04X}{model_id:02X}"
 
 
 def records_from_flashrom(
@@ -669,7 +714,8 @@ def records_from_flashrom(
                 continue
             assert total_kib is not None and page is not None
             assert manufacture_id is not None and model_id is not None
-            if model_id > 0xFFFF:
+            jedec = flashrom_jedec_id(manufacture_id, model_id)
+            if jedec is None:
                 counts["skipped-wide-jedec"] += 1
                 continue
             total = total_kib * 1024
@@ -681,18 +727,46 @@ def records_from_flashrom(
             if voltage is None:
                 counts["missing-voltage"] += 1
                 continue
-            candidates, chip_erase = parse_flashrom_erasers(chunk, total, macros)
-            if not candidates:
+            layouts, chip_erase = parse_flashrom_erasers(chunk, total, macros)
+            if not layouts:
                 counts["no-eraser"] += 1
                 continue
-            blocks = {block for block, _ in candidates}
-            block = 65536 if 65536 in blocks else (32768 if 32768 in blocks else (4096 if 4096 in blocks else None))
-            if block is None:
-                counts["unsupported-block"] += 1
+            uniform = [
+                (pairs[0][0], opcode) for pairs, opcode in layouts if len(pairs) == 1
+            ]
+            geometry: str | None = None
+            if uniform:
+                block = max(size for size, _ in uniform)
+                if block < 4096 or total % block != 0:
+                    counts["unsupported-block"] += 1
+                    continue
+                opcode = next(op for size, op in uniform if size == block)
+                geometry = f"block={block},op={opcode}"
+            else:
+                pairs, opcode = layouts[0]
+                start = 0
+                band_parts: list[str] = []
+                op_parts: list[str] = []
+                seen_ops: set[tuple[int, int]] = set()
+                for size, count in pairs:
+                    if size < 4096 or (size & (size - 1)) != 0 or total % size != 0:
+                        counts["unsupported-block"] += 1
+                        break
+                    band_parts.append(f"{start}:{size}:{count}")
+                    if (size, opcode) not in seen_ops:
+                        op_parts.append(f"{size}:{opcode}")
+                        seen_ops.add((size, opcode))
+                    start += size * count
+                else:
+                    if start != total:
+                        counts["unsupported-block"] += 1
+                        continue
+                    geometry = (
+                        f"bands={';'.join(band_parts)},ops={';'.join(op_parts)}"
+                    )
+            if geometry is None:
                 continue
-            opcode = next(op for size, op in candidates if size == block)
             mfr = manufacture_id & 0xFF
-            jedec = f"{mfr:02X}{model_id:04X}"
             if total > 16 * 1024 * 1024:
                 lowered = vendor.lower()
                 if mfr == 0xEF or "winbond" in lowered:
@@ -715,8 +789,8 @@ def records_from_flashrom(
                         writable=1,
                         kind="nor",
                         args=(
-                            f"page={page},addr={addr},block={block},"
-                            f"op={opcode},chip_erase={1 if chip_erase else 0}"
+                            f"page={page},addr={addr},{geometry},"
+                            f"chip_erase={1 if chip_erase else 0}"
                         ),
                         origins=[origin],
                     )
@@ -1003,6 +1077,22 @@ def records_from_minipro_xml(
     return records, counts
 
 
+def record_min_block(record: Record) -> int:
+    m = re.search(r"(?:^|,)block=(\d+)", record.args)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"(?:^|,)bands=([^,]+)", record.args)
+    if m:
+        sizes = []
+        for part in m.group(1).split(";"):
+            fields = part.split(":")
+            if len(fields) == 3:
+                sizes.append(int(fields[1]))
+        if sizes:
+            return min(sizes)
+    return 1 << 62
+
+
 def align_xml_aliases(
     base_records: list[Record], xml_records: list[Record]
 ) -> tuple[list[Record], Counter]:
@@ -1050,7 +1140,7 @@ def align_xml_aliases(
         peers = group_index.get((record.family, record.jedec, record.size))
         if peers:
             matching = [item for item in peers if item.voltage == record.voltage]
-            base = (matching or peers)[0]
+            base = min(matching or peers, key=record_min_block)
             assumed_voltage = any(
                 "U-Boot 表未给出电压范围" in note for note in base.notes
             )
@@ -1208,15 +1298,54 @@ def validate_fields(record: Record) -> list[str]:
     if not any(line.startswith("公开来源: ") and "https://" in line for line in record.metadata):
         errors.append("missing public source URL")
     if record.kind == "nor":
+        addr = r"(3byte|4std|4winbond|4spansion)"
         m = re.fullmatch(
-            r"page=(\d+),addr=(3byte|4std|4winbond|4spansion),block=(4096|32768|65536),"
-            r"op=(\d+),chip_erase=([01])",
+            rf"page=(\d+),addr={addr},block=(\d+),op=(\d+),chip_erase=([01])",
             record.args,
         )
-        if not m:
-            errors.append(f"bad NOR geometry {record.args!r}")
-        elif record.size % int(m.group(3)) != 0:
-            errors.append("NOR block does not divide size")
+        if m:
+            block = int(m.group(3))
+            if block < 4096 or (block & (block - 1)) != 0:
+                errors.append("NOR block size is not a power of two >= 4 KiB")
+            elif record.size % block != 0:
+                errors.append("NOR block does not divide size")
+        else:
+            mb = re.fullmatch(
+                rf"page=(\d+),addr={addr},bands=([0-9:;]+),ops=([0-9:;]+),chip_erase=([01])",
+                record.args,
+            )
+            if not mb:
+                errors.append(f"bad NOR geometry {record.args!r}")
+            else:
+                cursor = 0
+                band_sizes: set[int] = set()
+                for part in mb.group(3).split(";"):
+                    try:
+                        start, unit, count = (int(x) for x in part.split(":"))
+                    except ValueError:
+                        errors.append("bad NOR band tuple")
+                        break
+                    if start != cursor or unit < 4096 or (unit & (unit - 1)) != 0 or count <= 0:
+                        errors.append("invalid NOR band layout")
+                        break
+                    band_sizes.add(unit)
+                    cursor += unit * count
+                else:
+                    if cursor != record.size:
+                        errors.append("NOR bands do not cover chip size")
+                op_sizes: set[int] = set()
+                for part in mb.group(4).split(";"):
+                    try:
+                        size, opcode = (int(x) for x in part.split(":"))
+                    except ValueError:
+                        errors.append("bad NOR ops tuple")
+                        break
+                    if not (0 <= opcode <= 255):
+                        errors.append("NOR opcode out of range")
+                        break
+                    op_sizes.add(size)
+                if not band_sizes.issubset(op_sizes):
+                    errors.append("NOR band sizes missing erase opcodes")
     elif record.kind == "i2c":
         m = re.fullmatch(r"addr_bytes=([12]),page=(\d+),mask=([0-7]),high=(none|c1025|c515)", record.args)
         if not m:
